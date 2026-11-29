@@ -21,7 +21,7 @@ use crate::cli::Request;
 use crate::ctx::{Ctx, SystemClock};
 use crate::error::{Res, refuse};
 use crate::sidebar::input::{self, Waited};
-use crate::sidebar::keys::{Decoder, Keymap};
+use crate::sidebar::keys::{Decoder, Event, Keymap};
 use crate::spawn::{self, Got, Streamed};
 
 /// How long one start, status or get call may take.
@@ -437,7 +437,12 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
         exe: ctx.exe.clone(),
         env: env.clone(),
     };
-    let supervisor = Supervisor::new(Box::new(source));
+    let mut supervisor = Supervisor::new(Box::new(source));
+    supervisor.carry(
+        resume.core.clone(),
+        resume.seen.clone(),
+        resume.back.clone(),
+    );
     let shared = supervisor.shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let thread = {
@@ -450,22 +455,10 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
     let mut cursor = Cursor::at(resume.select.clone());
     let mut help = false;
     let mut notice = resume.notice.clone();
-    // What the last board saw, applied once this board's first snapshot shows the same core.
-    let mut carried = Some(resume.clone());
     let ended = loop {
         // Draw.
         {
             let mut s = lock(&shared);
-            if s.model.live()
-                && let Some(r) = carried.take()
-                && r.core.is_some()
-                && s.core == r.core
-            {
-                s.model.seed_seen(&r.seen);
-                if let Some(back) = &r.back {
-                    s.model.mark_seen(back);
-                }
-            }
             let bell = ui::bells(s.model.take_alerts().len());
             if let Some((old, new)) = s.core_changed.take() {
                 let changed = format!(
@@ -505,11 +498,7 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
         let mut take = None;
         let mut quit = false;
         for read in reads {
-            let s = lock(&shared);
-            let rows = s.model.rows();
-            let cmd = ui::on_key(read.event, &mut cursor, &rows, s.connected);
-            drop(rows);
-            drop(s);
+            let (cmd, carried) = decide(&lock(&shared), read.event, &mut cursor);
             // A notice stays until the next key.
             notice = None;
             match cmd {
@@ -530,7 +519,7 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
                 }
                 Cmd::Attach { address, observe } => {
                     // The keys after it are the agent's or nobody's: the board reads no more.
-                    take = Some((address, observe));
+                    take = carried.map(|resume| (address, observe, resume));
                     break;
                 }
             }
@@ -538,16 +527,7 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
         if quit {
             break Ended::Quit;
         }
-        if let Some((address, observe)) = take {
-            let s = lock(&shared);
-            let resume = Resume {
-                select: Some(address.clone()),
-                seen: s.model.seen_list(),
-                back: None,
-                core: s.core.clone(),
-                notice: None,
-            };
-            drop(s);
+        if let Some((address, observe, resume)) = take {
             break Ended::Take {
                 address,
                 observe,
@@ -582,6 +562,25 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
     Ok((ended, data))
 }
 
+/// One key on one state of the feed: the command, and for an attach what the takeover carries, the core id
+/// included, read from that same state (never a core the feed reached after the key was authorized).
+fn decide(s: &Shared, event: Event, cursor: &mut Cursor) -> (Cmd, Option<Resume>) {
+    let rows = s.model.rows();
+    let cmd = ui::on_key(event, cursor, &rows, s.connected);
+    drop(rows);
+    let carried = match &cmd {
+        Cmd::Attach { address, .. } => Some(Resume {
+            select: Some(address.clone()),
+            seen: s.model.seen_list(),
+            back: None,
+            core: s.core.clone(),
+            notice: None,
+        }),
+        _ => None,
+    };
+    (cmd, carried)
+}
+
 /// Whether `take` may attach `address`: the core still the one the row was chosen on, the terminal still live.
 fn take_check(status: Option<&str>, get: Option<&str>, core: &str) -> Result<(), &'static str> {
     if core.is_empty() || status.and_then(core_id).as_deref() != Some(core) {
@@ -599,6 +598,9 @@ fn take_check(status: Option<&str>, get: Option<&str>, core: &str) -> Result<(),
 /// The takeover itself, in a process with no board in it: the check, `hc attach`, the terminal put back as it was
 /// found. What the next board carries.
 fn take_once(hc: &Path, env: &OsEnv, address: &str, observe: bool, mut resume: Resume) -> Resume {
+    // Interrupts reach the attach (raw, as keys), never this process, from before the checks until the terminal is
+    // put back: a Ctrl-C while `hc get` is slow does not end the takeover.
+    let _quiet = term::quiet();
     let ok = |out: std::io::Result<spawn::Out>| out.ok().filter(|o| o.code == 0).map(|o| o.stdout);
     let status = ok(spawn::captured_env(
         hc,
@@ -627,15 +629,12 @@ fn take_once(hc: &Path, env: &OsEnv, address: &str, observe: bool, mut resume: R
         args.push("--observe".into());
     }
     let mode = term::mode();
-    let code = {
-        // Interrupts reach the attach (raw, as keys), never this process, until the terminal is put back.
-        let _quiet = term::quiet();
-        let code = spawn::attached_exact(hc, &args, env);
-        out(RESET);
-        mode.restore();
-        term::flush();
-        code
-    };
+    // Typed during the checks: nobody's, not the attach's.
+    term::flush();
+    let code = spawn::attached_exact(hc, &args, env);
+    out(RESET);
+    mode.restore();
+    term::flush();
     match code {
         Ok(0) => resume.back = Some(address.to_string()),
         Ok(n) => {
@@ -791,5 +790,41 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(parse_resume(&args), resume);
         assert_eq!(Resume::default().to_args(), Vec::<String>::new());
+    }
+
+    // The key and what the takeover carries are read from one state: an attach on core b's row never carries
+    // another core's id.
+    #[test]
+    fn an_attach_carries_the_core_its_row_was_chosen_on() {
+        let mut s = Shared::default();
+        let snapshot = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"a","cwd":"/tmp","state":"live","status":{"app":"claude","state":"idle"},"turn":2,"labels":{}}]}"#;
+        assert_eq!(
+            s.model.apply_line(snapshot, 0),
+            crate::board::model::Step::Applied
+        );
+        s.model.mark_seen("t1");
+        s.connected = true;
+        s.core = Some("core-b".into());
+        let mut cursor = Cursor::at(None);
+        let (cmd, resume) = decide(&s, Event::Enter, &mut cursor);
+        assert_eq!(
+            cmd,
+            Cmd::Attach {
+                address: "t1".into(),
+                observe: false
+            }
+        );
+        assert_eq!(
+            resume,
+            Some(Resume {
+                select: Some("t1".into()),
+                seen: vec![("t1".into(), 2)],
+                back: None,
+                core: Some("core-b".into()),
+                notice: None,
+            })
+        );
+        let (cmd, resume) = decide(&s, Event::Down, &mut cursor);
+        assert_eq!((cmd, resume), (Cmd::None, None));
     }
 }

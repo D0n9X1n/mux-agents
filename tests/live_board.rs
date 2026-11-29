@@ -203,6 +203,8 @@ mod pty {
         hc: PathBuf,
         // The core this fixture started, by pid and process start, for a kill only if its stop fails.
         pid: Option<(u32, Option<i64>)>,
+        // The socket was found under this fixture's runtime folder: only then is the core it reached its own.
+        proven: bool,
     }
 
     impl DefaultCore {
@@ -234,6 +236,7 @@ mod pty {
                 env,
                 hc,
                 pid: None,
+                proven: false,
             }
         }
 
@@ -261,11 +264,17 @@ mod pty {
                     .is_some(),
                 "the default core's socket is not under the private runtime folder"
             );
+            self.proven = true;
         }
     }
 
     impl Drop for DefaultCore {
         fn drop(&mut self) {
+            // A core not proven this fixture's own is never stopped or killed: it may be someone else's.
+            if !self.proven {
+                let _ = std::fs::remove_dir_all(&self.dir);
+                return;
+            }
             // Never a panic here: a stop that fails or times out falls to the checked kill.
             let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
             // Only a core that would not stop is killed, and only the very process this fixture started.
@@ -277,6 +286,37 @@ mod pty {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    // A fixture whose private-socket check failed stops nothing: the core it reached was not proven its own.
+    #[test]
+    fn a_default_core_that_was_not_proven_private_is_never_stopped() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
+        let hc = fake.join("hc");
+        let log = fake.join("calls.log");
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server status') echo '{{\"core\":{{\"id\":\"x\"}}}}' ;;\nesac\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            // No socket appears under the fixture's runtime folder: the check fails.
+            core.start();
+        });
+        assert!(started.is_err(), "the private-socket check passed");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&fake);
+        assert!(
+            !calls.contains("server stop"),
+            "a core not proven private was stopped: {calls:?}"
+        );
     }
 
     struct Pty {
