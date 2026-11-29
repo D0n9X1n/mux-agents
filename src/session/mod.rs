@@ -3,6 +3,7 @@
 //! Nothing here starts a process or calls hc.
 
 pub mod hcenv;
+pub mod quote;
 
 use std::path::{Path, PathBuf};
 

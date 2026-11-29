@@ -1,0 +1,116 @@
+//! Values in a multiplexer command string (spec B decisions 2 and 3): every one is checked against an allowlist and
+//! becomes its own double-quoted argument, so nothing in it is read as a separator, a variable or a format. The
+//! pane ownership token has a fixed form.
+
+/// Whether `value` may go into a multiplexer command string: ASCII letters, digits, `/ . _ - + : @ ,` and space, and
+/// on Windows `\`. Empty is allowed (an empty argument).
+pub fn allowed(value: &str, windows: bool) -> bool {
+    value.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@' | b',' | b' '
+            )
+            || (windows && b == b'\\')
+    })
+}
+
+/// The values as one command string, each its own double-quoted argument; refused (with the first value that is
+/// not allowed) when any one is not.
+pub fn command<S: AsRef<str>>(values: &[S], windows: bool) -> Result<String, String> {
+    let mut out = String::new();
+    for v in values {
+        let v = v.as_ref();
+        if !allowed(v, windows) {
+            return Err(format!(
+                "a value has a character the multiplexer could read: {}",
+                v.escape_debug()
+            ));
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(v);
+        out.push('"');
+    }
+    Ok(out)
+}
+
+/// A pane ownership token: `swn-` and 32 lowercase hex.
+pub fn is_nonce(token: &str) -> bool {
+    token.strip_prefix("swn-").is_some_and(|h| {
+        h.len() == 32
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A new pane ownership token.
+pub fn nonce() -> std::io::Result<String> {
+    Ok(format!("swn-{}", crate::util::hex32()?))
+}
+
+/// The spec file of a token, under the state folder: its name is the token, so no other spec path contains it.
+pub fn spec_path(state: &std::path::Path, nonce: &str) -> Option<std::path::PathBuf> {
+    is_nonce(nonce).then(|| state.join("specs").join(format!("{nonce}.json")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_allowlist_goes_into_a_command() {
+        for ok in [
+            "",
+            "a-Z_0.9",
+            "/usr/local/bin/mux-agent",
+            "a b",
+            "x+y:z@w,v",
+        ] {
+            assert!(allowed(ok, false), "{ok:?}");
+        }
+        for bad in [
+            "`id`", "$HOME", "a\"b", "a'b", "~/x", "#{pane}", "a;b", "a\nb", "a\tb", "é", "a\\b",
+            "a|b", "a&b", "a>b", "(a)", "{a}", "a*b", "a?b", "a=b", "a%b", "a!b", "a\u{0}b",
+        ] {
+            assert!(!allowed(bad, false), "{bad:?} was allowed");
+        }
+        assert!(allowed("C:\\Program Files\\x", true));
+        assert!(!allowed("C:\\x", false));
+    }
+
+    #[test]
+    fn each_value_is_its_own_quoted_argument() {
+        assert_eq!(
+            command(&["/opt/my tools/mux-agent", "mark", "swn-0"], false).as_deref(),
+            Ok("\"/opt/my tools/mux-agent\" \"mark\" \"swn-0\"")
+        );
+        assert_eq!(command(&[""], false).as_deref(), Ok("\"\""));
+        let refused = command(&["ok", "$(rm)"], false).unwrap_err();
+        assert!(refused.contains("$(rm)"), "{refused}");
+    }
+
+    #[test]
+    fn a_nonce_has_one_form() {
+        let n = nonce().unwrap();
+        assert!(is_nonce(&n), "{n}");
+        for bad in [
+            "swn-",
+            &format!("swn-{}", "a".repeat(31)),
+            &format!("swn-{}", "a".repeat(33)),
+            &format!("swn-{}", "A".repeat(32)),
+            &format!("xyz-{}", "a".repeat(32)),
+            &format!("swn-{}g", "a".repeat(31)),
+        ] {
+            assert!(!is_nonce(bad), "{bad}");
+        }
+        let state = std::path::Path::new("/s");
+        assert_eq!(
+            spec_path(state, &n),
+            Some(state.join("specs").join(format!("{n}.json")))
+        );
+        assert_eq!(spec_path(state, "../x"), None);
+    }
+}
