@@ -308,17 +308,27 @@ pub fn bind(ctx: &Ctx, caller: &Caller, scope: &Scope, empty: bool) -> Res<()> {
         // A racer that linked first wins; the guard below then compares against its core.
         crate::state::fs::claim_json(&file, &body)?;
     }
-    // On every launch of a bound team, not only the one that made it: the binding, its folder and the server folder
-    // are flushed before any member record it guards, so an earlier flush that failed is retried here.
-    if (had || empty)
-        && let Some(dir) = file.parent()
-    {
+    if had || empty {
+        flush(ctx, scope)?;
+    }
+    guard(ctx, caller, scope)
+}
+
+/// Before every launch of a bound team (`core_launch::forward`: a new member, a restore, a recovery, a retry), not
+/// only the one that made the binding: the binding's folder and the server folder are flushed, so an earlier flush
+/// that failed is retried before any member record the binding guards. A team with no binding has nothing to flush.
+pub fn flush(ctx: &Ctx, scope: &Scope) -> Res<()> {
+    let file = path(ctx, scope);
+    if bound(ctx, scope)?.is_none() {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
         crate::state::fs::sync_dir(dir)?;
         if let Some(key) = dir.parent() {
             crate::state::fs::sync_dir(key)?;
         }
     }
-    guard(ctx, caller, scope)
+    Ok(())
 }
 
 /// 2 `core`: the caller reaches another hc core than the one its team is bound to.
@@ -662,6 +672,23 @@ mod tests {
         assert!(bind(&w.ctx, &caller, &scope, false).is_err());
         crate::state::fs::fail_sync_dir(None);
         bind(&w.ctx, &caller, &scope, false).unwrap();
+    }
+
+    #[test]
+    fn every_launch_flushes_a_bound_team_and_an_unbound_one_has_nothing_to_flush() {
+        let mut w = World::human("");
+        let caller = w.caller();
+        let scope = Scope::of(&caller);
+        let cores = path(&w.ctx, &scope).parent().unwrap().to_path_buf();
+        crate::state::fs::fail_sync_dir(Some(&cores));
+        flush(&w.ctx, &scope).unwrap();
+        crate::state::fs::fail_sync_dir(None);
+        on(&mut w, &[("HC_SESSION", "b")]);
+        bind(&w.ctx, &caller, &scope, true).unwrap();
+        crate::state::fs::fail_sync_dir(Some(&cores));
+        assert!(flush(&w.ctx, &scope).is_err());
+        crate::state::fs::fail_sync_dir(None);
+        flush(&w.ctx, &scope).unwrap();
     }
 
     #[test]

@@ -60,24 +60,14 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     let folder = identity::folder(ctx)?;
     let name = request.value("Name").unwrap_or("").to_string();
     let team = identity::team(ctx, &folder, client, &name)?;
-    // An index file that is there but cannot be parsed (torn) is left to `drive`, which repairs it and checks the core
-    // again under the admission lock; any other failure to read it refuses here, before hc is asked anything.
-    let ix = match index::read(ctx, &team) {
-        Ok(ix) => ix,
-        Err(_) if std::fs::symlink_metadata(index::path(ctx, &team)).is_ok_and(|m| m.is_file()) => {
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    if let Some(a) = ix.and_then(|ix| ix.anchor) {
-        let scope = super::team_state::Scope {
-            key: a.key,
-            session: a.session,
-        };
-        crate::hc_core::check(ctx, &scope)?;
-    }
+    // Before hc is asked anything and before anything is finished or written: the team's index (a torn or unreadable
+    // one refuses, as `drive` would) and its core.
+    team_core(ctx, &team)?;
     let core = crate::hc::connect(ctx)?;
     admit(ctx, &format!("up|{team}"), || {
+        // Again under the admission lock, before the caller's cascade below: a team bound since the check above, or
+        // an index another `up` wrote meanwhile, still refuses before anything is stopped.
+        team_core(ctx, &team)?;
         // cascade-3d C8: the caller's session's journals first (lock order up|T, then the team lock).
         let scope = super::team_state::Scope::of(&caller);
         if super::cascade::waiting(ctx, &scope) {
@@ -116,6 +106,20 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         }
         drive(ctx, &caller, &core, &team, fresh)
     })
+}
+
+/// A refused `up` changes nothing: the team's index is read (a torn or unreadable one refuses 1 `index`), and a
+/// team bound to another hc core than the caller's refuses 2 `core`, before `up` finishes the caller's cascade, writes
+/// an index or calls hc. No index, or one with no anchor yet, has no team core to compare.
+fn team_core(ctx: &Ctx, team: &str) -> Res<()> {
+    if let Some(a) = index::read(ctx, team)?.and_then(|ix| ix.anchor) {
+        let scope = super::team_state::Scope {
+            key: a.key,
+            session: a.session,
+        };
+        crate::hc_core::check(ctx, &scope)?;
+    }
+    Ok(())
 }
 
 /// Call 1.

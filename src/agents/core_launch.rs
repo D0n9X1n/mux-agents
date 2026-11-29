@@ -68,6 +68,8 @@ pub fn forward(
     if l.directory.is_empty() {
         return Err(Refusal::internal("the launch has no directory")); // ambiguity 10
     }
+    // Every launch, whichever path started it: the team's core binding is on disk before this generation is.
+    crate::hc_core::flush(tx.ctx, &tx.scope)?;
     let folder = tx.folder(&l.id);
     let creates = l.create.is_some();
     // R5: one walk read before any write. F2: the first pending write is guarded by what it saw.

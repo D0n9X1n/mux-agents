@@ -4343,6 +4343,12 @@ pub fn sidebar(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         crate::hc_core::check(ctx, &scope::state(&bar))?;
     }
     lock(ctx, &scope::shown_lock("sidebar", &caller), || {
+        // Again under the sidebar lock, before any option is read or set: a team bound since the check above refuses.
+        if caller.member.is_none()
+            && let Ok(bar) = scope::as_bar(ctx, &caller)
+        {
+            crate::hc_core::check(ctx, &scope::state(&bar))?;
+        }
         if auto {
             // The bar by default (a person's chat started or resumed): as `sidebar`, but a session whose bar the
             // person closed (`off`) keeps it closed, and the window is not marked viewed, since a chat window holds
@@ -5276,18 +5282,18 @@ fn new_watch(ctx: &Ctx, pid: u32) -> Option<i64> {
 /// open refuses.
 fn open(ctx: &Ctx, caller: &Caller, target: &str) -> Res<(String, String)> {
     // The bar reads the team its window shows: the core that team is bound to, else the caller's. A team that cannot
-    // be told (an index or a binding that cannot be read) gives the caller's; the bar's own `watch` then refuses what
-    // it cannot read. Whoever opens it must reach the core of a team that is bound.
+    // be told (an index that cannot be read) gives the caller's; a binding that cannot be trusted refuses. Whoever
+    // opens it must reach the core of a team that is bound.
     let shown =
         scope::as_bar(ctx, caller).map_or_else(|_| scope::state(caller), |b| scope::state(&b));
-    let core = match crate::hc_core::bound(ctx, &shown) {
-        Ok(Some(team)) => {
+    let core = match crate::hc_core::bound(ctx, &shown)? {
+        Some(team) => {
             if caller.member.is_none() {
                 crate::hc_core::check(ctx, &shown)?;
             }
             team
         }
-        _ => crate::hc_core::CoreKey::of(&ctx.env),
+        None => crate::hc_core::CoreKey::of(&ctx.env),
     };
     let env = pane_env(utf8(&ctx.state_root)?, &core, crate::state::root::HOST);
     let (columns, sizing) = window_width(ctx, target);
@@ -15459,6 +15465,72 @@ mod tests {
                 "{args:?}: {got}"
             );
             assert_eq!(roles(&panes), before, "{args:?}: no bar opened or closed");
+        }
+    }
+
+    // An untagged chat on another core than the team its view shows: `placement` and every sidebar verb refuse 2 `core`
+    // before any option is read or set, though the chat itself is never admitted to that team.
+    #[test]
+    fn a_chat_on_another_core_than_the_team_it_shows_changes_nothing() {
+        use crate::agents::up::index::{self, Index, Inputs, View};
+        const K1: &str = "a1a1a1a1a1a1a1a1";
+        let cases: [&[&str]; 5] = [
+            &["placement", "h"],
+            &["sidebar", "-Close"],
+            &["sidebar", "-Toggle"],
+            &["sidebar"],
+            &["sidebar", "-Auto", "-Source", "startup"],
+        ];
+        for args in cases {
+            let (w, panes) = sidebar_world_of(World::agent(""), Mux::default());
+            let ix = Index {
+                team: "1111111111111111".into(),
+                inputs: Inputs {
+                    client: "claude".into(),
+                    options: vec![],
+                    prompt: vec![],
+                    name: String::new(),
+                    folder: "/p".into(),
+                },
+                anchor: Some(crate::caller::Anchor {
+                    key: K1.into(),
+                    session: "$A".into(),
+                }),
+                view: Some(View {
+                    server: index::server_of(&w.caller()),
+                    session: "$3".into(),
+                    name: "p-01234567-v".into(),
+                }),
+                pending: None,
+                aliases: vec![],
+                releases: vec![],
+            };
+            index::write(&w.ctx, &ix).unwrap();
+            record_at(&w, K1, ID, life_record(K1, "$A", ID, json!({})));
+            let scope = crate::agents::team_state::Scope {
+                key: K1.into(),
+                session: "$A".into(),
+            };
+            let file = crate::hc_core::path(&w.ctx, &scope);
+            crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+            crate::state::fs::write_json(
+                &file,
+                &json!({"schema": 1, "session": "$A", "hcCore": {"session": "sw-other", "socket": null}}),
+            )
+            .unwrap();
+            let before = roles(&panes);
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let (code, out) = crate::cli::run(&args, || Ok(&w.ctx));
+            assert_eq!(code, 2, "{args:?}: {out}");
+            assert!(out.contains(r#""check":"core""#), "{args:?}: {out}");
+            assert_eq!(roles(&panes), before, "{args:?}: no bar opened or closed");
+            assert!(
+                !w.fakes
+                    .mux_calls()
+                    .iter()
+                    .any(|c| c.iter().any(|t| t == "set-option")),
+                "{args:?}: no option set"
+            );
         }
     }
 

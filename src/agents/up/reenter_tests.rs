@@ -1290,6 +1290,88 @@ fn a_second_up_adds_nothing() {
     w.fakes.hc_done().unwrap();
 }
 
+// A refused `up` changes nothing. The caller's own session holds a prepared stop cascade, and the team `up` would
+// re-enter is bound to another hc core than the caller's: `up` refuses 2 `core` before it finishes the cascade
+// (which would stop a member), writes anything or asks hc anything. A torn index of that team refuses 1 `index` the
+// same way, and so does an index whose read fails once (its folder's flush), never read as "no team".
+#[test]
+fn a_refused_up_stops_nothing() {
+    use crate::agents::cascade::{self, Desired};
+    use crate::agents::cascade_fixture as cx;
+    for (torn, flush) in [(false, false), (true, false), (false, true)] {
+        let mut w = World::human("");
+        w.ctx.cwd = w._dir.path().join("project.v1");
+        std::fs::create_dir_all(&w.ctx.cwd).unwrap();
+        cx::chain(&w);
+        // Not yet prepared: finishing it would first desire every member stopped, before any hc call.
+        cx::seed(&w, cx::A, &[cx::C, cx::B, cx::A], false);
+        let t = ut::team_of(&w);
+        seeded(&w);
+        // Read before the index is torn: these helpers resolve the caller, which reads it.
+        let journal = cx::journal_of(&w, cx::A);
+        let members = [cx::A, cx::B, cx::C].map(|id| w.folder(id));
+        let team = crate::agents::team_state::Scope {
+            key: K1.into(),
+            session: "$A".into(),
+        };
+        let file = crate::hc_core::path(&w.ctx, &team);
+        // Made private as the product makes it: the team's key folder (the fixture made it at the umask), then
+        // `cores/`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let k1 = w.ctx.state_root.join(K1);
+            std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+        crate::state::fs::write_json(
+            &file,
+            &json!({"schema": 1, "session": "$A", "hcCore": {"session": "sw-other", "socket": null}}),
+        )
+        .unwrap();
+        if torn {
+            std::fs::write(crate::agents::up::index::path(&w.ctx, &t), b"{").unwrap();
+        }
+        let before = cx::snapshot(&w.ctx.state_root);
+        cf::online(&w);
+        if flush {
+            // The first read of the index (before hc and before the admission lock) fails its flush, once.
+            crate::state::fs::fail_sync_dir_nth(Some(&w.ctx.state_root.join("up")), 0);
+        }
+        let (code, r) = cli(&w, &["up", "-Client", "claude"]);
+        crate::state::fs::fail_sync_dir_nth(None, 0);
+        // A failed flush refuses as such (1 `state`), never as "no team".
+        let want = match (torn, flush) {
+            (true, _) => (1, "index"),
+            (_, true) => (1, "state"),
+            _ => (2, "core"),
+        };
+        assert_eq!(
+            (code, r["check"].as_str().unwrap()),
+            want,
+            "torn {torn} flush {flush}: {r}"
+        );
+        assert!(
+            w.fakes.hc_calls().is_empty(),
+            "torn {torn} flush {flush}: no hc call"
+        );
+        let stopped = members
+            .iter()
+            .filter(|f| cascade::desired_of(f).unwrap() == Desired::Stopped)
+            .count();
+        assert_eq!(stopped, 0, "torn {torn} flush {flush}: no member stopped");
+        assert!(
+            journal.exists(),
+            "torn {torn} flush {flush}: the cascade is untouched"
+        );
+        assert_eq!(
+            cx::snapshot(&w.ctx.state_root),
+            before,
+            "torn {torn} flush {flush}: the state folder is byte-identical"
+        );
+    }
+}
+
 // E1/E2 through the dispatcher: a torn index refuses `index` naming its path (call 2); a pre-lifecycle leader keeps
 // today's refusal (prelife-1c G10). E4.2: a missing team record is repaired create-only from the leader's record;
 // an unreadable leader record refuses 1 `team`.
@@ -1314,6 +1396,8 @@ fn torn_index_prelife_leader_and_team_record_repair() {
         (1, Some("index"), Some(named.as_str())),
         "torn"
     );
+    // A torn index refuses before hc is asked anything: the connect `crash_world` armed is still unused.
+    assert!(w.fakes.hc_calls().is_empty(), "torn: no hc call");
     std::fs::remove_file(&at).unwrap();
     let pre = w
         .ctx
@@ -1327,7 +1411,6 @@ fn torn_index_prelife_leader_and_team_record_repair() {
         &json!({"id": "999999999999", "name": "leader", "upTeam": t, "session": "$1", "hcAddress": "t9"}),
     )
     .unwrap();
-    cf::online(&w);
     let (code, r) = cli(&w, &["up", "-Client", "claude"]);
     assert_eq!(
         (code, r["check"].as_str()),

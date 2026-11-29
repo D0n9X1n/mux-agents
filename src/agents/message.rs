@@ -445,6 +445,11 @@ pub fn read(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
                     Some(s) => s,
                     None => super::membership::Snapshot::take(ctx, &caller)?,
                 };
+                // A team bound to another core since this wait began (it began in an empty session) refuses before
+                // anything is served or a receipt is written.
+                if caller.member.is_none() {
+                    crate::hc_core::check(ctx, &super::scope::state(&caller))?;
+                }
                 registry::reap_hc(ctx, &caller, &snapshot)?;
                 let r = super::mail::serve(ctx, &caller, &mailbox, &owner, &fence)?;
                 if r.is_some() || ctx.clock.now() >= deadline {
@@ -2227,6 +2232,45 @@ mod tests {
         let reply = run(&w, read, &["read", "-Wait", "600"]);
         assert!(reply.contains(r#"\nlate\n""#), "{reply}");
         assert_eq!(w.fakes.slept(), [500, 500]);
+    }
+
+    // A wait begun in an empty session that another core binds meanwhile: the next poll refuses 2 `core`, before the
+    // mail that landed is served or a receipt is written.
+    #[test]
+    fn a_wait_whose_team_is_bound_to_another_core_meanwhile_serves_nothing() {
+        let w = World::human("");
+        let mail = w.state().join("mail");
+        let mailbox = mail.join("pane-1.jsonl");
+        let scope = crate::agents::team_state::Scope::of(&w.caller());
+        let binding = crate::hc_core::path(&w.ctx, &scope);
+        crate::agents::spawn::private_folder(&w.ctx, binding.parent().unwrap()).unwrap();
+        let polls = std::cell::Cell::new(0);
+        w.fakes.lock_probe(move |event| {
+            if event.starts_with('-') {
+                polls.set(polls.get() + 1);
+                if polls.get() == 2 {
+                    std::fs::write(
+                        &binding,
+                        json!({"schema": 1, "session": scope.session, "hcCore": {"session": "sw-other", "socket": null}})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    std::fs::write(&mailbox, "{\"id\":\"1\",\"from\":\"w\",\"pane\":\"%9\",\"at\":\"x\",\"body\":\"late\"}\n").unwrap();
+                }
+            }
+            String::new()
+        });
+        for _ in 0..3 {
+            poll(&w, &[]);
+        }
+        let reply = run(&w, read, &["read", "-Wait", "600"]);
+        assert!(reply.starts_with("2 core"), "{reply}");
+        let cursors: Vec<_> = std::fs::read_dir(&mail)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".cursor.json"))
+            .collect();
+        assert!(cursors.is_empty(), "no receipt written: {cursors:?}");
     }
 
     // Every kill of a pane sent to the multiplexer.

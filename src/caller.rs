@@ -151,8 +151,17 @@ pub fn resolve_person(ctx: &Ctx) -> Res<Caller> {
 fn resolve_as(ctx: &Ctx, tree: bool) -> Res<Caller> {
     let mut c = unadmitted(ctx, tree)?;
     crate::agents::scope::admit(ctx, &mut c)?;
-    // Before any verb calls hc: a person or unproven agent must name the core its team is bound to.
+    // Before any verb calls hc: a person or unproven agent must name the core its team is bound to. An untagged chat
+    // is not admitted (`scope::admit`), yet the verbs it runs in a team's view act on that team (placement, the bar):
+    // the team its view shows is checked too.
     crate::hc_core::guard(ctx, &c, &crate::agents::scope::state(&c))?;
+    if c.member.is_none()
+        && c.anchor.is_none()
+        && let Ok(bar) = crate::agents::scope::as_bar(ctx, &c)
+        && bar.anchor.is_some()
+    {
+        crate::hc_core::check(ctx, &crate::agents::scope::state(&bar))?;
+    }
     Ok(c)
 }
 
