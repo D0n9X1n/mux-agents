@@ -76,6 +76,10 @@ pub struct Outage {
     pub to: Option<u64>,
 }
 
+/// Outages kept: a day of them, at most this many.
+const OUTAGES: usize = 4096;
+const OUTAGE_DAY_MS: u64 = 24 * 3600 * 1000;
+
 /// What the board reads, under one lock.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -109,11 +113,18 @@ impl Shared {
     fn down(&mut self, at: u64, reason: &str) {
         self.connected = false;
         self.reason = Some(reason.to_string());
-        if self.outages.last().is_none_or(|o| o.to.is_some()) {
-            self.outages.push(Outage { from: at, to: None });
+        match self.outages.last_mut() {
+            Some(o) if o.to.is_none() => {}
+            // Back up for under two retries: the same outage, reopened, so a flapping feed is one entry.
+            Some(o) if o.to.is_some_and(|to| at <= to + 2 * RETRY_MS) => o.to = None,
+            _ => self.outages.push(Outage { from: at, to: None }),
         }
-        // Old outages are not kept forever: the board only asks about the last attach.
-        if self.outages.len() > 64 {
+        // Kept a day, so any attach the board asks about is counted whole; past that, or past `OUTAGES` entries,
+        // the oldest closed ones go.
+        let keep_after = at.saturating_sub(OUTAGE_DAY_MS);
+        self.outages
+            .retain(|o| o.to.is_none_or(|to| to >= keep_after));
+        while self.outages.len() > OUTAGES {
             self.outages.remove(0);
         }
     }
@@ -163,11 +174,17 @@ impl Supervisor {
                 ticks.sleep(Duration::from_millis(self.retry_at - now).min(WAIT));
                 return;
             }
-            self.start(now);
+            self.start(now, ticks);
             return;
         };
         let got = sub.next(WAIT);
         let now = ticks.now_ms();
+        // Past the deadline is lost, whatever came: a line read late (the supervisor was not scheduled) does not
+        // make up for the silence before it.
+        if now >= self.deadline {
+            self.lose(self.last_line, now, "no word from the core for 35 s");
+            return;
+        }
         match got {
             Got::Line(line) => {
                 self.last_line = now;
@@ -184,10 +201,6 @@ impl Supervisor {
                     self.lose(now, now, why);
                 }
             }
-            Got::Quiet if now >= self.deadline => {
-                // Lost since the last line: that is how long the board has known nothing.
-                self.lose(self.last_line, now, "no word from the core for 35 s");
-            }
             Got::Quiet => {}
             Got::End(end) => {
                 let why = match end {
@@ -201,7 +214,7 @@ impl Supervisor {
     }
 
     // The core (started if needed) and its id, then a subscription; either failing is down until the retry.
-    fn start(&mut self, now: u64) {
+    fn start(&mut self, now: u64, ticks: &dyn Ticks) {
         let core = match self.source.connect() {
             Ok(core) => core,
             Err(why) => {
@@ -217,11 +230,15 @@ impl Supervisor {
             {
                 s.core_changed = Some((old.clone(), core.clone()));
                 s.core_changes.push((old, core.clone()));
+                // Addresses name another core's terminals now.
+                s.model.forget_seen();
             }
             s.core = Some(core);
         }
         match self.source.subscribe() {
             Ok(sub) => {
+                // From when the subscription began, not from before the start and status calls.
+                let now = ticks.now_ms();
                 self.sub = Some(sub);
                 self.deadline = now + DEADLINE_MS;
                 self.last_line = now;
@@ -231,6 +248,7 @@ impl Supervisor {
                 s.model.reset();
             }
             Err(why) => {
+                let now = ticks.now_ms();
                 self.shared().down(now, &why);
                 self.retry_at = now + RETRY_MS;
             }
@@ -239,13 +257,15 @@ impl Supervisor {
 
     /// The subscription ends: cancelled (guard and feed gone, reader joined), the feed down from `from`.
     fn lose(&mut self, from: u64, now: u64, reason: &str) {
+        // Down first, so nothing is attached from these rows while the old feed is being ended.
+        {
+            let mut s = self.shared();
+            s.model.reset();
+            s.down(from, reason);
+        }
         if let Some(mut sub) = self.sub.take() {
             sub.cancel();
         }
-        let mut s = self.shared();
-        s.model.reset();
-        s.down(from, reason);
-        drop(s);
         self.retry_at = now + RETRY_MS;
     }
 
@@ -287,6 +307,9 @@ mod tests {
         clock: Arc<Clock>,
         items: VecDeque<(u64, Got)>,
         cancelled: Arc<AtomicU64>,
+        // At each cancel: whether the board could still attach from these rows (it must not).
+        shared: Arc<std::sync::OnceLock<Arc<Mutex<Shared>>>>,
+        connected_at_cancel: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Sub for Script {
@@ -295,7 +318,18 @@ mod tests {
             if let Some((at, _)) = self.items.front()
                 && *at <= now
             {
-                return self.items.pop_front().unwrap().1;
+                let (_, got) = self.items.pop_front().unwrap();
+                // `LATE <ms> <line>`: the supervisor was not scheduled for `ms`, then the line was there.
+                if let Got::Line(l) = &got
+                    && let Some(rest) = l.strip_prefix("LATE ")
+                {
+                    let (ms, line) = rest.split_once(' ').unwrap();
+                    self.clock
+                        .0
+                        .fetch_add(ms.parse().unwrap(), Ordering::SeqCst);
+                    return Got::Line(line.to_string());
+                }
+                return got;
             }
             self.clock
                 .0
@@ -305,6 +339,10 @@ mod tests {
 
         fn cancel(&mut self) {
             self.cancelled.fetch_add(1, Ordering::SeqCst);
+            if let Some(shared) = self.shared.get() {
+                let connected = shared.lock().unwrap().connected;
+                self.connected_at_cancel.lock().unwrap().push(connected);
+            }
         }
     }
 
@@ -313,10 +351,15 @@ mod tests {
         cores: VecDeque<Result<String, String>>,
         subs: VecDeque<VecDeque<(u64, Got)>>,
         cancelled: Arc<AtomicU64>,
+        // How long the start and status calls take.
+        connect_ms: u64,
+        shared: Arc<std::sync::OnceLock<Arc<Mutex<Shared>>>>,
+        connected_at_cancel: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Source for Scripted {
         fn connect(&mut self) -> Result<String, String> {
+            self.clock.0.fetch_add(self.connect_ms, Ordering::SeqCst);
             self.cores.pop_front().unwrap_or(Ok("core-a".into()))
         }
 
@@ -326,6 +369,8 @@ mod tests {
                 clock: self.clock.clone(),
                 items,
                 cancelled: self.cancelled.clone(),
+                shared: self.shared.clone(),
+                connected_at_cancel: self.connected_at_cancel.clone(),
             }))
         }
     }
@@ -355,22 +400,39 @@ mod tests {
     struct Rig {
         clock: Arc<Clock>,
         cancelled: Arc<AtomicU64>,
+        connected_at_cancel: Arc<Mutex<Vec<bool>>>,
         sup: Supervisor,
     }
 
     fn rig(cores: Vec<Result<String, String>>, subs: Vec<Vec<(u64, Got)>>) -> Rig {
+        rig_slow(cores, subs, 0)
+    }
+
+    fn rig_slow(
+        cores: Vec<Result<String, String>>,
+        subs: Vec<Vec<(u64, Got)>>,
+        connect_ms: u64,
+    ) -> Rig {
         let clock = Arc::new(Clock::default());
         let cancelled = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(std::sync::OnceLock::new());
+        let connected_at_cancel = Arc::new(Mutex::new(Vec::new()));
         let source = Scripted {
             clock: clock.clone(),
             cores: cores.into(),
             subs: subs.into_iter().map(VecDeque::from).collect(),
             cancelled: cancelled.clone(),
+            connect_ms,
+            shared: shared.clone(),
+            connected_at_cancel: connected_at_cancel.clone(),
         };
+        let sup = Supervisor::new(Box::new(source));
+        shared.set(sup.shared.clone()).unwrap();
         Rig {
             clock,
             cancelled,
-            sup: Supervisor::new(Box::new(source)),
+            connected_at_cancel,
+            sup,
         }
     }
 
@@ -478,6 +540,11 @@ mod tests {
                 r.cancelled.load(Ordering::SeqCst),
                 1,
                 "{name}: the lost subscription is cancelled"
+            );
+            assert_eq!(
+                *r.connected_at_cancel.lock().unwrap(),
+                [false],
+                "{name}: down before the cancel"
             );
             assert!(r.connected(), "{name}");
             assert_eq!(
@@ -608,6 +675,109 @@ mod tests {
             s.core_changes,
             [("core-a".to_string(), "core-b".to_string())]
         );
+    }
+
+    #[test]
+    fn a_line_read_past_the_deadline_does_not_hide_the_silence() {
+        // The supervisor was not scheduled for 40 s; then a heartbeat was waiting.
+        let late = format!(
+            "LATE 40000 {}",
+            json!({"jsonrpc": "2.0", "method": "heartbeat", "params": {"seq": 0}})
+        );
+        let mut r = rig(
+            vec![],
+            vec![
+                vec![
+                    (0, snap(0, vec![agent("t1", "working")])),
+                    (0, Got::Line(late)),
+                ],
+                vec![(0, snap(1, vec![agent("t1", "working")]))],
+            ],
+        );
+        r.turns(3);
+        assert!(!r.connected(), "the late line did not count");
+        let s = r.sup.shared.lock().unwrap();
+        assert_eq!(s.outages.len(), 1);
+        assert_eq!(s.outages[0].from, 0, "lost since the last line");
+    }
+
+    #[test]
+    fn the_deadline_starts_when_the_subscription_does() {
+        // Start and status take 30 s; the snapshot comes 10 s after the subscription: past 35 s from before the
+        // start, well inside 35 s from the subscription.
+        let mut r = rig_slow(
+            vec![],
+            vec![vec![(40_000, snap(0, vec![agent("t1", "idle")]))]],
+            30_000,
+        );
+        r.until(45_000);
+        assert!(
+            r.connected(),
+            "a slow start does not eat the new subscription's 35 s"
+        );
+        assert_eq!(r.subscriptions(), 1);
+        // The snapshot at 40 s renews it; silent after that, lost at 40 + 35 s.
+        r.until(40_000 + DEADLINE_MS + 1000);
+        assert!(!r.connected());
+    }
+
+    #[test]
+    fn a_flapping_feed_is_counted_whole_within_an_attach() {
+        let mut s = Shared::default();
+        // 200 one-second outages, five seconds apart: far more than any small cap.
+        for i in 0..200u64 {
+            s.down(i * 5000, "x");
+            s.up(i * 5000 + 1000);
+        }
+        assert_eq!(s.lost_secs(0, 1_000_000), Some(200));
+        // Back within two retries: one outage, reopened.
+        let mut s = Shared::default();
+        s.down(0, "x");
+        s.up(1000);
+        s.down(2500, "x");
+        s.up(3000);
+        assert_eq!(
+            s.outages,
+            [Outage {
+                from: 0,
+                to: Some(3000)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_changed_core_forgets_what_this_board_saw() {
+        let mut r = rig(
+            vec![Ok("core-a".into()), Ok("core-b".into())],
+            vec![
+                vec![
+                    (0, snap(0, vec![agent("t1", "idle")])),
+                    (0, Got::End(End::Eof)),
+                ],
+                vec![(0, snap(0, vec![agent("t1", "idle")]))],
+            ],
+        );
+        r.turns(2);
+        {
+            let mut s = r.sup.shared.lock().unwrap();
+            s.model.apply_line(
+                &json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": 1, "terminal": "t1", "type": "turn", "data": {"turn": 1}}}).to_string(),
+                0,
+            );
+            s.model.mark_seen("t1");
+        }
+        assert_eq!(r.rows(), [("t1".into(), "idle")]);
+        r.turns(1);
+        r.until(3 * RETRY_MS);
+        r.turns(2);
+        // Core b's t1 at turn 0 is idle either way; at turn 1 it is done, not seen.
+        let mut s = r.sup.shared.lock().unwrap();
+        s.model.apply_line(
+            &json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": 1, "terminal": "t1", "type": "turn", "data": {"turn": 1}}}).to_string(),
+            0,
+        );
+        let rows: Vec<&str> = s.model.rows().iter().map(|(st, _)| st.word()).collect();
+        assert_eq!(rows, ["done"]);
     }
 
     #[test]

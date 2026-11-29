@@ -19,6 +19,7 @@ fn fake_hc(dir: &Path) -> String {
     format!(
         r#"#!/bin/sh
 D='{d}'
+env | grep '^HC_' >> "$D/hc-env.log"
 case "$1" in
   --version) echo "hc 0.1.22" ;;
   server)
@@ -35,6 +36,7 @@ case "$1" in
     echo "$*" >> "$D/attach.log"
     case "$(cat "$D/attach-mode" 2>/dev/null)" in
       killed) kill -9 $$ ;;
+      rawkill) stty raw -echo; kill -9 $$ ;;
       detach)
         stty raw -echo
         while :; do
@@ -57,6 +59,8 @@ esac
 }
 
 struct Board {
+    // The pty's mode before the board started.
+    first: libc::termios,
     dir: PathBuf,
     master: std::fs::File,
     out: Arc<Mutex<Vec<u8>>>,
@@ -65,6 +69,10 @@ struct Board {
 
 impl Board {
     fn start(events: &str, attach: &str) -> Board {
+        Board::start_with(events, attach, &[])
+    }
+
+    fn start_with(events: &str, attach: &str, extra: &[(&str, &str)]) -> Board {
         let dir = std::env::temp_dir().join(format!(
             "mxb-{}-{}",
             std::process::id(),
@@ -94,10 +102,14 @@ impl Board {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                &raw mut size,
             )
         };
         assert_eq!(made, 0, "openpty");
+        // SAFETY: a zeroed termios for tcgetattr to fill, read from the fresh pty.
+        let mut first: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: openpty's slave descriptor and a live termios.
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut first) }, 0);
         // SAFETY: openpty's descriptors, owned here.
         let (master, slave) = unsafe {
             (
@@ -113,6 +125,7 @@ impl Board {
             .env("HOME", dir.join("home"))
             .env("TERM", "xterm-256color")
             .env("MUX_AGENTS_STATE", dir.join("state"))
+            .envs(extra.iter().copied())
             .current_dir(&dir)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -141,6 +154,7 @@ impl Board {
             }
         });
         let board = Board {
+            first,
             dir,
             master,
             out,
@@ -180,6 +194,19 @@ impl Board {
         });
         // Then one frame drawn after it.
         std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // The pty's mode, as the shell after the board would get it.
+    fn mode(&self) -> libc::termios {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a zeroed termios for tcgetattr to fill.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: the pty master (its line settings are the slave's) and a live termios.
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut t) },
+            0
+        );
+        t
     }
 
     fn running(&mut self) -> bool {
@@ -294,9 +321,51 @@ fn a_killed_attach_comes_back_to_the_board() {
 }
 
 #[test]
+fn an_attach_killed_in_raw_mode_leaves_the_terminal_as_it_was() {
+    let mut b = Board::start("", "rawkill");
+    let before = b.first;
+    b.type_(b"\r");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.back(1);
+    b.quit();
+    let after = b.mode();
+    let cooked = libc::ICANON | libc::ECHO;
+    assert_eq!(before.c_lflag & cooked, cooked, "the pty started cooked");
+    assert_eq!(
+        after.c_lflag & cooked,
+        cooked,
+        "the board restored the attach's raw mode"
+    );
+}
+
+#[test]
+fn no_inherited_hc_variable_reaches_any_hc_call() {
+    let mut b = Board::start_with(
+        "",
+        "read",
+        &[
+            ("HC_SESSION", "inherited"),
+            ("HC_SOCKET", "/nowhere/h.sock"),
+            ("HC_TERMINAL_ID", "t9"),
+        ],
+    );
+    b.type_(b"\r");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.back(1);
+    b.quit();
+    // Every call (`--version`, start, status, events, attach) logged its HC_* variables: none.
+    let log = std::fs::read_to_string(b.dir.join("hc-env.log")).unwrap_or_default();
+    assert_eq!(log, "", "an inherited HC_* reached hc");
+}
+
+#[test]
 fn enter_and_p_are_refused_while_the_feed_is_down() {
     let mut b = Board::start("nosnap", "read");
     b.wait_for("down", |b| b.screen().contains("feed down"));
+    // A refused Enter drops the rest of its read too: the q after it does not quit.
+    b.type_(b"\rq");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(b.running(), "the q after a refused Enter reached the board");
     b.type_(b"\r");
     b.wait_for("the refusal", |b| {
         b.screen().contains("no agent selected") || b.screen().contains("the feed is down")

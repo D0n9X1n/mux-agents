@@ -509,6 +509,7 @@ pub struct Streamed {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     done: bool,
+    code: Option<i32>,
 }
 
 impl Streamed {
@@ -563,10 +564,17 @@ impl Streamed {
         }
         self.done = true;
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.child.kill();
+        self.code = self.child.kill();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+impl Streamed {
+    /// The child's exit code, once `cancel` reaped it: its own code when it had exited, else that of the kill.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.code
     }
 }
 
@@ -618,6 +626,7 @@ pub fn streamed(path: &Path, args: &[&str], env: &[(String, String)]) -> io::Res
         stop,
         reader: Some(reader),
         done: false,
+        code: None,
     })
 }
 
@@ -664,10 +673,14 @@ impl StreamChild {
         true
     }
 
-    // The group while the child is unreaped, so its id names no one else's; then reaped. Stdin closes with it.
-    fn kill(&mut self) {
-        kill_tree(&mut self.0, &Tree);
+    // The group while the child is unreaped, so its id names no one else's; then reaped, its code kept. Stdin
+    // closes with it.
+    fn kill(&mut self) -> Option<i32> {
+        // SAFETY: the group is the unreaped child's own, so its id cannot name anyone else's group yet.
+        unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
+        let code = self.0.wait().ok().map(exit_code);
         drop(self.0.stdin.take());
+        code
     }
 }
 
@@ -766,7 +779,7 @@ mod win_stream {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess, WaitForMultipleObjects,
@@ -1069,7 +1082,7 @@ mod win_stream {
             ok != 0 && inside != 0
         }
 
-        pub fn kill(&mut self, stop: &super::StopSignal) {
+        pub fn kill(&mut self, stop: &super::StopSignal) -> Option<i32> {
             stop.set();
             if !self.reaped {
                 // SAFETY: live job and process handles; 1 is the exit code.
@@ -1081,6 +1094,10 @@ mod win_stream {
                 self.reaped = true;
             }
             drop(self.stdin.take());
+            let mut code = 0u32;
+            // SAFETY: a live process handle, its process ended.
+            (unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } != 0)
+                .then_some(code as i32)
         }
 
         pub fn stop_signal(pipes: &Pipes) -> super::StopSignal {
@@ -1159,7 +1176,13 @@ mod win_stream {
                 }
                 self.posted = false;
             }
-            // SAFETY: the event created in `new`, closed once.
+        }
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            // `finish` ran for every posted read before a Pending goes (the read loop collects both), so the event
+            // is unused here. SAFETY: the event created in `new`, closed once.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.overlapped.hEvent) };
         }
     }
@@ -1280,8 +1303,8 @@ impl StreamChild {
         self.0.contained()
     }
 
-    fn kill(&mut self) {
-        self.0.kill(&self.1);
+    fn kill(&mut self) -> Option<i32> {
+        self.0.kill(&self.1)
     }
 }
 
@@ -1313,15 +1336,16 @@ pub fn guarded(path: &Path, args: &[String], clock: &dyn crate::ctx::Clock) -> i
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
-    let mut child = command.spawn()?;
+    // The watch on stdin first: a thread that cannot start leaves nothing started, never a feed with no guard.
     let (tx, gone) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = [0u8; 4096];
         // Any byte is ignored; the end of the pipe, or an error reading it, is the board gone.
         while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
         let _ = tx.send(());
-    });
+    })?;
+    let mut child = command.spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(exit_code(status));
@@ -2112,6 +2136,8 @@ mod tests {
             started.elapsed()
         );
         s.cancel();
+        // The guard left with its feed's own code, not one of its own or the kill's.
+        assert_eq!(s.exit_code(), Some(3));
     }
 
     #[test]

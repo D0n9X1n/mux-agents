@@ -56,6 +56,22 @@ fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
     }
 }
 
+// The gate's control: a core the fixture starts (no job of ours) answers `captured_env` with the same environment,
+// so a status that does not answer after a `captured` start is the core gone, not another environment.
+#[test]
+fn captured_calls_reach_a_core_the_fixture_started() {
+    let dir = root();
+    let hc = PrivateCore::installed();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut core = PrivateCore::new(hc.clone(), &dir, &path);
+    let env = env_of(&core);
+    core.start();
+    let first = status(&hc, &env);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(status(&hc, &env)["pid"], first["pid"]);
+    assert!(core.stop());
+}
+
 // Decision 2: the core `captured` started (its kill-on-close job closed since) and a feed run and cancelled leave the
 // same core answering. Events come one per line.
 #[test]
@@ -68,6 +84,16 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     let started =
         spawn::captured_env(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
     assert_eq!(started.code, 0, "{started:?}");
+    // What the start said: the core it started (or found), and whether that process outlived the call's job.
+    let said: Value = serde_json::from_str(started.stdout.trim()).unwrap_or(Value::Null);
+    let pid = said["pid"].as_u64().map(|p| p as u32);
+    let table = mux_agent::proc::host().table().unwrap_or_default();
+    let alive = pid.is_some_and(|p| table.iter().any(|r| r.pid == p));
+    eprintln!("decision 2: start said pid {pid:?}; after its job closed, alive {alive}");
+    assert!(
+        alive,
+        "decision 2 gate: the core a captured start launched did not outlive the call's kill-on-close job"
+    );
     let before = status(&hc, &env);
     // The fixture's own start finds it running (no new core) and owns it from here: it stops and sweeps it.
     core.start();
@@ -155,7 +181,8 @@ mod pty {
         dir: PathBuf,
         env: Vec<(String, String)>,
         hc: PathBuf,
-        pid: Option<u32>,
+        // The core this fixture started, by pid and process start, for a kill only if its stop fails.
+        pid: Option<(u32, Option<i64>)>,
     }
 
     impl DefaultCore {
@@ -196,7 +223,9 @@ mod pty {
             let status: Value =
                 serde_json::from_str(self.hc(&["server", "status", "--json"]).stdout.trim())
                     .unwrap();
-            self.pid = status["pid"].as_u64().map(|p| p as u32);
+            let pid = status["pid"].as_u64().map(|p| p as u32);
+            let table = mux_agent::proc::host().table().unwrap();
+            self.pid = pid.map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
             // The socket is ours: under this fixture's runtime folder, never the user's.
             assert!(
                 std::fs::read_dir(self.dir.join("run"))
@@ -210,10 +239,13 @@ mod pty {
 
     impl Drop for DefaultCore {
         fn drop(&mut self) {
-            let _ = self.hc(&["server", "stop"]);
-            if let Some(pid) = self.pid {
-                // SAFETY: the private core this fixture started, if it did not stop.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            let stopped = self.hc(&["server", "stop"]).code == 0;
+            // Only a core that would not stop is killed, and only the very process this fixture started.
+            if !stopped && let Some((pid, start)) = self.pid {
+                let host = mux_agent::proc::host();
+                if let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
+                    host.kill(opened);
+                }
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -241,7 +273,7 @@ mod pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut size,
+                    &raw mut size,
                 )
             };
             assert_eq!(made, 0);
@@ -326,6 +358,58 @@ mod pty {
             .find(|l| l.contains(name))
             .unwrap_or("")
             .to_string()
+    }
+
+    // The board killed outright while its core is frozen: the guard and `hc events` go within 2 s (the guard sees its
+    // stdin end; `hc events` alone would wait on the frozen core), and the core is untouched.
+    #[test]
+    fn a_board_killed_with_its_core_frozen_takes_guard_and_feed_along() {
+        let mut core = DefaultCore::new(PrivateCore::installed());
+        core.start();
+        let (core_pid, _) = core.pid.unwrap();
+        let board = Pty::board(&core.env, &core.dir);
+        board.wait("the board", |f| f.contains("live"));
+        let board_pid = board.child.id();
+        let table = mux_agent::proc::host().table().unwrap();
+        let child_of = |table: &[mux_agent::proc::Row], parent: u32, word: &str| {
+            table
+                .iter()
+                .find(|r| {
+                    r.ppid == parent && r.argv.as_ref().is_some_and(|a| a.iter().any(|x| x == word))
+                })
+                .map(|r| r.pid)
+        };
+        let guard = child_of(&table, board_pid, "feed-guard").expect("the guard under the board");
+        let events = child_of(&table, guard, "events").expect("hc events under the guard");
+        // SAFETY: the private core this test started, then the board it started.
+        unsafe {
+            libc::kill(core_pid as libc::pid_t, libc::SIGSTOP);
+            libc::kill(board_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        let gone = loop {
+            let table = mux_agent::proc::host().table().unwrap_or_default();
+            let left: Vec<u32> = [guard, events]
+                .into_iter()
+                .filter(|p| table.iter().any(|r| r.pid == *p))
+                .collect();
+            if left.is_empty() || Instant::now() >= end {
+                break left;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // SAFETY: the frozen private core, thawed before any assertion can end the test.
+        unsafe { libc::kill(core_pid as libc::pid_t, libc::SIGCONT) };
+        assert!(
+            gone.is_empty(),
+            "still running 2 s after the board: {gone:?}"
+        );
+        let table = mux_agent::proc::host().table().unwrap();
+        assert!(
+            table.iter().any(|r| r.pid == core_pid),
+            "the core was touched"
+        );
+        drop(board);
     }
 
     #[test]

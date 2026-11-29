@@ -103,6 +103,27 @@ mod term {
         unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
     }
 
+    /// The terminal's mode when the board started, put back after each attach: an attach killed in raw mode leaves
+    /// that raw mode behind, and the board's own setup would otherwise save it as the mode to restore at the end.
+    pub struct Mode(Option<libc::termios>);
+
+    pub fn mode() -> Mode {
+        // SAFETY: a zeroed termios for tcgetattr to fill; read only when it succeeds.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: stdin and a live termios.
+        let ok = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } == 0;
+        Mode(ok.then_some(t))
+    }
+
+    impl Mode {
+        pub fn restore(&self) {
+            if let Some(t) = &self.0 {
+                // SAFETY: the mode tcgetattr gave.
+                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, t) };
+            }
+        }
+    }
+
     /// SIGINT and SIGQUIT ignored while an attach runs (the child inherits it); the actions they had.
     pub struct Quiet([libc::sighandler_t; 2]);
 
@@ -131,8 +152,9 @@ mod term {
 mod term {
     use super::Size;
     use windows_sys::Win32::System::Console::{
-        CONSOLE_SCREEN_BUFFER_INFO, FlushConsoleInputBuffer, GetConsoleScreenBufferInfo,
-        GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+        CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+        FlushConsoleInputBuffer, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     };
 
     pub fn size() -> Option<Size> {
@@ -153,19 +175,57 @@ mod term {
         unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
     }
 
-    /// Ctrl-C and Ctrl-Break ignored while an attach runs (the child inherits it).
+    /// The console's input and output modes when the board started, put back after each attach.
+    pub struct Mode([Option<CONSOLE_MODE>; 2]);
+
+    pub fn mode() -> Mode {
+        let read = |std| {
+            let mut m: CONSOLE_MODE = 0;
+            // SAFETY: the process's own handle and a live mode.
+            (unsafe { GetConsoleMode(GetStdHandle(std), &mut m) } != 0).then_some(m)
+        };
+        Mode([read(STD_INPUT_HANDLE), read(STD_OUTPUT_HANDLE)])
+    }
+
+    impl Mode {
+        pub fn restore(&self) {
+            for (std, m) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE]
+                .into_iter()
+                .zip(self.0)
+            {
+                if let Some(m) = m {
+                    // SAFETY: the process's own handle and the mode it had.
+                    unsafe { SetConsoleMode(GetStdHandle(std), m) };
+                }
+            }
+        }
+    }
+
+    // The board's own handler while an attach runs: Ctrl-C and Ctrl-Break end the attach, never the board.
+    unsafe extern "system" fn swallow(event: u32) -> windows_sys::core::BOOL {
+        (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
+    }
+
+    /// Ctrl-C ignored (a flag the child inherits) and both Ctrl-C and Ctrl-Break swallowed by the board while an
+    /// attach runs.
     pub struct Quiet;
 
     pub fn quiet() -> Quiet {
-        // SAFETY: a null handler with TRUE ignores Ctrl-C for this process and the children it starts.
-        unsafe { SetConsoleCtrlHandler(None, 1) };
+        // SAFETY: a null handler with TRUE ignores Ctrl-C; `swallow` is a valid handler for the process's life.
+        unsafe {
+            SetConsoleCtrlHandler(None, 1);
+            SetConsoleCtrlHandler(Some(swallow), 1);
+        }
         Quiet
     }
 
     impl Drop for Quiet {
         fn drop(&mut self) {
-            // SAFETY: back to the default.
-            unsafe { SetConsoleCtrlHandler(None, 0) };
+            // SAFETY: the handler added in `quiet`, then the Ctrl-C flag back to the default.
+            unsafe {
+                SetConsoleCtrlHandler(Some(swallow), 0);
+                SetConsoleCtrlHandler(None, 0);
+            }
         }
     }
 }
@@ -191,7 +251,6 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
     {
         return refuse(2, "usage", "board needs a terminal");
     }
-    let hc = crate::hc::connect(ctx)?.binary().to_path_buf();
     let vars: Vec<(String, String)> = ctx
         .env
         .iter()
@@ -199,6 +258,12 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
         .collect();
     let env = hcenv::default_env(vars.clone());
     let remove = hcenv::hc_names(vars);
+    // Found on PATH and its version checked with the board's environment: no inherited HC_* reaches any hc call.
+    let hc = crate::hc::locate(ctx)?;
+    let version = spawn::captured_env(&hc, &["--version"], CALL, &env);
+    if !version.is_ok_and(|out| out.code == 0 && crate::hc::version_ok(&out.stdout)) {
+        return refuse(1, "hc", crate::hc::INSTALL);
+    }
     let source = HcSource {
         hc: hc.clone(),
         exe: ctx.exe.clone(),
@@ -217,6 +282,7 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
     };
     let keys = Keymap::default();
     let ticks = WallTicks::new();
+    let mode = term::mode();
     let board = Board {
         shared: &shared,
         hc: &hc,
@@ -225,6 +291,7 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
         keys: &keys,
         ctx,
         ticks: &ticks,
+        mode: &mode,
     };
     let result = run(&board);
     stop.store(true, Ordering::SeqCst);
@@ -258,6 +325,7 @@ struct Board<'a> {
     keys: &'a Keymap,
     ctx: &'a Ctx,
     ticks: &'a WallTicks,
+    mode: &'a term::Mode,
 }
 
 fn run(board: &Board) -> Res<()> {
@@ -279,13 +347,18 @@ fn run(board: &Board) -> Res<()> {
         // Draw.
         {
             let mut s = lock(shared);
-            let bell = !s.model.take_alerts().is_empty();
+            let bell = ui::bells(s.model.take_alerts().len());
             if let Some((old, new)) = s.core_changed.take() {
-                notice = Some(format!(
+                let changed = format!(
                     "the core changed: {} is now {}",
                     old.chars().take(8).collect::<String>(),
                     new.chars().take(8).collect::<String>()
-                ));
+                );
+                // Beside what the notice already says (an outage while away), never in its place.
+                notice = Some(match notice.take() {
+                    Some(said) => format!("{said} \u{b7} {changed}"),
+                    None => changed,
+                });
             }
             let rows = s.model.rows();
             cursor.fix(&rows);
@@ -303,11 +376,7 @@ fn run(board: &Board) -> Res<()> {
             };
             let lines = ui::lines(&view, size, look, keys);
             drop(s);
-            out(&format!(
-                "{}{}",
-                if bell { "\u{7}" } else { "" },
-                ui::frame(&lines)
-            ));
+            out(&format!("{}{}", bell, ui::frame(&lines)));
         }
         // One wait for keys.
         let reads = match input.wait(&SystemClock, Duration::from_millis(200)) {
@@ -333,7 +402,11 @@ fn run(board: &Board) -> Res<()> {
                     quit = true;
                     break;
                 }
-                Cmd::Refused(why) => notice = Some(why.to_string()),
+                Cmd::Refused(why) => {
+                    notice = Some(why.to_string());
+                    // As for an accepted one: what came after the key in this read is dropped.
+                    break;
+                }
                 Cmd::Attach { address, observe } => {
                     // The keys after it in this read belong to the agent, never to the board: dropped.
                     attach = Some((address, observe));
@@ -372,9 +445,11 @@ fn attach_one(
         remove,
         ctx,
         ticks,
+        mode,
         ..
     } = *board;
     let since = ticks.now_ms();
+    let core = lock(shared).core.clone();
     // What was typed after the key, before the attach takes the terminal, is nobody's.
     term::flush();
     // Raw mode and mouse reports off, the board's signal handlers put back.
@@ -396,11 +471,16 @@ fn attach_one(
     };
     // Whatever was typed into the attach and not read (keys at ctrl+\) is nobody's either.
     term::flush();
+    // The mode the board started in, whatever the attach left (one killed in raw mode leaves raw mode), so the
+    // board's setup saves the right mode to restore when it ends.
+    mode.restore();
     let input = input::open(&ctx.env);
     out(ENTER);
     let now = ticks.now_ms();
     let mut s = lock(shared);
-    s.model.mark_seen(address);
+    if seen_after(&code, core.as_deref(), s.core.as_deref()) {
+        s.model.mark_seen(address);
+    }
     let mut said = s
         .lost_secs(since, now)
         .map(|secs| format!("feed lost {secs} s while you were away"));
@@ -413,9 +493,33 @@ fn attach_one(
     Ok((input, said))
 }
 
+/// Whether coming back from an attach counts as having seen the row: only when the attach ran, on the core the
+/// row was on.
+fn seen_after(code: &std::io::Result<i32>, before: Option<&str>, after: Option<&str>) -> bool {
+    code.is_ok() && before.is_some() && before == after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_is_seen_only_after_an_attach_that_ran_on_the_same_core() {
+        let ran: std::io::Result<i32> = Ok(0);
+        let killed: std::io::Result<i32> = Ok(137);
+        let failed: std::io::Result<i32> = Err(std::io::ErrorKind::NotFound.into());
+        assert!(seen_after(&ran, Some("a"), Some("a")));
+        assert!(
+            seen_after(&killed, Some("a"), Some("a")),
+            "it ran, and the person was there"
+        );
+        assert!(!seen_after(&failed, Some("a"), Some("a")), "never shown");
+        assert!(
+            !seen_after(&ran, Some("a"), Some("b")),
+            "another core's terminal now"
+        );
+        assert!(!seen_after(&ran, None, None));
+    }
 
     #[test]
     fn the_core_id_comes_from_server_status() {

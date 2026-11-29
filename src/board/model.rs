@@ -87,10 +87,11 @@ impl Terminal {
         })
     }
 
+    /// Herdr's rule: `herdr.pinned` present with any nonempty value (`0` and `false` included).
     pub fn pinned(&self) -> bool {
         self.labels
             .get("herdr.pinned")
-            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+            .is_some_and(|v| !v.is_empty())
     }
 
     /// A mux-agents member: `mux.managed=1` with a `mux.id`. Its team and name, for the row.
@@ -172,14 +173,14 @@ impl Model {
         let Some(seq) = params.get("seq").and_then(Value::as_u64) else {
             return Step::Applied;
         };
-        let Some(address) = params.get("terminal").and_then(Value::as_str) else {
+        if method == "heartbeat" {
             // A heartbeat names the current seq: anything newer was lost.
             return if seq > current {
                 Step::Resubscribe("a gap in the feed")
             } else {
                 Step::Applied
             };
-        };
+        }
         if seq <= current {
             return Step::Stale;
         }
@@ -187,9 +188,12 @@ impl Model {
             return Step::Resubscribe("a gap in the feed");
         }
         self.seq = Some(seq);
-        let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
-        let data = params.get("data").cloned().unwrap_or(Value::Null);
-        self.event(address, kind, &data, now_ms);
+        // An event of no terminal (a document's `doc`) keeps the order and changes no row.
+        if let Some(address) = params.get("terminal").and_then(Value::as_str) {
+            let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
+            let data = params.get("data").cloned().unwrap_or(Value::Null);
+            self.event(address, kind, &data, now_ms);
+        }
         Step::Applied
     }
 
@@ -211,7 +215,13 @@ impl Model {
     fn event(&mut self, address: &str, kind: &str, data: &Value, now_ms: u64) {
         let before = self.state_of(address);
         match kind {
-            "created" => {
+            "finished" | "removed" => {
+                self.terminals.remove(address);
+            }
+            // `created`, `restarted` and any event that carries the whole record: the row as it now is (a
+            // restarted terminal comes back after its `finished`).
+            _ if data.get("address").is_some() => {
+                self.terminals.remove(address);
                 if let Some(t) = Terminal::from_json(data) {
                     self.terminals.insert(t.address.clone(), t);
                 }
@@ -239,12 +249,6 @@ impl Model {
                         .collect();
                 }
             }
-            "finished" | "exited" | "removed" | "killed" => {
-                self.terminals.remove(address);
-            }
-            _ if data.get("state").and_then(Value::as_str) == Some("finished") => {
-                self.terminals.remove(address);
-            }
             _ => {}
         }
         if before != Some(State::NeedsYou) && self.state_of(address) == Some(State::NeedsYou) {
@@ -262,6 +266,11 @@ impl Model {
         if let Some(t) = self.terminals.get(address) {
             self.local_seen.insert(address.to_string(), t.turn);
         }
+    }
+
+    /// The core changed: the turns this board saw were another core's terminals.
+    pub fn forget_seen(&mut self) {
+        self.local_seen.clear();
     }
 
     /// Rows that entered "needs you" since the last call, each once.
@@ -309,6 +318,11 @@ mod tests {
         json!({"jsonrpc": "2.0", "method": "event",
             "params": {"seq": seq, "terminal": address, "type": kind, "data": data}})
         .to_string()
+    }
+
+    fn doc(seq: u64) -> String {
+        json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": seq, "type": "doc", "data": {"name": "x"}}})
+            .to_string()
     }
 
     fn heartbeat(seq: u64) -> String {
@@ -371,7 +385,7 @@ mod tests {
                     term("t4", Some("blocked"), 0, json!({})),
                     term("t5", None, 0, json!({})),
                     finished,
-                    term("t7", Some("idle"), 0, json!({"herdr.pinned": "1"})),
+                    term("t7", Some("idle"), 0, json!({"herdr.pinned": "false"})),
                 ],
             ),
             0,
@@ -498,6 +512,61 @@ mod tests {
         m.reset();
         m.apply_line(&snap(6, vec![term("t1", Some("idle"), 3, json!({}))]), 0);
         assert_eq!(states(&m), [("t1".into(), "idle")]);
+    }
+
+    #[test]
+    fn a_terminals_restart_brings_its_row_back_and_a_doc_event_keeps_the_order() {
+        let mut m = Model::default();
+        m.apply_line(&snap(0, vec![term("t1", Some("working"), 0, json!({}))]), 0);
+        m.apply_line(
+            &ev(
+                1,
+                "t1",
+                "finished",
+                json!({"exit_code": null, "reason": "lost"}),
+            ),
+            0,
+        );
+        assert!(m.rows().is_empty());
+        // hc's `restarted` carries the whole record, its status cleared; then a status.
+        m.apply_line(&ev(2, "t1", "restarted", term("t1", None, 0, json!({}))), 0);
+        m.apply_line(
+            &ev(
+                3,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "blocked"}}),
+            ),
+            0,
+        );
+        assert_eq!(states(&m), [("t1".into(), "needs you")]);
+        // A document event is in the order, of no terminal: applied, not a gap.
+        assert_eq!(m.apply_line(&doc(4), 0), Step::Applied);
+        assert_eq!(
+            m.apply_line(&ev(5, "t1", "turn", json!({"turn": 1})), 0),
+            Step::Applied
+        );
+        // The labels event carries the whole set.
+        m.apply_line(
+            &ev(6, "t1", "labels", json!({"labels": {"herdr.pinned": "0"}})),
+            0,
+        );
+        assert!(
+            m.rows()[0].1.pinned(),
+            "any nonempty herdr.pinned is pinned, as in Herdr"
+        );
+        m.apply_line(&ev(7, "t1", "labels", json!({"labels": {}})), 0);
+        assert!(!m.rows()[0].1.pinned());
+    }
+
+    #[test]
+    fn a_changed_core_forgets_what_was_seen() {
+        let mut m = Model::default();
+        m.apply_line(&snap(0, vec![term("t1", Some("idle"), 2, json!({}))]), 0);
+        m.mark_seen("t1");
+        assert_eq!(states(&m), [("t1".into(), "idle")]);
+        m.forget_seen();
+        assert_eq!(states(&m), [("t1".into(), "done")]);
     }
 
     #[test]

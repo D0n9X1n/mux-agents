@@ -88,7 +88,13 @@ pub fn on_key(
     rows: &[(State, &Terminal)],
     connected: bool,
 ) -> Cmd {
+    // The row the person chose went (it finished between the frame they saw and the key): never take over the one
+    // that slid into its place.
+    let gone = cursor.address.is_some() && cursor.index(rows).is_none();
     cursor.fix(rows);
+    if gone && matches!(event, Event::Enter | Event::Peek) {
+        return Cmd::Refused("that agent is gone");
+    }
     let at = cursor.index(rows);
     let last = rows.len().saturating_sub(1);
     match event {
@@ -432,25 +438,32 @@ pub fn lines(view: &View, size: Size, look: Look, keys: &Keymap) -> Vec<String> 
         // Scrolled just enough to keep the selection on screen.
         let first = selected.map_or(0, |s| (s + 1).saturating_sub(room));
         for (at, (state, t)) in rows.iter().enumerate().skip(first).take(room) {
-            let over = if Some(at) == selected {
-                Some(SELECTED)
-            } else if !shared.connected {
-                Some(DIM)
-            } else {
-                None
+            let chosen = Some(at) == selected;
+            // Grey while down, the selected row too; the chosen row is reversed and marked, so it shows without
+            // color as well.
+            let over = match (chosen, shared.connected) {
+                (true, true) => Some(SELECTED),
+                (true, false) => Some(Style {
+                    dim: true,
+                    ..SELECTED
+                }),
+                (false, false) => Some(DIM),
+                (false, true) => None,
             };
-            out.push(line(
-                &row_line(*state, t, view.now_ms, look),
-                w,
-                look.color,
-                over,
-            ));
+            let mut segs = vec![(if chosen { "\u{203a} " } else { "  " }.to_string(), PLAIN)];
+            segs.extend(row_line(*state, t, view.now_ms, look));
+            out.push(line(&segs, w, look.color, over));
         }
     }
     out.truncate(h - 1);
     out.resize(h - 1, String::new());
     out.push(line(&[(hint(keys), DIM)], w, look.color, None));
     out
+}
+
+/// One terminal bell per row that started needing the person.
+pub fn bells(alerts: usize) -> String {
+    "\u{7}".repeat(alerts)
 }
 
 /// One frame as the side bar writes them: synchronized output, home, each line then erase-to-end, erase-below.
@@ -734,7 +747,9 @@ mod tests {
             to: None,
         });
         s.reason = Some("the feed closed".into());
-        let c = Cursor::default();
+        // As the board draws: the cursor on the only row.
+        let mut c = Cursor::default();
+        c.fix(&s.model.rows());
         let out = draw(
             &s,
             &c,
@@ -752,6 +767,60 @@ mod tests {
         // Every row dim, none red.
         assert!(out[1].contains("\u{1b}[2"), "{:?}", out[1]);
         assert!(!out[1].contains("31m"), "{:?}", out[1]);
+    }
+
+    #[test]
+    fn the_selected_row_is_marked_without_color() {
+        let s = shared(many(3), true);
+        let mut c = Cursor::default();
+        let rows = s.model.rows();
+        c.fix(&rows);
+        on_key(Event::Down, &mut c, &rows, true);
+        let out = draw(
+            &s,
+            &c,
+            Size {
+                width: 80,
+                height: 10,
+            },
+            false,
+        );
+        let marked: Vec<&String> = out.iter().filter(|l| l.starts_with('\u{203a}')).collect();
+        assert_eq!(marked.len(), 1, "{out:?}");
+        assert!(marked[0].contains("agent-t1"), "{marked:?}");
+    }
+
+    #[test]
+    fn enter_on_a_row_that_went_is_refused_not_moved() {
+        let mut s = shared(many(2), true);
+        let mut c = Cursor::default();
+        c.fix(&s.model.rows());
+        assert_eq!(c.address.as_deref(), Some("t0"));
+        // t0 finishes between the frame and the key.
+        s.model.apply_line(
+            &json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": 1, "terminal": "t0", "type": "finished", "data": {}}}).to_string(),
+            0,
+        );
+        let rows = s.model.rows();
+        assert_eq!(
+            on_key(Event::Enter, &mut c, &rows, true),
+            Cmd::Refused("that agent is gone")
+        );
+        // Now on the row in its place, which a second Enter takes.
+        assert_eq!(c.address.as_deref(), Some("t1"));
+        assert_eq!(
+            on_key(Event::Enter, &mut c, &rows, true),
+            Cmd::Attach {
+                address: "t1".into(),
+                observe: false
+            }
+        );
+    }
+
+    #[test]
+    fn each_row_that_starts_needing_you_rings_once() {
+        assert_eq!(bells(0), "");
+        assert_eq!(bells(2), "\u{7}\u{7}");
     }
 
     #[test]
