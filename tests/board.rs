@@ -1,0 +1,308 @@
+//! `mux-agent board` on a real terminal (a pty) against a fake `hc` (spec A, PTY tests): the board's keys stop at an
+//! attach, what was typed around it reaches nobody, and a killed attach comes back to the board. The live tests on a
+//! private core are in live_board.rs.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SNAPSHOT: &str = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"alpha","cwd":"/tmp/demo/alpha","state":"live","status":{"app":"claude","state":"working"},"status_ms":0,"turn":0,"labels":{}}]}"#;
+
+// The fake hc: `--version`, `server start|status`, `events` (by `events-mode`) and `attach` (by `attach-mode`), each
+// attach logged. `stty` is the attach's own raw mode, as hc's.
+fn fake_hc(dir: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+D='{d}'
+case "$1" in
+  --version) echo "hc 0.1.22" ;;
+  server)
+    case "$2" in
+      start) exit 0 ;;
+      status) echo '{{"core":{{"id":"fakecore0123456789abcdef","name":"x"}},"pid":1}}' ;;
+    esac ;;
+  events)
+    case "$(cat "$D/events-mode" 2>/dev/null)" in
+      nosnap) exit 3 ;;
+      *) printf '%s\n' '{snap}'; exec sleep 600 ;;
+    esac ;;
+  attach)
+    echo "$*" >> "$D/attach.log"
+    case "$(cat "$D/attach-mode" 2>/dev/null)" in
+      killed) kill -9 $$ ;;
+      detach)
+        stty raw -echo
+        while :; do
+          c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' ')
+          [ "$c" = 1c ] && break
+        done
+        : > "$D/detached"
+        sleep 1
+        stty sane ;;
+      *)
+        stty raw -echo min 0 time 15
+        dd bs=256 count=1 2>/dev/null > "$D/attach.got"
+        stty sane ;;
+    esac ;;
+esac
+"#,
+        d = dir.display(),
+        snap = SNAPSHOT
+    )
+}
+
+struct Board {
+    dir: PathBuf,
+    master: std::fs::File,
+    out: Arc<Mutex<Vec<u8>>>,
+    child: Child,
+}
+
+impl Board {
+    fn start(events: &str, attach: &str) -> Board {
+        let dir = std::env::temp_dir().join(format!(
+            "mxb-{}-{}",
+            std::process::id(),
+            mux_agent::util::hex_id().unwrap()
+        ));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::write(dir.join("events-mode"), events).unwrap();
+        std::fs::write(dir.join("attach-mode"), attach).unwrap();
+        let hc = bin.join("hc");
+        std::fs::write(&hc, fake_hc(&dir)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut master, mut slave) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid out pointers and a window size.
+        let made = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert_eq!(made, 0, "openpty");
+        // SAFETY: openpty's descriptors, owned here.
+        let (master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+        command
+            .arg("board")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", dir.join("home"))
+            .env("TERM", "xterm-256color")
+            .env("MUX_AGENTS_STATE", dir.join("state"))
+            .current_dir(&dir)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: async-signal-safe calls only: a new session whose controlling terminal is the pty.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        // `command` holds the slave copies until dropped: the reader sees the end once the board is gone.
+        drop(command);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = master.try_clone().unwrap();
+        let sink = out.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let board = Board {
+            dir,
+            master,
+            out,
+            child,
+        };
+        board.wait_for("the first frame", |b| {
+            b.screen().contains("alpha") || b.screen().contains("feed down")
+        });
+        board
+    }
+
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+    }
+
+    fn type_(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+        self.master.flush().unwrap();
+    }
+
+    fn attaches(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("attach.log")).map_or(0, |t| t.lines().count())
+    }
+
+    fn wait_for(&self, what: &str, done: impl Fn(&Board) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done(self) {
+            assert!(Instant::now() < end, "never: {what}\n{}", self.screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // The board took its terminal back after `n` attaches: it enters its screen once more each time.
+    fn back(&self, n: usize) {
+        self.wait_for("the board back", |b| {
+            b.screen().matches("\u{1b}[?1049h").count() > n
+        });
+        // Then one frame drawn after it.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    // `q` ends it, with its reply.
+    fn quit(&mut self) {
+        self.type_(b"q");
+        let end = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() >= end {
+                let screen = self.screen();
+                let tail: String = screen
+                    .chars()
+                    .rev()
+                    .take(1500)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                panic!("q did not end the board\n...{}", tail.escape_debug());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "{}", self.screen());
+        self.wait_for("the reply", |b| b.screen().contains(r#""verb":"board""#));
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn keys_in_the_read_that_holds_enter_never_reach_the_board() {
+    let mut b = Board::start("", "read");
+    // One read: Enter, then `q`. The board stops at Enter; the `q` is dropped, so the board does not quit.
+    b.type_(b"\rq");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.back(1);
+    assert!(
+        b.running(),
+        "the q after Enter reached the board\n{}",
+        b.screen()
+    );
+    assert_eq!(b.attaches(), 1);
+    let log = std::fs::read_to_string(b.dir.join("attach.log")).unwrap();
+    assert_eq!(log.trim(), "attach t1 --history 2000");
+    // The q never reached the attach either: it was in the board's read.
+    assert_eq!(std::fs::read(b.dir.join("attach.got")).unwrap(), b"");
+    b.quit();
+}
+
+#[test]
+fn keys_typed_right_after_enter_never_reach_the_board() {
+    let mut b = Board::start("", "read");
+    b.type_(b"\r");
+    std::thread::sleep(Duration::from_millis(15));
+    b.type_(b"q");
+    b.back(1);
+    assert!(
+        b.running(),
+        "the q typed after Enter reached the board\n{}",
+        b.screen()
+    );
+    assert_eq!(b.attaches(), 1);
+    b.quit();
+}
+
+#[test]
+fn keys_buffered_at_ctrl_backslash_do_nothing() {
+    let mut b = Board::start("", "detach");
+    b.type_(b"p");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    std::thread::sleep(Duration::from_millis(300));
+    b.type_(b"\x1c");
+    b.wait_for("the detach", |b| b.dir.join("detached").exists());
+    // Typed while the attach is leaving and nothing reads: an Enter and a q, which would attach or quit.
+    b.type_(b"\rq");
+    b.back(1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        b.running(),
+        "a key buffered at ctrl+\\ quit the board\n{}",
+        b.screen()
+    );
+    assert_eq!(b.attaches(), 1, "a key buffered at ctrl+\\ attached again");
+    let log = std::fs::read_to_string(b.dir.join("attach.log")).unwrap();
+    assert_eq!(log.trim(), "attach t1 --history 2000 --observe");
+    b.quit();
+}
+
+#[test]
+fn a_killed_attach_comes_back_to_the_board() {
+    let mut b = Board::start("", "killed");
+    b.type_(b"\r");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.wait_for("the board again", |b| {
+        b.screen().contains("the attach ended with 137")
+    });
+    b.back(1);
+    assert!(b.running());
+    b.quit();
+}
+
+#[test]
+fn enter_and_p_are_refused_while_the_feed_is_down() {
+    let mut b = Board::start("nosnap", "read");
+    b.wait_for("down", |b| b.screen().contains("feed down"));
+    b.type_(b"\r");
+    b.wait_for("the refusal", |b| {
+        b.screen().contains("no agent selected") || b.screen().contains("the feed is down")
+    });
+    b.type_(b"p");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(b.attaches(), 0);
+    b.quit();
+}

@@ -63,6 +63,7 @@ flowchart LR
 | `notify` | `notify -On`，`notify -Off` | 由人选择开启：开启期间，每次团队发送还会把一行通知粘贴到每个接收者的终端 |
 | `sidebar` | `sidebar`，`sidebar -Close`，`sidebar -Toggle` | 在你的窗口中打开侧边栏，每个智能体窗口也各有一个；`-Close` 在本会话剩余时间内关闭每个窗口中的侧边栏；`-Toggle` 在有侧边栏显示时关闭它，否则打开它；在 Claude Code 中输入 `/mux-agents-sidebar [open\|close\|toggle]`，在 Copilot CLI 中输入 `/mux-agents:sidebar [open\|close\|toggle]` |
 | `watch` | `watch` | 在此终端中绘制面板；侧边栏运行的就是它 |
+| `board` | `board` | 默认 herdr-core 核心上代理的全屏实时列表，按谁需要你排序；Enter 接管一个，`p` 观看它，`ctrl+\` 回来；不写入任何东西（[面板](Board-zh-CN)） |
 | `version` | `version`，`--version` | 二进制文件的版本，用来分辨窗格运行的是哪一个；在多路复用器之外也能用 |
 | `kept` | `kept`、`kept -Close t7` | 列出团队保留的 shell（`restore` 之后留下的代理之前的终端）；`-Close <address>` 关闭其中一个；只供人使用，在代理窗格中会被拒绝 |
 
@@ -92,6 +93,7 @@ usage: mux-agent answer <pingId> -BodyFile <path> [-Text]
 usage: mux-agent notify (-On | -Off) [-Text]
 usage: mux-agent sidebar [-Close | -Toggle] [-Text]
 usage: mux-agent watch [-Text]
+usage: mux-agent board
 usage: mux-agent version [-Text]
 usage: mux-agent kept [-Close <address>] [-Text]
 ```
@@ -208,7 +210,7 @@ copilot plugin marketplace update mux-agents && copilot plugin update mux-agents
 | `launch` | 代理没有启动：其窗格无法创建，或窗格已创建但客户端没有启动；消息会说明是否关闭了窗格 | 先确认多路复用器能在那里打开窗口或分屏、客户端能在该文件夹中手动启动，关闭留下的窗格，再重新启动代理 |
 | `rmux` | 一次 tmux 或 rmux 调用失败，或回答不符合格式 | 重试；确认 tmux 或 rmux 服务器仍在运行 |
 | `sidebar` | 某个窗格带有侧边栏标签却无法证明是侧边栏、新侧边栏没有启动本插件的 watch，或侧边栏无法关闭 | 按消息处理：用 `kill-pane -t <pane>` 关闭它指出的窗格，或清除其标签 |
-| `usage` | 动词、标志或值有误；任务或状态为空，或任务对客户端命令行而言过长；消息大于 64 KB；代理在命令行上传自由文本；任务、简报或正文文件无法读取、过大或不是 UTF-8；在终端之外运行 `watch` | 按消息中的用法行改正；代理用文件传自由文本 |
+| `usage` | 动词、标志或值有误；任务或状态为空，或任务对客户端命令行而言过长；消息大于 64 KB；代理在命令行上传自由文本；任务、简报或正文文件无法读取、过大或不是 UTF-8；在终端之外运行 `watch` 或 `board` | 按消息中的用法行改正；代理用文件传自由文本 |
 | `internal` | 意外错误：I/O 错误（只显示其类型）、状态文件不是 JSON 或大于 1 MB，或程序 panic | 重试；若反复出现，附上回复提交 issue |
 
 `resume`、修复、`restore` 和 `up` 有各自的拒绝（`life`、`taken`、`session`、`leader`）：见[团队与生命周期](Teams-and-Lifecycle-zh-CN)。邮件的拒绝见[消息与笔记本](Messaging-and-Notebook-zh-CN)。

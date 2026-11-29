@@ -12,6 +12,7 @@ mux-agents 是 Claude Code 和 GitHub Copilot CLI 的插件。在 tmux 或 rmux 
 - [使用](Usage-zh-CN) — 安装、命令、安全检查、要求、升级和故障排查
 - [团队与生命周期](Teams-and-Lifecycle-zh-CN) — 用 `up` 启动团队，启动、停止、恢复和修复代理，并在崩溃或重启后找回团队
 - [侧边栏](Side-Bar-zh-CN) — 侧边栏显示什么、它的按键和鼠标操作，以及它如何绘制
+- [面板](Board-zh-CN) — 默认核心上代理的全屏实时列表：用 Enter 接管一个，用 `p` 观看一个
 - [消息与笔记本](Messaging-and-Notebook-zh-CN) — 代理之间的邮件、邮件如何到达各客户端，以及团队笔记本
 
 ### mux-agents 如何工作

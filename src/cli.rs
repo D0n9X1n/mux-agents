@@ -277,6 +277,16 @@ pub static VERBS: &[VerbDef] = &[
         text: json::lines,
     },
     VerbDef {
+        name: "board",
+        values: &[],
+        switches: &[],
+        min: 0,
+        max: 0,
+        usage: "usage: mux-agent board",
+        handler: crate::board::board,
+        text: json::lines,
+    },
+    VerbDef {
         name: "version",
         values: &[],
         switches: &[],
@@ -479,6 +489,12 @@ fn dispatch(def: &VerbDef, request: &Request, ctx: &Ctx) -> Res<Map<String, Valu
         crate::sandbox::assert_unsandboxed(ctx)?;
         let data = crate::agents::session_report::run(ctx, request)?;
         return Ok(success(def, data));
+    }
+    // The board reads the default core and writes nothing: it proves no member and needs no team, so it runs in any
+    // terminal, a herdr one included.
+    if def.name == "board" {
+        crate::sandbox::assert_unsandboxed(ctx)?;
+        return Ok(success(def, (def.handler)(ctx, request)?));
     }
     // Non-mux herdr terminals stand down; committed mux workers use their member identity.
     let mut prechecked = None;
@@ -840,6 +856,7 @@ mod tests {
                 "notify",
                 "sidebar",
                 "watch",
+                "board",
                 "version",
                 "kept"
             ]
@@ -879,6 +896,7 @@ mod tests {
             ("notify", 0, 0),
             ("sidebar", 0, 0),
             ("watch", 0, 0),
+            ("board", 0, 0),
             ("version", 0, 0),
             ("kept", 0, 0),
         ];
@@ -995,6 +1013,7 @@ mod tests {
             "notify" => vec!["notify", "-On"],
             "sidebar" => vec!["sidebar"],
             "watch" => vec!["watch"],
+            "board" => vec!["board"],
             "version" => vec!["version"],
             "kept" => vec!["kept"],
             other => panic!("no valid call for {other}"),
@@ -1061,6 +1080,13 @@ mod tests {
                 assert_eq!(code, 0, "{out}");
                 continue;
             }
+            // The board proves no member and writes nothing: it runs in a herdr terminal too (here it refuses only
+            // because the test has no terminal), and never calls the multiplexer.
+            if def.name == "board" {
+                assert!(!out.contains(r#""check":"herdr""#), "{out}");
+                assert!(w.fakes.mux_calls().is_empty());
+                continue;
+            }
             let want = format!(
                 r#"{{"ok":false,"verb":"{}","code":2,"check":"herdr","message":"{HERDR}"}}"#,
                 def.name
@@ -1092,6 +1118,20 @@ mod tests {
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn board_needs_a_terminal_and_touches_nothing_without_one() {
+        let w = World::human("");
+        w.fakes.clear_log();
+        let (code, out) = call(&w, &["board"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(
+            out.contains(r#""check":"usage""#) && out.contains("board needs a terminal"),
+            "{out}"
+        );
+        assert!(w.fakes.mux_calls().is_empty());
+        assert!(w.fakes.hc_calls().is_empty());
     }
 
     #[test]

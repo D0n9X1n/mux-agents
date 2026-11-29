@@ -76,6 +76,10 @@ fn main() -> ExitCode {
     if let Some(code) = mux_agent::hold::main(&args, &SystemClock) {
         return ExitCode::from(code);
     }
+    // The board's feed guard: its program's exit code, which may not fit a u8 on Windows.
+    if let Some(code) = mux_agent::board::guard_main(&args) {
+        std::process::exit(code);
+    }
     if let Some(spec) = cli::launcher_spec(&args) {
         let (code, reply) = cli::run_launcher(spec, || ctx(&args));
         let mut out = std::io::stdout().lock();

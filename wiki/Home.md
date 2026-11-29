@@ -12,6 +12,7 @@ It is one native Rust binary, `mux-agent`, on macOS, Linux and Windows. **Start 
 - [Usage](Usage) — install, commands, safety checks, requirements, upgrades and troubleshooting
 - [Teams and Lifecycle](Teams-and-Lifecycle) — start a team with `up`, spawn, stop, resume, recover, and bring a team back after a crash or reboot
 - [Side Bar](Side-Bar) — what the bar shows, its keys and mouse, and how it is drawn
+- [Board](Board) — a full-screen live list of the default core's agents: take one over with Enter, watch one with `p`
 - [Messaging and Notebook](Messaging-and-Notebook) — mail between agents, how it reaches each client, and the team notebook
 
 ### How mux-agents works

@@ -31,10 +31,10 @@ Start Claude Code and Copilot CLI agents in tmux or rmux panes, see what each is
 - **Safe by default.** An agent never gets more than its caller already has; a refused spawn names the reason.
 - **Fast and native.** One small Rust binary on macOS, Linux and Windows; `list` with six agents takes about 23 ms, and no PowerShell or .NET is needed.
 - **Kept shells.** When `restore` or `up` brings an agent back after a crash, its old terminal stays open as a plain shell, so nothing you left there is lost. The side bar lists these under `kept shells` until you close one: select it, press Enter, then `y`. From a pane in the team's session, `mux-agent kept` lists them and `mux-agent kept -Close <address>` closes one. A closed shell never comes back.
-- **tmux or rmux.** tmux 3.2+ on macOS and Linux, rmux 0.10+ everywhere.
+- **tmux or rmux, and a board for any terminal.** tmux 3.2+ on macOS and Linux, rmux 0.10+ everywhere. `mux-agent board` lists every agent on your default herdr-core core, full screen and by who needs you, in any terminal; Enter takes one over, `p` watches it, `ctrl+\` comes back, and it writes nothing ([Board](https://github.com/D0n9X1n/mux-agents/wiki/Board)).
 
 <table>
-  <tr>
+  <tr><td colspan="2"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/preview/mux-agents-board.png" alt="mux-agent board: the core id, live, and five agents ranked needs you, done, working, working, idle; a mux-agents member shows its name and team"></td></tr><tr>
     <td width="50%"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/preview/mux-agents-sidebar.png" alt="The side bar: the team tree with the leader, members and a member's own children, each in its own color with its state and age; a soft band marks the member on screen and a chevron the one picked with the keys"></td>
     <td width="50%"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/preview/mux-agents-list.png" alt="mux-agent list answering one JSON object: each agent's client, activity and current step, and a failed agent marked needsRecovery with the reason"></td>
   </tr>
