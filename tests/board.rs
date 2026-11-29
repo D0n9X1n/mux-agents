@@ -28,6 +28,8 @@ case "$1" in
       status) echo '{{"core":{{"id":"fakecore0123456789abcdef","name":"x"}},"pid":1}}' ;;
     esac ;;
   get)
+    # A slow check: the takeover's `hc get` takes a while, and says when it began.
+    if [ -e "$D/slow-get" ]; then : > "$D/getting"; sleep 1.5; fi
     if [ -e "$D/gone" ]; then echo '{{"address":"t1","state":"finished"}}'; else echo '{{"address":"t1","state":"live"}}'; fi ;;
   events)
     case "$(cat "$D/events-mode" 2>/dev/null)" in
@@ -484,5 +486,25 @@ fn enter_and_p_are_refused_while_the_feed_is_down() {
     b.type_(b"p");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(b.attaches(), 0);
+    b.quit();
+}
+
+// What is typed while take checks the core and the agent (a slow `hc get`) reaches nobody: not the attach, and a
+// Ctrl-C then does not end the takeover.
+#[test]
+fn keys_typed_while_take_checks_reach_nobody() {
+    let mut b = Board::start("", "read");
+    std::fs::write(b.dir.join("slow-get"), "").unwrap();
+    b.type_(b"\r");
+    b.wait_for("the check", |b| b.dir.join("getting").exists());
+    b.type_(b"\x03xyz");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.back(1);
+    assert_eq!(
+        std::fs::read(b.dir.join("attach.got")).unwrap(),
+        b"",
+        "keys typed during the check reached the attach"
+    );
+    assert!(b.running(), "a Ctrl-C during the check ended the takeover");
     b.quit();
 }

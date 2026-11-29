@@ -101,6 +101,14 @@ impl Shared {
     }
 }
 
+/// What a board carries back from a takeover: the turns it saw by address, and the row it came back from.
+type Carried = (Vec<(String, u64)>, Option<String>);
+
+// The lock on a field: the supervisor's other fields stay free under it.
+fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// The supervisor: the subscription, its deadline and the retry time.
 pub struct Supervisor {
     source: Box<dyn Source>,
@@ -108,6 +116,10 @@ pub struct Supervisor {
     deadline: u64,
     last_line: u64,
     retry_at: u64,
+    /// The core the last board was on, from a takeover: the previous core until this board knows one.
+    carried_core: Option<String>,
+    /// What the last board saw and the row it came back from, applied with the first snapshot (same core only).
+    carried: Option<Carried>,
     pub shared: Arc<Mutex<Shared>>,
 }
 
@@ -119,8 +131,18 @@ impl Supervisor {
             deadline: 0,
             last_line: 0,
             retry_at: 0,
+            carried_core: None,
+            carried: None,
             shared: Arc::new(Mutex::new(Shared::default())),
         }
+    }
+
+    /// What a board coming back from a takeover carries: the core it was on, what it saw, the row it came back
+    /// from. Seen and back count from the first snapshot, and only when it is from that core; a different core is a
+    /// core change.
+    pub fn carry(&mut self, core: Option<String>, seen: Vec<(String, u64)>, back: Option<String>) {
+        self.carried = core.is_some().then_some((seen, back));
+        self.carried_core = core;
     }
 
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -153,8 +175,20 @@ impl Supervisor {
                 self.last_line = now;
                 self.deadline = now + DEADLINE_MS;
                 let step = {
-                    let mut s = self.shared();
+                    let mut s = lock(&self.shared);
+                    let was_live = s.model.live();
                     let step = s.model.apply_line(&line, now);
+                    // The first snapshot: what the last board saw counts from it, before any later line or key.
+                    if step == Step::Applied
+                        && !was_live
+                        && s.model.live()
+                        && let Some((seen, back)) = self.carried.take()
+                    {
+                        s.model.seed_seen(&seen);
+                        if let Some(back) = &back {
+                            s.model.mark_seen(back);
+                        }
+                    }
                     if step == Step::Applied && s.model.live() && !s.connected {
                         s.up(now);
                     }
@@ -192,14 +226,15 @@ impl Supervisor {
             }
         };
         {
-            let mut s = self.shared();
-            if let Some(old) = s.core.clone()
+            let mut s = lock(&self.shared);
+            if let Some(old) = s.core.clone().or_else(|| self.carried_core.clone())
                 && old != core
             {
                 s.core_changed = Some((old.clone(), core.clone()));
                 s.core_changes.push((old, core.clone()));
                 // Addresses name another core's terminals now.
                 s.model.forget_seen();
+                self.carried = None;
             }
             s.core = Some(core);
         }
@@ -729,5 +764,75 @@ mod tests {
         );
         let rows: Vec<&str> = s.model.rows().iter().map(|(st, _)| st.word()).collect();
         assert_eq!(rows, ["done"]);
+    }
+
+    fn agent_at(t: &str, state: &str, turn: u64) -> serde_json::Value {
+        let mut a = agent(t, state);
+        a["turn"] = json!(turn);
+        a
+    }
+
+    // What the last board saw is applied with the first snapshot itself: a turn that ends after it, before any
+    // draw, is not counted as seen.
+    #[test]
+    fn what_the_last_board_saw_is_applied_at_the_first_snapshot() {
+        let mut r = rig(
+            vec![Ok("core-a".into())],
+            vec![vec![
+                (
+                    0,
+                    snap(
+                        0,
+                        vec![agent_at("t1", "idle", 4), agent_at("t2", "idle", 5)],
+                    ),
+                ),
+                (0, ev(1, "t1", "turn", json!({"turn": 5}))),
+                (0, ev(2, "t2", "turn", json!({"turn": 6}))),
+            ]],
+        );
+        r.sup.carry(
+            Some("core-a".into()),
+            vec![("t1".into(), 4)],
+            Some("t2".into()),
+        );
+        r.turns(2);
+        assert_eq!(
+            r.rows(),
+            [("t1".into(), "idle"), ("t2".into(), "idle")],
+            "seen and back count at the snapshot"
+        );
+        r.turns(2);
+        assert_eq!(
+            r.rows(),
+            [("t1".into(), "done"), ("t2".into(), "done")],
+            "turns after the snapshot are new"
+        );
+        let s = r.sup.shared.lock().unwrap();
+        assert_eq!(s.core_changed, None);
+        assert!(s.core_changes.is_empty());
+    }
+
+    // Back from a takeover on another core: the change is shown and recorded, and only then is what the last board
+    // saw dropped.
+    #[test]
+    fn a_core_swapped_during_a_takeover_is_shown_and_drops_what_was_seen() {
+        let mut r = rig(
+            vec![Ok("core-b".into())],
+            vec![vec![(0, snap(0, vec![agent_at("t1", "idle", 4)]))]],
+        );
+        r.sup.carry(
+            Some("core-a".into()),
+            vec![("t1".into(), 4)],
+            Some("t1".into()),
+        );
+        r.turns(2);
+        assert_eq!(r.rows(), [("t1".into(), "done")]);
+        let s = r.sup.shared.lock().unwrap();
+        assert_eq!(s.core.as_deref(), Some("core-b"));
+        assert_eq!(s.core_changed, Some(("core-a".into(), "core-b".into())));
+        assert_eq!(
+            s.core_changes,
+            [("core-a".to_string(), "core-b".to_string())]
+        );
     }
 }
