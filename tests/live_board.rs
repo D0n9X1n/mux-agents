@@ -252,8 +252,9 @@ mod pty {
             let started = self.try_hc(&["server", "start"]);
             // The socket is ours: under this fixture's runtime folder, never the user's. Proven right after the start,
             // before anything else can fail, so a core this fixture started is always stopped.
-            self.proven = std::fs::read_dir(self.dir.join("run"))
-                .is_ok_and(|mut entries| entries.next().is_some());
+            // A socket hc made under this fixture's private XDG_RUNTIME_DIR (wherever in it this hc version puts
+            // it): a socket, not a folder or a file a failed start left.
+            self.proven = has_socket(&self.dir.join("run"), 4);
             assert!(
                 self.proven,
                 "the default core's socket is not under the private runtime folder"
@@ -266,6 +267,19 @@ mod pty {
             let table = mux_agent::proc::host().table().unwrap();
             self.pid = pid.map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
         }
+    }
+
+    // Whether a Unix socket is under `dir`, at most `depth` folders down; links are not followed.
+    fn has_socket(dir: &Path, depth: u32) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            e.file_type().is_ok_and(|t| {
+                t.is_socket() || (t.is_dir() && depth > 0 && has_socket(&e.path(), depth - 1))
+            })
+        })
     }
 
     impl Drop for DefaultCore {
@@ -299,7 +313,7 @@ mod pty {
         std::fs::write(
             &hc,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && : > \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') exit 1 ;;\nesac\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && python3 -c \"import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])\" \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') exit 1 ;;\nesac\nexit 0\n",
                 log.display()
             ),
         )
@@ -317,6 +331,42 @@ mod pty {
             calls.contains("server stop"),
             "a core this fixture started and proved its own was left running: {calls:?}"
         );
+    }
+
+    // A start that fails after making the runtime folders, or that leaves a file that is not a socket, proves
+    // nothing: no stop.
+    #[test]
+    fn a_runtime_folder_without_a_socket_proves_nothing() {
+        for start in [
+            "mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\"; exit 1",
+            "mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && : > \"$XDG_RUNTIME_DIR/herdr-core/default.sock\"",
+        ] {
+            let fake = root();
+            std::fs::create_dir_all(&fake).unwrap();
+            let hc = fake.join("hc");
+            let log = fake.join("calls.log");
+            std::fs::write(
+                &hc,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') {start} ;;\nesac\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = std::panic::catch_unwind(|| {
+                let mut core = DefaultCore::new(hc.clone());
+                core.start();
+            });
+            assert!(started.is_err(), "{start}: proven");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let _ = std::fs::remove_dir_all(&fake);
+            assert!(
+                !calls.contains("server stop"),
+                "{start}: a core not proven private was stopped: {calls:?}"
+            );
+        }
     }
 
     // A fixture whose private-socket check failed stops nothing: the core it reached was not proven its own.
