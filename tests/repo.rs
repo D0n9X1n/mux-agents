@@ -349,6 +349,33 @@ fn scanner_flags_every_command_import() {
     }
 }
 
+// Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That
+// cannot be watched from outside (an assignment right after creation wins every race a probe could run), so it is
+// pinned here: the Windows `streamed` creates its process with the job in PROC_THREAD_ATTRIBUTE_JOB_LIST and never
+// calls AssignProcessToJobObject.
+#[test]
+fn the_feed_joins_its_job_at_creation() {
+    let text = repo_file("src/spawn.rs");
+    let start = text
+        .find("mod win_stream {")
+        .expect("the Windows streamed module");
+    let module = &text[start..];
+    let end = module.find("\n}\n").expect("its end");
+    let module = &module[..end];
+    assert!(
+        module.contains("PROC_THREAD_ATTRIBUTE_JOB_LIST"),
+        "no JOB_LIST attribute"
+    );
+    assert!(
+        module.contains("CreateProcessW("),
+        "not created through CreateProcessW"
+    );
+    assert!(
+        !module.contains("AssignProcessToJobObject"),
+        "assigned after creation"
+    );
+}
+
 #[test]
 fn process_spawn_only_in_spawn_rs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

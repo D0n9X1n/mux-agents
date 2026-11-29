@@ -27,7 +27,7 @@ impl Hc for NativeHc {
     }
 }
 
-const INSTALL: &str =
+pub(crate) const INSTALL: &str =
     "install or upgrade herdr-core to >= 0.1.21 and put hc (or herdr-core) on PATH";
 
 fn failure(message: &str) -> Refusal {
@@ -64,13 +64,17 @@ pub fn remember_versions() {
     })
 }
 
-pub fn connect(ctx: &Ctx) -> Res<Core<'_>> {
+/// hc on `PATH` (or herdr-core), not yet run.
+pub fn locate(ctx: &Ctx) -> Res<PathBuf> {
     let path = ctx.env.get("PATH").unwrap_or("");
-    let bin = ctx
-        .hc
+    ctx.hc
         .find(INSTALL_NAMES[0], path)
         .or_else(|| ctx.hc.find(INSTALL_NAMES[1], path))
-        .ok_or_else(|| failure(INSTALL))?;
+        .ok_or_else(|| failure(INSTALL))
+}
+
+pub fn connect(ctx: &Ctx) -> Res<Core<'_>> {
+    let bin = locate(ctx)?;
     let core = Core {
         provider: ctx.hc.as_ref(),
         bin,
@@ -102,7 +106,7 @@ pub fn connect(ctx: &Ctx) -> Res<Core<'_>> {
     Ok(core)
 }
 
-fn version_ok(text: &str) -> bool {
+pub(crate) fn version_ok(text: &str) -> bool {
     let mut words = text.split_whitespace();
     if words.next() != Some("hc") {
         return false;

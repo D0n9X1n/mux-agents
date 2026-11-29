@@ -20,11 +20,11 @@ A terminal that never reported a state (OSC 7501) is not an agent and is not lis
 | state | when |
 |---|---|
 | needs you | the agent reports `blocked` or `error` |
-| done | it finished a turn you have not seen: `turn` is past `herdr.seen`, or past the turn it was at when you last came back from it on this board |
+| done | it finished a turn you have not seen: `turn` is past `herdr.seen`, or past the turn it was at when you last came back from it on this board; an agent whose first report is `done` is still at turn 0, so it shows idle |
 | working | it reports `working` |
 | idle | anything else |
 
-Rows are ordered `herdr.pinned` first, then needs you, done, working and idle, the newest state change first. The board rings the terminal bell once when an agent starts needing you; a state it already had when the board started does not ring.
+Rows are ordered `herdr.pinned` first (any nonempty value), then needs you, done, working and idle, the newest state change first; `›` marks the selected row. The board rings the terminal bell once for each agent that starts needing you; a state it already had when the board started does not ring.
 
 ## Keys
 
@@ -38,7 +38,7 @@ Rows are ordered `herdr.pinned` first, then needs you, done, working and idle, t
 | `?` | the keys |
 | `q`, Esc | quit (Esc first closes the keys) |
 
-The keys you type right after Enter or `p`, and any still waiting when you come back with `ctrl+\`, are dropped: they never reach the board or the agent by mistake. Killing the takeover (closing it from outside, for example) comes back to the board; the agent keeps running.
+The keys you type right after Enter or `p` (taken or refused), and any still waiting when you come back with `ctrl+\`, are dropped: they never reach the board or the agent by mistake. If the agent you selected finished just before you pressed Enter, the board refuses rather than take over the row that moved into its place. Killing the takeover (closing it from outside, for example) comes back to the board with your terminal as it was; the agent keeps running.
 
 ## When the feed is lost
 
@@ -48,4 +48,4 @@ The feed runs as `mux-agent feed-guard -- hc events --json`: the guard ends `hc 
 
 ## Which core
 
-The board shows the `default` core only: every inherited `HC_*` variable is dropped for every hc call the board makes, so a board started in a named session's pane still shows `default`.
+The board shows the `default` core only: every inherited `HC_*` variable is dropped for every hc call the board makes (`--version` included), so a board started in a named session's pane still shows `default`.
