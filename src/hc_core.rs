@@ -453,12 +453,11 @@ mod tests {
             "{}",
             r.message
         );
-        assert!(
-            r.message.ends_with(
-                "run `unset HC_SESSION; export HC_SOCKET='/s/sw default.sock'` and try again"
-            ),
-            "{}",
-            r.message
+        // The refusal ends with this host's line: PowerShell on Windows, POSIX sh elsewhere.
+        assert!(r.message.ends_with(&team.fix()), "{}", r.message);
+        assert_eq!(
+            team.fix_for(false),
+            "run `unset HC_SESSION; export HC_SOCKET='/s/sw default.sock'` and try again"
         );
     }
 
