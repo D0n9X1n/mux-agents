@@ -60,20 +60,48 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     let folder = identity::folder(ctx)?;
     let name = request.value("Name").unwrap_or("").to_string();
     let team = identity::team(ctx, &folder, client, &name)?;
-    // Before hc is asked anything and before anything is finished or written: the team's index (a torn or unreadable
-    // one refuses, as `drive` would) and its core.
-    team_core(ctx, &team)?;
     let core = crate::hc::connect(ctx)?;
     admit(ctx, &format!("up|{team}"), || {
-        // Again under the admission lock, before the caller's cascade below: a team bound since the check above, or
-        // an index another `up` wrote meanwhile, still refuses before anything is stopped.
-        team_core(ctx, &team)?;
-        // cascade-3d C8: the caller's session's journals first (lock order up|T, then the team lock).
+        // The team's index, read once here, under the admission lock: a torn or unreadable one refuses before
+        // anything is finished or written. The team it anchors is one this `up` acts on, so its binding is checked now
+        // and again inside every lock `up` takes from here (`hc_core::under`).
+        let read = index::read(ctx, &team)?;
+        let anchored =
+            read.as_ref()
+                .and_then(|ix| ix.anchor.as_ref())
+                .map(|a| super::team_state::Scope {
+                    key: a.key.clone(),
+                    session: a.session.clone(),
+                });
+        if let Some(dest) = &anchored {
+            crate::hc_core::check(ctx, dest)?;
+        }
+        // cascade-3d C8: the caller's session's journals first (lock order up|T, then the team lock). The team `up`
+        // re-enters is locked as well, around the cascade, so a first launch there (which binds it) cannot slip in
+        // between the check and the stop: both team locks are taken in key order, one lock when they are the same.
         let scope = super::team_state::Scope::of(&caller);
         if super::cascade::waiting(ctx, &scope) {
-            super::team_state::open(ctx, &scope, |tx| super::cascade::finish(tx, &caller))?;
+            let finish =
+                || super::team_state::open(ctx, &scope, |tx| super::cascade::finish(tx, &caller));
+            match &anchored {
+                Some(dest) if dest != &scope && dest.team_lock() < scope.team_lock() => {
+                    super::lock(ctx, &dest.team_lock(), finish)?;
+                }
+                Some(dest) if dest != &scope => {
+                    super::lock(ctx, &scope.team_lock(), || {
+                        super::lock(ctx, &dest.team_lock(), || {
+                            super::team_state::held(ctx, &scope, |tx| {
+                                super::cascade::finish(tx, &caller)
+                            })
+                        })
+                    })?;
+                }
+                _ => {
+                    finish()?;
+                }
+            }
         }
-        let fresh = index::read(ctx, &team)?.is_none();
+        let fresh = read.is_none();
         if fresh {
             // Ambiguity 9, call 1: a lifecycle leader of T with no index was made by an earlier build.
             if discover::existing(ctx, &core, &super::scope::state(&caller).key, &team)?.is_some() {
@@ -104,22 +132,15 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             index::write(ctx, &made)?; // E6.1, call 20: {team, inputs, pending}
             halt("index")?;
         }
-        drive(ctx, &caller, &core, &team, fresh)
+        drive(
+            ctx,
+            &caller,
+            &core,
+            &team,
+            fresh,
+            if fresh { None } else { read },
+        )
     })
-}
-
-/// A refused `up` changes nothing: the team's index is read (a torn or unreadable one refuses 1 `index`), and a
-/// team bound to another hc core than the caller's refuses 2 `core`, before `up` finishes the caller's cascade, writes
-/// an index or calls hc. No index, or one with no anchor yet, has no team core to compare.
-fn team_core(ctx: &Ctx, team: &str) -> Res<()> {
-    if let Some(a) = index::read(ctx, team)?.and_then(|ix| ix.anchor) {
-        let scope = super::team_state::Scope {
-            key: a.key,
-            session: a.session,
-        };
-        crate::hc_core::check(ctx, &scope)?;
-    }
-    Ok(())
 }
 
 /// Call 1.
@@ -191,9 +212,14 @@ fn drive(
     core: &Core<'_>,
     team: &str,
     mut fresh: bool,
+    read: Option<index::Index>,
 ) -> Res<Map<String, Value>> {
     use replay::Step;
-    let mut ix = index::read(ctx, team)?.ok_or_else(|| Refusal::internal("index vanished"))?;
+    // The index `up` read under the admission lock, or (a fresh team) the one it just wrote.
+    let mut ix = match read {
+        Some(ix) => ix,
+        None => index::read(ctx, team)?.ok_or_else(|| Refusal::internal("index vanished"))?,
+    };
     // Before anything is started, restored or shown: the team must be bound to the caller's hc core.
     if let Some(a) = &ix.anchor {
         let scope = super::team_state::Scope {

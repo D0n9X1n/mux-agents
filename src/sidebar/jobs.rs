@@ -619,9 +619,9 @@ pub(crate) struct Seed {
     member_mux: crate::mux::MemberMux,
     admitted: bool,
     tty: bool,
-    // Whether the bar's caller is a person (`hc_core::mark`): a worker thread compares cores under a team lock as the
-    // bar's own thread does.
-    person: bool,
+    // What the bar's verb acts as and on (`hc_core::acting`): a worker thread checks the same teams under every lock
+    // it takes as the bar's own thread does.
+    acting: crate::hc_core::Acting,
 }
 
 impl Seed {
@@ -636,13 +636,13 @@ impl Seed {
             member_mux: ctx.member_mux.borrow().clone(),
             admitted: ctx.admitted,
             tty: ctx.tty,
-            person: crate::hc_core::is_person(),
+            acting: crate::hc_core::acting(),
         }
     }
 
     /// A `Ctx` of the host's own providers over the bar's fields.
     pub(crate) fn host(&self) -> Ctx {
-        crate::hc_core::mark(self.person);
+        crate::hc_core::resume(self.acting.clone());
         Ctx {
             env: self.env.clone(),
             pid: self.pid,

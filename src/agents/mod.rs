@@ -144,8 +144,9 @@ pub(crate) fn state_dir(ctx: &Ctx, caller: &Caller) -> Res<PathBuf> {
     Ok(state)
 }
 
-/// Runs `f` under the per-user lock for `key`. Under a team lock, a person's hc core is compared with the team's
-/// first (`hc_core::under`), whoever takes it.
+/// Runs `f` under the per-user lock for `key`. Inside every lock, before `f`, the teams the verb acts on (and the
+/// one the key names) are checked again (`hc_core::under`): a team bound to another core since the verb resolved
+/// refuses before anything is written.
 #[cfg(not(test))]
 pub(crate) fn lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
     crate::state::lock::with_lock(ctx, key, || {
@@ -167,13 +168,19 @@ pub(crate) fn lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T
 /// The team admission lock of `up` (state::lock::admission).
 #[cfg(not(test))]
 pub(crate) fn admit<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    crate::state::lock::admission(ctx, key, f)
+    crate::state::lock::admission(ctx, key, || {
+        crate::hc_core::under(ctx, key)?;
+        f()
+    })
 }
 
 /// Tests record it as `lock` does.
 #[cfg(test)]
-pub(crate) fn admit<T>(_: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    crate::testing::locked(key, f)
+pub(crate) fn admit<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
+    crate::testing::locked(key, || {
+        crate::hc_core::under(ctx, key)?;
+        f()
+    })
 }
 
 /// Runs `f` under the per-user lock for `key` when one attempt takes it, never waiting; `None` when it is busy.

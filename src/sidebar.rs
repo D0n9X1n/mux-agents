@@ -2,7 +2,7 @@
 //! `<abs binary> watch`, and `watch` draws the session's board in it until its pane closes.
 
 pub(crate) mod input;
-mod jobs;
+pub(crate) mod jobs;
 mod keys;
 mod pick;
 mod tree;
@@ -4335,20 +4335,9 @@ pub fn sidebar(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     {
         return Ok(skipped("agents"));
     }
-    // Whoever opens, closes or toggles the bars must reach the core of the team they show, and that team's binding
-    // must be trusted: a malformed or unreadable one refuses here, since a close has no `watch` of its own to refuse it.
-    if caller.member.is_none()
-        && let Ok(bar) = scope::as_bar(ctx, &caller)
-    {
-        crate::hc_core::check(ctx, &scope::state(&bar))?;
-    }
+    // The team the bars show was checked at resolution (`caller::resolve_as`) and is checked again inside the
+    // sidebar lock (`hc_core::under`), before any option is read or set.
     lock(ctx, &scope::shown_lock("sidebar", &caller), || {
-        // Again under the sidebar lock, before any option is read or set: a team bound since the check above refuses.
-        if caller.member.is_none()
-            && let Ok(bar) = scope::as_bar(ctx, &caller)
-        {
-            crate::hc_core::check(ctx, &scope::state(&bar))?;
-        }
         if auto {
             // The bar by default (a person's chat started or resumed): as `sidebar`, but a session whose bar the
             // person closed (`off`) keeps it closed, and the window is not marked viewed, since a chat window holds
@@ -14801,6 +14790,8 @@ mod tests {
 
     const SKIP_AGENTS: &str = r#"ok {"pane":null,"opened":false,"skipped":"agents"}"#;
     const OPENED: &str = r#"ok {"pane":"%7","window":"@1","opened":true}"#;
+    // A refusal for an index that cannot be read; the path that follows is the fixture's.
+    const INDEX_TORN: &str = "1 index the team index cannot be read; repair or remove ";
 
     /// An hc with nothing scripted: any hc call -Auto made would be a fault `hc_done` reports.
     fn no_hc(w: &World) {
@@ -15316,7 +15307,9 @@ mod tests {
             ("anchor key dangling link", true, OPENED),
             ("anchor key without agents", false, SKIP_AGENTS),
             ("own folder only", false, SKIP_AGENTS),
-            ("index torn", false, OPENED),
+            // An index that cannot be read refuses a chat as it refuses a person's admission: the team the view shows
+            // cannot be told, so neither can its hc core.
+            ("index torn", false, INDEX_TORN),
             // 0.5.0 never admitted a chat pane, so its own folder decided it: an anchor record whose view names the
             // caller's pane is no reason to refuse it now (no ownership check against the anchor's records).
             ("anchor owns the caller's pane", false, OPENED),
@@ -15405,7 +15398,11 @@ mod tests {
                 if case == "anchor agents unlistable" {
                     unlistable(&w.ctx.state_root.join(K1).join("agents"), true);
                 }
-                assert_eq!(got, want, "{case} {args:?}");
+                if want == INDEX_TORN {
+                    assert!(got.starts_with(INDEX_TORN), "{case} {args:?}: {got}");
+                } else {
+                    assert_eq!(got, want, "{case} {args:?}");
+                }
                 if want == SKIP_AGENTS {
                     assert_eq!(roles(&panes), "%1=|,%2=other|", "{case} {args:?}");
                 }
@@ -15531,6 +15528,96 @@ mod tests {
                     .any(|c| c.iter().any(|t| t == "set-option")),
                 "{args:?}: no option set"
             );
+        }
+    }
+
+    // An untagged chat's view belongs to a team on another core, and another, unrelated team's index is torn: the team
+    // the view shows cannot be told (`scope::as_bar` fails), so `placement` refuses instead of acting on it unchecked.
+    #[test]
+    fn a_chat_whose_shown_team_cannot_be_told_refuses() {
+        use crate::agents::up::index::{self, Index, Inputs, View};
+        const K1: &str = "a1a1a1a1a1a1a1a1";
+        let (w, _) = sidebar_world_of(World::agent(""), Mux::default());
+        let ix = Index {
+            team: "1111111111111111".into(),
+            inputs: Inputs {
+                client: "claude".into(),
+                options: vec![],
+                prompt: vec![],
+                name: String::new(),
+                folder: "/p".into(),
+            },
+            anchor: Some(crate::caller::Anchor {
+                key: K1.into(),
+                session: "$A".into(),
+            }),
+            view: Some(View {
+                server: index::server_of(&w.caller()),
+                session: "$3".into(),
+                name: "p-01234567-v".into(),
+            }),
+            pending: None,
+            aliases: vec![],
+            releases: vec![],
+        };
+        index::write(&w.ctx, &ix).unwrap();
+        record_at(&w, K1, ID, life_record(K1, "$A", ID, json!({})));
+        let scope = crate::agents::team_state::Scope {
+            key: K1.into(),
+            session: "$A".into(),
+        };
+        let file = crate::hc_core::path(&w.ctx, &scope);
+        crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+        crate::state::fs::write_json(
+            &file,
+            &json!({"schema": 1, "session": "$A", "hcCore": {"session": "sw-other", "socket": null}}),
+        )
+        .unwrap();
+        std::fs::write(index::path(&w.ctx, "2222222222222222"), b"{").unwrap();
+        let args: Vec<String> = ["placement", "h"].iter().map(|a| a.to_string()).collect();
+        let (code, out) = crate::cli::run(&args, || Ok(&w.ctx));
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains(r#""check":"index""#), "{out}");
+        assert!(
+            !w.fakes
+                .mux_calls()
+                .iter()
+                .any(|c| c.iter().any(|t| t == "set-option")),
+            "no option set"
+        );
+    }
+
+    // A person's session turned the bar `off`; its team is bound to another core only as `sidebar` takes the sidebar
+    // lock (after it resolved). Inside that lock it refuses 2 `core`: `off` stays, no bar opens.
+    #[test]
+    fn a_team_bound_as_the_sidebar_lock_is_taken_changes_nothing() {
+        for args in [&[][..], &["-Toggle"], &["-Close"]] {
+            let (w, panes) = sidebar_world(
+                "",
+                Mux {
+                    disabled: true,
+                    ..Mux::default()
+                },
+            );
+            let scope = crate::agents::team_state::Scope::of(&w.caller());
+            let file = crate::hc_core::path(&w.ctx, &scope);
+            crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+            let body = json!({"schema": 1, "session": scope.session, "hcCore": {"session": "sw-other", "socket": null}});
+            w.fakes.lock_probe(move |event| {
+                if event.starts_with("+sidebar|") {
+                    crate::state::fs::write_json(&file, &body).unwrap();
+                }
+                String::new()
+            });
+            let before = roles(&panes);
+            let got = run(&w, args);
+            assert!(got.starts_with("2 core"), "{args:?}: {got}");
+            assert_eq!(
+                option(&panes).as_deref(),
+                Some("off"),
+                "{args:?}: off stays"
+            );
+            assert_eq!(roles(&panes), before, "{args:?}: no bar opened or closed");
         }
     }
 

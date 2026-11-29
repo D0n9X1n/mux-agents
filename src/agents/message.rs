@@ -445,8 +445,9 @@ pub fn read(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
                     Some(s) => s,
                     None => super::membership::Snapshot::take(ctx, &caller)?,
                 };
-                // A team bound to another core since this wait began (it began in an empty session) refuses before
-                // anything is served or a receipt is written.
+                // A team bound to another core since this wait began (it began in an empty session) refuses before hc
+                // is asked for this poll's snapshot; the mailbox lock checks again before anything is served
+                // (`hc_core::under`).
                 if caller.member.is_none() {
                     crate::hc_core::check(ctx, &super::scope::state(&caller))?;
                 }
@@ -2234,8 +2235,9 @@ mod tests {
         assert_eq!(w.fakes.slept(), [500, 500]);
     }
 
-    // A wait begun in an empty session that another core binds meanwhile: the next poll refuses 2 `core`, before the
-    // mail that landed is served or a receipt is written.
+    // A wait begun in an empty session that another core binds while it waits, the binding and the mail landing as
+    // the wait takes its mailbox lock (after its own check, before it serves): refused 2 `core` inside that lock,
+    // nothing served and no receipt written.
     #[test]
     fn a_wait_whose_team_is_bound_to_another_core_meanwhile_serves_nothing() {
         let w = World::human("");
@@ -2244,11 +2246,11 @@ mod tests {
         let scope = crate::agents::team_state::Scope::of(&w.caller());
         let binding = crate::hc_core::path(&w.ctx, &scope);
         crate::agents::spawn::private_folder(&w.ctx, binding.parent().unwrap()).unwrap();
-        let polls = std::cell::Cell::new(0);
+        let mailboxes = std::cell::Cell::new(0);
         w.fakes.lock_probe(move |event| {
-            if event.starts_with('-') {
-                polls.set(polls.get() + 1);
-                if polls.get() == 2 {
+            if event.starts_with("+mail|") {
+                mailboxes.set(mailboxes.get() + 1);
+                if mailboxes.get() == 2 {
                     std::fs::write(
                         &binding,
                         json!({"schema": 1, "session": scope.session, "hcCore": {"session": "sw-other", "socket": null}})
@@ -2260,7 +2262,7 @@ mod tests {
             }
             String::new()
         });
-        for _ in 0..3 {
+        for _ in 0..2 {
             poll(&w, &[]);
         }
         let reply = run(&w, read, &["read", "-Wait", "600"]);

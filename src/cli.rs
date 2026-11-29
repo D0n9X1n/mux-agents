@@ -518,8 +518,8 @@ fn success(def: &VerbDef, data: Map<String, Value>) -> Map<String, Value> {
 /// the tokens (`wants_text`); an unknown verb has neither. A panic in the verb is 1 `internal`; unwinding has already
 /// released its locks.
 pub fn run<C: Borrow<Ctx>>(args: &[String], ctx: impl FnOnce() -> Res<C>) -> (u8, String) {
-    // A verb's caller is a person only once a resolution says so (`hc_core::mark`).
-    crate::hc_core::mark(false);
+    // A verb acts on no team and as no person until its resolution says so (`hc_core::act_on`).
+    crate::hc_core::reset();
     // `report -Quiet` or `sidebar -Auto -Quiet` (a client's hook): nothing printed and success whatever happens, so no hook needs a shell
     // to discard its output or its exit code.
     let outcome = answer(args, ctx);

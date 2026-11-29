@@ -155,12 +155,13 @@ fn resolve_as(ctx: &Ctx, tree: bool) -> Res<Caller> {
     // is not admitted (`scope::admit`), yet the verbs it runs in a team's view act on that team (placement, the bar):
     // the team its view shows is checked too.
     crate::hc_core::guard(ctx, &c, &crate::agents::scope::state(&c))?;
-    if c.member.is_none()
-        && c.anchor.is_none()
-        && let Ok(bar) = crate::agents::scope::as_bar(ctx, &c)
-        && bar.anchor.is_some()
-    {
-        crate::hc_core::check(ctx, &crate::agents::scope::state(&bar))?;
+    // An index that cannot be read refuses here, as it does a person's admission: the team the view shows cannot be
+    // told, so neither can its core.
+    if c.member.is_none() && c.anchor.is_none() {
+        let bar = crate::agents::scope::as_bar(ctx, &c)?;
+        if bar.anchor.is_some() {
+            crate::hc_core::check(ctx, &crate::agents::scope::state(&bar))?;
+        }
     }
     Ok(c)
 }

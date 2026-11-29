@@ -29,52 +29,82 @@ use crate::state::evidence::{self, Evidence};
 
 const SCHEMA: u64 = 1;
 
+/// What this thread's verb acts as and on, for the check under every lock it takes (`under`).
+#[derive(Debug, Clone, Default)]
+pub struct Acting {
+    /// A person or an unproven agent: its core is compared with each team's binding. A proven member is not.
+    pub person: bool,
+    /// The team scopes the verb acts on: the caller's own, the team its view shows (an untagged chat's), and the team
+    /// `up` re-enters. Their bindings are checked under every lock, whatever the lock's key names.
+    pub scopes: Vec<Scope>,
+}
+
 std::thread_local! {
-    // Whether this thread's verb runs for a person or an unproven agent (`mark`): such a caller's core is compared
-    // with the team's again under each team lock it takes (`locked`), so a binding made between its resolution and
-    // its lock still refuses it. Off for a proven member and before any resolution.
-    static PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Set by every resolution (`guard`, `check`, `act_on`), cleared by `cli::run`, carried to a bar's worker threads
+    // (`jobs::Seed`). One rule: whatever lock a verb writes under, the teams it acts on are checked again inside that
+    // lock (`under`), so a team bound to another core after the verb resolved refuses before the write.
+    static ACTING: std::cell::RefCell<Acting> = std::cell::RefCell::new(Acting::default());
 }
 
-/// Records whether this thread's verb runs for a person or unproven agent (`caller.member` none); every resolution
-/// sets it, and `cli::run` clears it first.
-pub fn mark(person: bool) {
-    PERSON.with(|p| p.set(person));
+/// Starts a verb: clears what an earlier one on this thread acted on.
+pub fn reset() {
+    ACTING.with(|a| *a.borrow_mut() = Acting::default());
 }
 
-/// Whether this thread's verb runs for a person or unproven agent, for a worker thread to carry (`jobs::Seed`).
-pub fn is_person() -> bool {
-    PERSON.with(|p| p.get())
+/// What this thread's verb acts as and on, for a worker thread to carry (`jobs::Seed`).
+pub fn acting() -> Acting {
+    ACTING.with(|a| a.borrow().clone())
 }
 
-/// As soon as a lock is held (`agents::lock`, `agents::try_lock`): for a team lock (`spawn|<key>|<session>`,
-/// `Scope::team_lock`), `locked` for that team; any other lock, nothing. So whoever takes the team lock, a person on
-/// another core than the team's is refused before the locked work starts, even when the team was bound after it
-/// resolved.
-pub fn under(ctx: &Ctx, lock_key: &str) -> Res<()> {
-    let Some((key, session)) = lock_key
-        .strip_prefix("spawn|")
-        .and_then(|rest| rest.split_once('|'))
-    else {
-        return Ok(());
-    };
-    locked(
-        ctx,
-        &Scope {
-            key: key.to_string(),
-            session: session.to_string(),
-        },
-    )
+/// A worker thread takes its verb's `acting`.
+pub fn resume(acting: Acting) {
+    ACTING.with(|a| *a.borrow_mut() = acting);
 }
 
-/// Under a team lock, before the locked work: a person's core is compared with the team's binding as it is now;
-/// every caller refuses an untrusted binding.
-pub fn locked(ctx: &Ctx, scope: &Scope) -> Res<()> {
-    let team = bound(ctx, scope)?;
-    match team {
-        Some(team) if PERSON.with(|p| p.get()) => compare(&team, ctx),
-        _ => Ok(()),
+/// Adds `scope` to the teams this verb acts on, as a person when `person`.
+pub fn act_on(person: bool, scope: &Scope) {
+    ACTING.with(|a| {
+        let mut a = a.borrow_mut();
+        a.person |= person;
+        if !a.scopes.contains(scope) {
+            a.scopes.push(scope.clone());
+        }
+    })
+}
+
+/// The team scope a lock's key names, when it names one with its session: the team lock (`spawn|<key>|<session>`,
+/// `Scope::team_lock`) and a shown session's locks (`<kind>|<key>|<session>`, `scope::shown_lock`). Other keys (a
+/// mailbox, a member, a generation, `up`'s admission) name no session; the verb's own scopes cover them.
+fn named(lock_key: &str) -> Option<Scope> {
+    let (kind, rest) = lock_key.split_once('|')?;
+    if !matches!(kind, "spawn" | "sidebar") {
+        return None;
     }
+    let (key, session) = rest.split_once('|')?;
+    (key.len() == 16 && session.starts_with('$')).then(|| Scope {
+        key: key.to_string(),
+        session: session.to_string(),
+    })
+}
+
+/// Inside every lock (`agents::lock`, `agents::try_lock`, `agents::admit`), before the locked work: each team this
+/// verb acts on, and the team the lock's key names, has a trusted binding or none (every caller), and a person's core
+/// is that binding's.
+pub fn under(ctx: &Ctx, lock_key: &str) -> Res<()> {
+    let mut acting = acting();
+    if let Some(scope) = named(lock_key)
+        && !acting.scopes.contains(&scope)
+    {
+        acting.scopes.push(scope);
+    }
+    for scope in &acting.scopes {
+        if let Some(team) = bound(ctx, scope)?
+            && acting.person
+        {
+            compare(&team, ctx)?;
+        }
+    }
+    Ok(())
 }
 
 /// The caller's `HC_SESSION` and `HC_SOCKET`, an empty or unset one as none.
@@ -237,7 +267,7 @@ pub fn bound(ctx: &Ctx, scope: &Scope) -> Res<Option<CoreKey>> {
 /// only, before any hc call. A proven member is on its team's core by construction (its terminal's environment is
 /// its core's) and is not compared; a team with no binding is not checked.
 pub fn guard(ctx: &Ctx, caller: &Caller, scope: &Scope) -> Res<()> {
-    mark(caller.member.is_none());
+    act_on(caller.member.is_none(), scope);
     let team = bound(ctx, scope)?; // an untrusted binding refuses every caller, a member too
     match team {
         Some(team) if caller.member.is_none() => compare(&team, ctx),
@@ -247,7 +277,7 @@ pub fn guard(ctx: &Ctx, caller: &Caller, scope: &Scope) -> Res<()> {
 
 /// `guard` for a caller already known to be no proven member (`up`'s person, a bar's opener).
 pub fn check(ctx: &Ctx, scope: &Scope) -> Res<()> {
-    mark(true);
+    act_on(true, scope);
     match bound(ctx, scope)? {
         Some(team) => compare(&team, ctx),
         None => Ok(()),
@@ -641,21 +671,28 @@ mod tests {
     }
 
     #[test]
-    fn every_team_lock_compares_a_person_and_other_locks_do_not() {
+    fn every_lock_compares_a_person_on_the_teams_it_acts_on() {
         let mut w = World::human("");
         let caller = w.caller();
         let scope = Scope::of(&caller);
         on(&mut w, &[("HC_SESSION", "b")]);
         bind(&w.ctx, &caller, &scope, true).unwrap();
         on(&mut w, &[("HC_SESSION", "a")]);
-        mark(true);
+        reset();
+        act_on(true, &scope);
         let team = crate::agents::lock(&w.ctx, &scope.team_lock(), || Ok(()));
         assert_eq!(team.unwrap_err().check, "core");
         let tried = crate::agents::try_lock(&w.ctx, &scope.team_lock(), || Ok(()));
         assert_eq!(tried.unwrap_err().check, "core");
-        crate::agents::lock(&w.ctx, &scope.member_lock("aaaaaaaaaaaa"), || Ok(())).unwrap();
-        mark(false);
+        // A lock whose key names no session (a member's) still checks the teams the verb acts on.
+        let member = crate::agents::lock(&w.ctx, &scope.member_lock("aaaaaaaaaaaa"), || Ok(()));
+        assert_eq!(member.unwrap_err().check, "core");
+        // A proven member's verb is not compared.
+        reset();
+        act_on(false, &scope);
         crate::agents::lock(&w.ctx, &scope.team_lock(), || Ok(())).unwrap();
+        crate::agents::lock(&w.ctx, &scope.member_lock("aaaaaaaaaaaa"), || Ok(())).unwrap();
+        reset();
     }
 
     #[test]
@@ -699,10 +736,40 @@ mod tests {
         on(&mut w, &[("HC_SESSION", "b")]);
         bind(&w.ctx, &caller, &scope, true).unwrap();
         on(&mut w, &[("HC_SESSION", "a")]);
-        mark(true);
-        assert_eq!(locked(&w.ctx, &scope).unwrap_err().check, "core");
-        mark(false);
-        locked(&w.ctx, &scope).unwrap();
+        reset();
+        act_on(true, &scope);
+        assert_eq!(under(&w.ctx, "member|x|y").unwrap_err().check, "core");
+        reset();
+        act_on(false, &scope);
+        under(&w.ctx, "member|x|y").unwrap();
+        // A team lock names its own scope even when the verb acts on none.
+        reset();
+        under(&w.ctx, &scope.team_lock()).unwrap();
+        reset();
+    }
+
+    // A side bar's worker thread checks what its verb acts on, as the verb's own thread does: what a resolution set
+    // travels in the bar's `Seed`.
+    #[test]
+    fn a_bar_worker_thread_checks_the_teams_its_verb_acts_on() {
+        let mut w = World::human("");
+        let caller = w.caller();
+        let scope = Scope::of(&caller);
+        on(&mut w, &[("HC_SESSION", "b")]);
+        bind(&w.ctx, &caller, &scope, true).unwrap();
+        on(&mut w, &[("HC_SESSION", "a")]);
+        reset();
+        act_on(true, &scope);
+        let seed = crate::sidebar::jobs::Seed::of(&w.ctx);
+        reset();
+        let key = scope.member_lock("aaaaaaaaaaaa");
+        let got = std::thread::spawn(move || {
+            let ctx = seed.host();
+            under(&ctx, &key).map_err(|e| e.check)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(got, Err("core"));
     }
 
     #[test]

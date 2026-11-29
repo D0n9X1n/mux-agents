@@ -1602,3 +1602,33 @@ fn a_lost_claim_checks_ownership_inside_the_member_lock() {
         "the winner decides"
     );
 }
+
+// Every launch (a restore's, a retry's, as well as a new member's) flushes a bound team's binding before it writes the
+// generation: a flush that fails stops the launch before any generation file or `hc run`.
+#[test]
+fn a_launch_of_a_bound_team_flushes_its_binding_first() {
+    let w = world();
+    let caller = w.caller();
+    let scope = team_state::Scope::of(&caller);
+    crate::hc_core::bind(&w.ctx, &caller, &scope, true).unwrap();
+    let cores = crate::hc_core::path(&w.ctx, &scope)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    version(&w);
+    crate::state::fs::fail_sync_dir(Some(&cores));
+    let got = go(&w, launch_of(&w, true, NEW), free, never);
+    crate::state::fs::fail_sync_dir(None);
+    assert!(got.is_err(), "{got:?}");
+    assert!(
+        !w.folder(ID).join("gens").exists(),
+        "no generation evidence written"
+    );
+    assert!(
+        !w.fakes
+            .hc_calls()
+            .iter()
+            .any(|c| c.1.first().is_some_and(|a| a == "run")),
+        "no hc run"
+    );
+}

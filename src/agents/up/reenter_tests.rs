@@ -1351,9 +1351,12 @@ fn a_refused_up_stops_nothing() {
             want,
             "torn {torn} flush {flush}: {r}"
         );
+        // Only `hc --version` (no core is asked anything): the index is read and the core checked under the admission
+        // lock, after the version check.
+        let asked: Vec<_> = w.fakes.hc_calls().into_iter().map(|c| c.1).collect();
         assert!(
-            w.fakes.hc_calls().is_empty(),
-            "torn {torn} flush {flush}: no hc call"
+            asked.iter().all(|a| a == &["--version"]),
+            "torn {torn} flush {flush}: no core asked: {asked:?}"
         );
         let stopped = members
             .iter()
@@ -1369,6 +1372,57 @@ fn a_refused_up_stops_nothing() {
             before,
             "torn {torn} flush {flush}: the state folder is byte-identical"
         );
+    }
+}
+
+// The team `up` re-enters is bound to another core only after `up` resolved: at its admission lock, or (a first
+// launch there racing it) at the first team lock it takes around the caller's cascade. Either way `up` refuses 2 `core`
+// inside that lock, before the cascade desires anything stopped.
+#[test]
+fn a_team_bound_after_up_resolved_still_refuses_before_the_cascade() {
+    use crate::agents::cascade::{self, Desired};
+    use crate::agents::cascade_fixture as cx;
+    for at in ["+up|", "+spawn|"] {
+        let mut w = World::human("");
+        w.ctx.cwd = w._dir.path().join("project.v1");
+        std::fs::create_dir_all(&w.ctx.cwd).unwrap();
+        cx::chain(&w);
+        cx::seed(&w, cx::A, &[cx::C, cx::B, cx::A], false);
+        seeded(&w);
+        let members = [cx::A, cx::B, cx::C].map(|id| w.folder(id));
+        let team = crate::agents::team_state::Scope {
+            key: K1.into(),
+            session: "$A".into(),
+        };
+        let file = crate::hc_core::path(&w.ctx, &team);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let k1 = w.ctx.state_root.join(K1);
+            std::fs::set_permissions(&k1, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+        let body = json!({"schema": 1, "session": "$A", "hcCore": {"session": "sw-other", "socket": null}});
+        let done = std::cell::Cell::new(false);
+        w.fakes.lock_probe(move |event| {
+            if !done.get() && event.starts_with(at) {
+                crate::state::fs::write_json(&file, &body).unwrap();
+                done.set(true);
+            }
+            String::new()
+        });
+        cf::online(&w);
+        let (code, r) = cli(&w, &["up", "-Client", "claude"]);
+        assert_eq!(
+            (code, r["check"].as_str()),
+            (2, Some("core")),
+            "at {at}: {r}"
+        );
+        let stopped = members
+            .iter()
+            .filter(|f| cascade::desired_of(f).unwrap() == Desired::Stopped)
+            .count();
+        assert_eq!(stopped, 0, "at {at}: no member stopped");
     }
 }
 
@@ -1396,8 +1450,9 @@ fn torn_index_prelife_leader_and_team_record_repair() {
         (1, Some("index"), Some(named.as_str())),
         "torn"
     );
-    // A torn index refuses before hc is asked anything: the connect `crash_world` armed is still unused.
-    assert!(w.fakes.hc_calls().is_empty(), "torn: no hc call");
+    // A torn index refuses before any core is asked anything (`hc --version` alone).
+    let asked: Vec<_> = w.fakes.hc_calls().into_iter().map(|c| c.1).collect();
+    assert!(asked.iter().all(|a| a == &["--version"]), "torn: {asked:?}");
     std::fs::remove_file(&at).unwrap();
     let pre = w
         .ctx
@@ -1411,6 +1466,7 @@ fn torn_index_prelife_leader_and_team_record_repair() {
         &json!({"id": "999999999999", "name": "leader", "upTeam": t, "session": "$1", "hcAddress": "t9"}),
     )
     .unwrap();
+    cf::online(&w);
     let (code, r) = cli(&w, &["up", "-Client", "claude"]);
     assert_eq!(
         (code, r["check"].as_str()),
