@@ -63,6 +63,7 @@ You rarely type these: the skill runs them for you. Every command is `<plugin>/s
 | `notify` | `notify -On`, `notify -Off` | a person's opt-in: while it is on, each team send also pastes a one-line notice into each recipient's terminal |
 | `sidebar` | `sidebar`, `sidebar -Close`, `sidebar -Toggle` | open the side bar in your window, and every agent window gets its own; `-Close` closes it in every window for the rest of the session; `-Toggle` closes it when any bar shows, else opens it; typed as `/mux-agents-sidebar [open\|close\|toggle]` in Claude Code and `/mux-agents:sidebar [open\|close\|toggle]` in Copilot CLI |
 | `watch` | `watch` | draw the board in this terminal; the side bar runs it |
+| `board` | `board` | a full-screen live list of the agents on your default herdr-core core, by who needs you; Enter takes one over, `p` watches it, `ctrl+\` comes back; writes nothing ([Board](Board)) |
 | `version` | `version`, `--version` | the binary's version, to tell which one a pane runs; works outside a multiplexer |
 | `kept` | `kept`, `kept -Close t7` | list the team's kept shells (an agent's previous terminal left open after `restore`); `-Close <address>` closes one; a person's command, refused in an agent pane |
 
@@ -92,6 +93,7 @@ usage: mux-agent answer <pingId> -BodyFile <path> [-Text]
 usage: mux-agent notify (-On | -Off) [-Text]
 usage: mux-agent sidebar [-Close | -Toggle] [-Text]
 usage: mux-agent watch [-Text]
+usage: mux-agent board
 usage: mux-agent version [-Text]
 usage: mux-agent kept [-Close <address>] [-Text]
 ```
@@ -208,7 +210,7 @@ Every refusal is one JSON line with `check` naming the cause:
 | `launch` | the agent did not start: its pane could not be created, or it was created and the client did not start; the message says whether a pane was closed | check that the multiplexer can open a window or split there and that the client starts by hand in that folder, close a pane left open, then spawn again |
 | `rmux` | a tmux or rmux call failed or answered out of its format | retry; check that the tmux or rmux server still runs |
 | `sidebar` | a pane carries the side-bar label but cannot be proven the bar, a new bar did not start this plugin's watch, or a bar could not be closed | follow the message: close the pane it names with `kill-pane -t <pane>`, or clear its label |
-| `usage` | a bad verb, flag or value; an empty task or status, or a task too long for the client command line; a message larger than 64 KB; free text on an agent's command line; a task, brief or body file that cannot be read, is too large or is not UTF-8; `watch` outside a terminal | follow the usage line in the message; agents pass free text in files |
+| `usage` | a bad verb, flag or value; an empty task or status, or a task too long for the client command line; a message larger than 64 KB; free text on an agent's command line; a task, brief or body file that cannot be read, is too large or is not UTF-8; `watch` or `board` outside a terminal | follow the usage line in the message; agents pass free text in files |
 | `internal` | an unexpected error: an I/O error (only its kind is shown), a state file that is not JSON or larger than 1 MB, or a panic | retry; if it repeats, open an issue with the reply |
 
 `resume`, recovery, `restore` and `up` have refusals of their own (`life`, `taken`, `session`, `leader`): see [Teams and Lifecycle](Teams-and-Lifecycle). Mail refusals are in [Messaging and Notebook](Messaging-and-Notebook).

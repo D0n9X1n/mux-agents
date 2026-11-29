@@ -26,8 +26,30 @@ const MAX_STEP: Duration = Duration::from_millis(50);
 /// call is done once the process exited and both pipes closed; past `timeout` its tree is killed, as the reference's
 /// Kill($true) did (its process group on Unix, its job object on Windows), and the call fails with `TimedOut`.
 pub fn captured(path: &Path, args: &[&str], timeout: Duration) -> io::Result<Out> {
+    captured_with(path, args, timeout, None)
+}
+
+/// `captured` with exactly the environment `env`: nothing inherited.
+pub fn captured_env(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(String, String)],
+) -> io::Result<Out> {
+    captured_with(path, args, timeout, Some(env))
+}
+
+fn captured_with(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: Option<&[(String, String)]>,
+) -> io::Result<Out> {
     audit(path)?;
     let mut command = Command::new(path);
+    if let Some(env) = env {
+        command.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
+    }
     command
         .args(args)
         .stdin(Stdio::null())
@@ -445,6 +467,874 @@ fn audit_to(dir: &Path, path: &Path) -> io::Result<()> {
     log.write_all(format!("{}\n", path.display()).as_bytes())
 }
 
+/// The board's feed (spec A decision 3): what one wait on a `streamed` child gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Got {
+    /// One line of stdout, without its line ending.
+    Line(String),
+    /// Nothing within the wait.
+    Quiet,
+    /// The feed is over; the caller cancels it.
+    End(End),
+}
+
+/// Why a `streamed` feed ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Stdout closed.
+    Eof,
+    /// The child exited (a grandchild may still hold stdout).
+    Exited,
+    /// More than `STREAM_LINES` lines waited, or one line passed `LINE_MAX`: lines were lost.
+    Full,
+}
+
+/// Lines a `streamed` feed holds before it counts as `Full`.
+pub const STREAM_LINES: usize = 10_000;
+/// The longest line a `streamed` feed reads (a snapshot of many terminals is one line).
+pub const LINE_MAX: usize = 64 << 20;
+// How long the reader waits before it looks at its stop flag again; bounds a cancel's join.
+const READ_POLL: Duration = Duration::from_millis(500);
+const ENDED_EOF: u8 = 1;
+const ENDED_FULL: u8 = 2;
+
+/// A child started for its stdout lines, read by one thread that never waits for EOF. Its stdin is a pipe held here:
+/// a guard child (`guarded`) ends its own child when this handle goes, however this process ends. Every process it
+/// starts sits in its process group (Unix) or kill-on-close job, joined at creation (Windows), so `cancel` ends them
+/// all. Dropping it cancels it.
+pub struct Streamed {
+    child: StreamChild,
+    lines: std::sync::mpsc::Receiver<String>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    done: bool,
+}
+
+impl Streamed {
+    pub fn pid(&self) -> u32 {
+        self.child.pid()
+    }
+
+    /// The next line, or `Quiet` after `wait`, or why the feed ended. Lines already read come before an end, except
+    /// `Full`, which comes at once: what follows it is not the feed any more.
+    pub fn next(&mut self, wait: Duration) -> Got {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.ended.load(Ordering::SeqCst) == ENDED_FULL {
+            return Got::End(End::Full);
+        }
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => Got::Line(line),
+            Err(RecvTimeoutError::Disconnected) => match self.ended.load(Ordering::SeqCst) {
+                ENDED_FULL => Got::End(End::Full),
+                ENDED_EOF => Got::End(End::Eof),
+                // The reader stopped without a reason: only a cancel stops it.
+                _ => Got::End(End::Eof),
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                if self.ended.load(Ordering::SeqCst) == ENDED_FULL {
+                    Got::End(End::Full)
+                } else if self.child.exited() {
+                    // Lines it wrote before it exited are still read first.
+                    match self.lines.recv_timeout(Duration::from_millis(50)) {
+                        Ok(line) => Got::Line(line),
+                        Err(_) => Got::End(End::Exited),
+                    }
+                } else {
+                    Got::Quiet
+                }
+            }
+        }
+    }
+
+    /// Whether every process this feed started is still inside its job (Windows), checked before each cancel; always
+    /// true on Unix, where the process group needs no check.
+    pub fn contained(&self) -> bool {
+        self.child.contained()
+    }
+
+    /// Ends the feed: the stop flag, then the whole group or job (never anything outside it), the child reaped, the
+    /// reader joined. Returns within about `READ_POLL` plus the kill, even when a process outside the group holds
+    /// stdout open.
+    pub fn cancel(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.child.kill();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for Streamed {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+// What the reader does with one chunk of stdout: whole lines to the channel; false once the feed is lost.
+fn take_lines(
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+    tx: &std::sync::mpsc::SyncSender<String>,
+) -> bool {
+    pending.extend_from_slice(chunk);
+    while let Some(at) = pending.iter().position(|b| *b == b'\n') {
+        let mut line: Vec<u8> = pending.drain(..=at).collect();
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if tx
+            .try_send(String::from_utf8_lossy(&line).into_owned())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    pending.len() <= LINE_MAX
+}
+
+/// Starts `path args` with exactly the environment `env` (nothing inherited), stdin a pipe this handle holds, stdout
+/// read line by line, stderr drained and dropped.
+pub fn streamed(path: &Path, args: &[&str], env: &[(String, String)]) -> io::Result<Streamed> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    audit(path)?;
+    let (tx, lines) = std::sync::mpsc::sync_channel(STREAM_LINES);
+    let ended = Arc::new(AtomicU8::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (child, pipes) = StreamChild::start(path, args, env)?;
+    let (e, s) = (ended.clone(), stop.clone());
+    let reader = std::thread::spawn(move || read_feed(pipes, tx, e, s));
+    Ok(Streamed {
+        child,
+        lines,
+        ended,
+        stop,
+        reader: Some(reader),
+        done: false,
+    })
+}
+
+#[cfg(unix)]
+struct StreamChild(Child);
+
+#[cfg(unix)]
+type FeedPipes = (std::process::ChildStdout, std::process::ChildStderr);
+
+#[cfg(unix)]
+impl StreamChild {
+    fn start(
+        path: &Path,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> io::Result<(Self, FeedPipes)> {
+        let mut command = Command::new(path);
+        command
+            .args(args)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(home) = std::env::home_dir() {
+            command.current_dir(home);
+        }
+        own_group(&mut command);
+        let mut child = command.spawn()?;
+        let out = child.stdout.take().expect("stdout was requested");
+        let err = child.stderr.take().expect("stderr was requested");
+        Ok((StreamChild(child), (out, err)))
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn exited(&mut self) -> bool {
+        exited(&mut self.0).unwrap_or(true)
+    }
+
+    fn contained(&self) -> bool {
+        true
+    }
+
+    // The group while the child is unreaped, so its id names no one else's; then reaped. Stdin closes with it.
+    fn kill(&mut self) {
+        kill_tree(&mut self.0, &Tree);
+        drop(self.0.stdin.take());
+    }
+}
+
+#[cfg(unix)]
+fn read_feed(
+    (out, err): FeedPipes,
+    tx: std::sync::mpsc::SyncSender<String>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::Ordering;
+    let (mut out, mut err) = (out, err);
+    let mut fds = [
+        libc::pollfd {
+            fd: out.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: err.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut pending = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    while !stop.load(Ordering::SeqCst) {
+        // SAFETY: two live pollfds; a negative fd is skipped by poll.
+        let ready =
+            unsafe { libc::poll(fds.as_mut_ptr(), 2, READ_POLL.as_millis() as libc::c_int) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            ended.store(ENDED_EOF, Ordering::SeqCst);
+            return;
+        }
+        if fds[1].fd >= 0 && fds[1].revents != 0 {
+            // Stderr is drained so the child never blocks on it; what it says is dropped.
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => fds[1].fd = -1,
+                Ok(_) => {}
+            }
+        }
+        if fds[0].revents != 0 {
+            match out.read(&mut buf) {
+                Ok(0) => {
+                    ended.store(ENDED_EOF, Ordering::SeqCst);
+                    return;
+                }
+                Ok(n) => {
+                    if !take_lines(&mut pending, &buf[..n], &tx) {
+                        ended.store(ENDED_FULL, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    ended.store(ENDED_EOF, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_stream {
+    //! `streamed` on Windows: CreateProcessW with the child already in a kill-on-close job
+    //! (PROC_THREAD_ATTRIBUTE_JOB_LIST) and only its three standard handles inherited (HANDLE_LIST); stdout and
+    //! stderr are overlapped pipes, so the reader waits on them and a stop event together and never on a blocked read.
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_IO_PENDING, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        PIPE_ACCESS_INBOUND, ReadFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess, WaitForMultipleObjects,
+        WaitForSingleObject,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh handle nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    /// One argument quoted as CommandLineToArgvW and the CRT read it back.
+    pub(crate) fn quote(arg: &str, out: &mut String) {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+            out.push_str(arg);
+            return;
+        }
+        out.push('"');
+        let mut slashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => slashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                    out.push('"');
+                    slashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', slashes));
+                    out.push(c);
+                    slashes = 0;
+                }
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', slashes * 2));
+        out.push('"');
+    }
+
+    pub(crate) fn command_line(path: &Path, args: &[&str]) -> String {
+        let mut line = String::new();
+        quote(&path.to_string_lossy(), &mut line);
+        for arg in args {
+            line.push(' ');
+            quote(arg, &mut line);
+        }
+        line
+    }
+
+    /// A Unicode environment block, sorted by name without case as Windows expects, doubly terminated.
+    pub(crate) fn env_block(env: &[(String, String)]) -> Vec<u16> {
+        let mut pairs: Vec<&(String, String)> = env.iter().collect();
+        pairs.sort_by_key(|(k, _)| k.to_uppercase());
+        let mut block: Vec<u16> = Vec::new();
+        for (k, v) in pairs {
+            block.extend(format!("{k}={v}").encode_utf16());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    // A pipe whose read end is overlapped and ours alone, and whose write end the child inherits.
+    fn out_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = wide(&format!(
+            r"\\.\pipe\mux-agent-feed-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            crate::util::hex_id().unwrap_or_default()
+        ));
+        // SAFETY: a valid name; default security; the handle is checked.
+        let read = owned(unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                0,
+                std::ptr::null(),
+            )
+        })?;
+        let inherit = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        // SAFETY: the pipe just created; the attributes live for the call.
+        let write = owned(unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &inherit,
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok((read, write))
+    }
+
+    // The child's stdin: its read end inherited, the write end ours (never inheritable, so only we hold it open).
+    fn in_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+        let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: out-pointers for two handles; no inheritance yet.
+        check(unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) })?;
+        let (read, write) = (owned(read)?, owned(write)?);
+        // SAFETY: a live handle of ours.
+        check(unsafe {
+            SetHandleInformation(
+                read.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        })?;
+        Ok((read, write))
+    }
+
+    fn kill_on_close_job() -> io::Result<OwnedHandle> {
+        // SAFETY: an anonymous job with default security.
+        let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: one JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
+        check(unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        })?;
+        Ok(job)
+    }
+
+    pub struct Child {
+        process: OwnedHandle,
+        job: OwnedHandle,
+        stdin: Option<OwnedHandle>,
+        pid: u32,
+        reaped: bool,
+    }
+
+    pub struct Pipes {
+        out: OwnedHandle,
+        err: OwnedHandle,
+        stop: OwnedHandle,
+    }
+
+    // SAFETY: plain kernel handles, used from one thread at a time.
+    unsafe impl Send for Pipes {}
+
+    impl Child {
+        pub fn start(
+            path: &Path,
+            args: &[&str],
+            env: &[(String, String)],
+        ) -> io::Result<(Child, Pipes)> {
+            let job = kill_on_close_job()?;
+            let (stdin_read, stdin_write) = in_pipe()?;
+            let (out_read, out_write) = out_pipe()?;
+            let (err_read, err_write) = out_pipe()?;
+            // SAFETY: a manual-reset event, initially clear.
+            let stop = owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?;
+
+            let handles: [HANDLE; 3] = [
+                stdin_read.as_raw_handle(),
+                out_write.as_raw_handle(),
+                err_write.as_raw_handle(),
+            ];
+            let jobs: [HANDLE; 1] = [job.as_raw_handle()];
+            let mut size = 0usize;
+            // SAFETY: the documented size query; it fails with the size set.
+            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+            let mut storage = vec![0u8; size];
+            let list: LPPROC_THREAD_ATTRIBUTE_LIST = storage.as_mut_ptr().cast();
+            // SAFETY: a buffer of the size asked for.
+            check(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) })?;
+            struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
+            impl Drop for List {
+                fn drop(&mut self) {
+                    // SAFETY: initialised above, deleted once.
+                    unsafe { DeleteProcThreadAttributeList(self.0) };
+                }
+            }
+            let list = List(list);
+            // SAFETY: `handles` and `jobs` outlive CreateProcessW below.
+            check(unsafe {
+                UpdateProcThreadAttribute(
+                    list.0,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(&handles),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            })?;
+            // SAFETY: as above.
+            check(unsafe {
+                UpdateProcThreadAttribute(
+                    list.0,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    jobs.as_ptr().cast(),
+                    size_of_val(&jobs),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            })?;
+            let mut info = STARTUPINFOEXW::default();
+            info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            info.StartupInfo.hStdInput = handles[0];
+            info.StartupInfo.hStdOutput = handles[1];
+            info.StartupInfo.hStdError = handles[2];
+            info.lpAttributeList = list.0;
+            let application = wide(&path.to_string_lossy());
+            let mut line = wide(&command_line(path, args));
+            let mut block = env_block(env);
+            let cwd = std::env::home_dir().map(|h| wide(&h.to_string_lossy()));
+            let mut process = PROCESS_INFORMATION::default();
+            // SAFETY: every pointer is live for the call; the command line buffer is writable as required.
+            check(unsafe {
+                CreateProcessW(
+                    application.as_ptr(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                    block.as_mut_ptr().cast(),
+                    cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                    &info.StartupInfo,
+                    &mut process,
+                )
+            })?;
+            drop(list);
+            // SAFETY: CreateProcessW's handles are ours to own.
+            let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+            drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
+            // The child's ends are closed here, so only the child (and what it starts) holds them.
+            drop((stdin_read, out_write, err_write));
+            Ok((
+                Child {
+                    process: process_handle,
+                    job,
+                    stdin: Some(stdin_write),
+                    pid: process.dwProcessId,
+                    reaped: false,
+                },
+                Pipes {
+                    out: out_read,
+                    err: err_read,
+                    stop,
+                },
+            ))
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn exited(&mut self) -> bool {
+            // SAFETY: a live process handle.
+            let state = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) };
+            state != WAIT_TIMEOUT
+        }
+
+        pub fn contained(&self) -> bool {
+            let mut inside = 0;
+            // SAFETY: live process and job handles.
+            let ok = unsafe {
+                IsProcessInJob(
+                    self.process.as_raw_handle(),
+                    self.job.as_raw_handle(),
+                    &mut inside,
+                )
+            };
+            ok != 0 && inside != 0
+        }
+
+        pub fn kill(&mut self, stop: &super::StopSignal) {
+            stop.set();
+            if !self.reaped {
+                // SAFETY: live job and process handles; 1 is the exit code.
+                unsafe {
+                    TerminateJobObject(self.job.as_raw_handle(), 1);
+                    TerminateProcess(self.process.as_raw_handle(), 1);
+                    WaitForSingleObject(self.process.as_raw_handle(), INFINITE);
+                }
+                self.reaped = true;
+            }
+            drop(self.stdin.take());
+        }
+
+        pub fn stop_signal(pipes: &Pipes) -> super::StopSignal {
+            // SAFETY: duplicating our own event handle for the canceller.
+            super::StopSignal(pipes.stop.try_clone().ok())
+        }
+    }
+
+    // A read of up to 64 KiB, posted or done.
+    struct Pending {
+        overlapped: Box<OVERLAPPED>,
+        buf: Vec<u8>,
+        posted: bool,
+        open: bool,
+    }
+
+    impl Pending {
+        fn new() -> io::Result<Pending> {
+            // SAFETY: a manual-reset event, initially clear.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut overlapped: Box<OVERLAPPED> = Box::default();
+            overlapped.hEvent = event;
+            Ok(Pending {
+                overlapped,
+                buf: vec![0; 64 * 1024],
+                posted: false,
+                open: true,
+            })
+        }
+
+        // Posts a read; a read that finished at once still completes through the event.
+        fn post(&mut self, pipe: HANDLE) {
+            // SAFETY: the buffer and OVERLAPPED stay in place (boxed, owned here) until the read completes or is
+            // cancelled and collected in `finish`.
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    self.buf.as_mut_ptr(),
+                    self.buf.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut *self.overlapped,
+                )
+            };
+            // SAFETY: plain call.
+            if ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING {
+                self.posted = true;
+            } else {
+                self.open = false;
+            }
+        }
+
+        // The bytes a completed read gave; None when the pipe is over.
+        fn collect(&mut self, pipe: HANDLE) -> Option<usize> {
+            self.posted = false;
+            let mut n = 0;
+            // SAFETY: the OVERLAPPED of the completed read.
+            let ok = unsafe { GetOverlappedResult(pipe, &*self.overlapped, &mut n, 0) };
+            if ok == 0 {
+                self.open = false;
+                return None;
+            }
+            Some(n as usize)
+        }
+
+        // A posted read cancelled and waited for, so its buffer is never written after it is freed.
+        fn finish(&mut self, pipe: HANDLE) {
+            if self.posted {
+                let mut n = 0;
+                // SAFETY: the read posted on `pipe` with this OVERLAPPED; waiting collects its end.
+                unsafe {
+                    CancelIoEx(pipe, &*self.overlapped);
+                    GetOverlappedResult(pipe, &*self.overlapped, &mut n, 1);
+                }
+                self.posted = false;
+            }
+            // SAFETY: the event created in `new`, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.overlapped.hEvent) };
+        }
+    }
+
+    pub fn read(
+        pipes: Pipes,
+        tx: std::sync::mpsc::SyncSender<String>,
+        ended: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let handles = [pipes.out.as_raw_handle(), pipes.err.as_raw_handle()];
+        let (Ok(out), Ok(err)) = (Pending::new(), Pending::new()) else {
+            ended.store(super::ENDED_EOF, Ordering::SeqCst);
+            return;
+        };
+        let mut reads = [out, err];
+        let mut pending = Vec::new();
+        let outcome = 'feed: loop {
+            for (i, r) in reads.iter_mut().enumerate() {
+                if r.open && !r.posted {
+                    r.post(handles[i]);
+                }
+            }
+            if !reads[0].open {
+                break 'feed super::ENDED_EOF;
+            }
+            if stop.load(Ordering::SeqCst) {
+                break 'feed 0;
+            }
+            let mut wait: Vec<HANDLE> =
+                vec![pipes.stop.as_raw_handle(), reads[0].overlapped.hEvent];
+            if reads[1].posted {
+                wait.push(reads[1].overlapped.hEvent);
+            }
+            // SAFETY: live event handles.
+            let got = unsafe {
+                WaitForMultipleObjects(
+                    wait.len() as u32,
+                    wait.as_ptr(),
+                    0,
+                    super::READ_POLL.as_millis() as u32,
+                )
+            };
+            if got == WAIT_TIMEOUT || got == WAIT_OBJECT_0 {
+                continue;
+            }
+            let index = (got - WAIT_OBJECT_0) as usize - 1;
+            if index > 1 {
+                break 'feed super::ENDED_EOF;
+            }
+            match reads[index].collect(handles[index]) {
+                None if index == 0 => break 'feed super::ENDED_EOF,
+                None => {}
+                Some(n)
+                    if index == 0 && !super::take_lines(&mut pending, &reads[0].buf[..n], &tx) =>
+                {
+                    break 'feed super::ENDED_FULL;
+                }
+                Some(_) => {}
+            }
+        };
+        for (i, r) in reads.iter_mut().enumerate() {
+            r.finish(handles[i]);
+        }
+        if outcome != 0 {
+            ended.store(outcome, Ordering::SeqCst);
+        }
+    }
+
+    pub fn signal(event: &OwnedHandle) {
+        // SAFETY: a live event handle.
+        unsafe { SetEvent(event.as_raw_handle()) };
+    }
+
+    use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
+}
+
+/// The reader's stop event on Windows (nothing on Unix): set by `cancel` so a waiting reader wakes at once.
+#[cfg(windows)]
+pub struct StopSignal(Option<std::os::windows::io::OwnedHandle>);
+
+#[cfg(windows)]
+impl StopSignal {
+    fn set(&self) {
+        if let Some(event) = &self.0 {
+            win_stream::signal(event);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct StreamChild(win_stream::Child, StopSignal);
+
+#[cfg(windows)]
+type FeedPipes = win_stream::Pipes;
+
+#[cfg(windows)]
+impl StreamChild {
+    fn start(
+        path: &Path,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> io::Result<(Self, FeedPipes)> {
+        let (child, pipes) = win_stream::Child::start(path, args, env)?;
+        let stop = win_stream::Child::stop_signal(&pipes);
+        Ok((StreamChild(child, stop), pipes))
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+
+    fn exited(&mut self) -> bool {
+        self.0.exited()
+    }
+
+    fn contained(&self) -> bool {
+        self.0.contained()
+    }
+
+    fn kill(&mut self) {
+        self.0.kill(&self.1);
+    }
+}
+
+#[cfg(windows)]
+fn read_feed(
+    pipes: FeedPipes,
+    tx: std::sync::mpsc::SyncSender<String>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    win_stream::read(pipes, tx, ended, stop)
+}
+
+/// The guard `streamed` starts (`mux-agent feed-guard -- <program> <args>`): runs the program with stdin closed and
+/// this process's stdout and stderr, in this process's group (Unix) or job (Windows, which every child joins at
+/// creation), and waits on both its stdin and the program. Stdin at its end (the board is gone, however it ended):
+/// the program is killed and reaped, then 0. The program exited: its code, at once, so the board sees it at once.
+pub fn guarded(path: &Path, args: &[String], clock: &dyn crate::ctx::Clock) -> io::Result<i32> {
+    audit(path)?;
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // The guard has no console (CREATE_NO_WINDOW): without the same flag, its console child would get a window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn()?;
+    let (tx, gone) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0u8; 4096];
+        // Any byte is ignored; the end of the pipe, or an error reading it, is the board gone.
+        while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+        let _ = tx.send(());
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(exit_code(status));
+        }
+        if gone.try_recv().is_ok() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(0);
+        }
+        clock.sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +1542,23 @@ mod tests {
             "{}",
             out.stdout
         );
+    }
+
+    #[test]
+    fn captured_env_passes_exactly_the_given_environment() {
+        let mut env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k != "MUX_SPAWN_KEPT")
+            .collect();
+        env.push(("MUX_SPAWN_KEPT".into(), "given".into()));
+        let args = probe_args("probe_report", &[]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = captured_env(&me(), &args, Duration::from_secs(10), &env).unwrap();
+        assert!(
+            out.stdout.contains("KEPT Some(\"given\")\n"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("GONE None\n"), "{}", out.stdout);
     }
 
     #[test]
@@ -959,6 +1866,369 @@ mod tests {
         }
         assert_eq!(counts, vec![baseline; 8]);
         println!("NO-LEAK");
+    }
+
+    // ---- streamed / guarded (spec A decision 3) ----
+
+    fn all_env() -> Vec<(String, String)> {
+        std::env::vars().collect()
+    }
+
+    // The test binary as the guard over a probe feed in `mode`, with `extra` after it.
+    fn feed(mode: &str, extra: &[&str]) -> Streamed {
+        let mut inner = vec![mode];
+        inner.extend_from_slice(extra);
+        let args = probe_args("probe_guard", &inner);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        streamed(&me(), &args, &all_env()).unwrap()
+    }
+
+    // Lines until one starts with `prefix`, skipping libtest's own output.
+    fn line_with(s: &mut Streamed, prefix: &str, within: Duration) -> String {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if let Got::Line(l) = s.next(Duration::from_millis(100))
+                && let Some(at) = l.find(prefix)
+            {
+                return l[at..].to_string();
+            }
+        }
+        panic!("no {prefix} line within {within:?}");
+    }
+
+    fn pid_after(line: &str) -> u32 {
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    fn gone_within(pid: u32, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        loop {
+            if !alive(pid) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_guard() {
+        if !probing() {
+            return;
+        }
+        let args: Vec<String> = std::env::args().collect();
+        let at = args.iter().position(|a| a == PROBE).unwrap();
+        let inner = probe_args(
+            "probe_events",
+            &args[at + 1..]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        let code = guarded(&me(), &inner, &crate::ctx::SystemClock).unwrap();
+        std::process::exit(code);
+    }
+
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_events() {
+        if !probing() {
+            return;
+        }
+        let mode = probe_arg();
+        let mut out = io::stdout().lock();
+        writeln!(out, "\nPID {}", std::process::id()).unwrap();
+        out.flush().unwrap();
+        match mode.to_str().unwrap() {
+            "ordered" => {
+                for i in 0..2000 {
+                    writeln!(out, "LINE {i}").unwrap();
+                }
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "silent" => std::thread::sleep(Duration::from_secs(60)),
+            "heartbeat-exit" => {
+                writeln!(out, "HEARTBEAT").unwrap();
+                out.flush().unwrap();
+                std::process::exit(3);
+            }
+            "flood" => {
+                // Far more lines than the feed holds, never read.
+                for i in 0..(STREAM_LINES * 2) {
+                    writeln!(out, "FLOOD {i}").unwrap();
+                }
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "grandchild" => {
+                // A descendant outside the group (Unix: its own; Windows: the job keeps it) holding stdout and stderr, so no
+                // hang-up wakes the reader: only its own timeout and stop flag can.
+                // Unix: a plain `sleep`, which writes nothing, so no late output wakes the reader either.
+                #[cfg(unix)]
+                let mut command = {
+                    let mut c = Std::new("/bin/sleep");
+                    c.arg("60");
+                    c
+                };
+                #[cfg(windows)]
+                let mut command = {
+                    let mut c = Std::new(me());
+                    c.args(probe_args("probe_sleep", &[]));
+                    c
+                };
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    command.process_group(0);
+                }
+                // Never waited for: it outlives this probe on purpose, and the test ends it.
+                #[allow(clippy::zombie_processes)]
+                let child = command.spawn().unwrap();
+                writeln!(out, "GRANDCHILD {}", child.id()).unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            other => panic!("unknown mode {other}"),
+        }
+    }
+
+    // A stand-in board: starts the feed, writes the guard's pid, then the feed's, to the folder, then waits.
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_board() {
+        if !probing() {
+            return;
+        }
+        let dir = probe_arg();
+        let mut s = feed("silent", &[]);
+        let put = |name: &str, pid: u32| {
+            std::fs::write(dir.join(format!("{name}.tmp")), pid.to_string()).unwrap();
+            std::fs::rename(dir.join(format!("{name}.tmp")), dir.join(name)).unwrap();
+        };
+        put("guard", s.pid());
+        let pid = pid_after(&line_with(&mut s, "PID ", Duration::from_secs(20)));
+        put("events", pid);
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn streamed_gives_lines_in_order() {
+        let mut s = feed("ordered", &[]);
+        line_with(&mut s, "PID ", Duration::from_secs(20));
+        for i in 0..2000 {
+            assert_eq!(
+                line_with(&mut s, "LINE ", Duration::from_secs(10)),
+                format!("LINE {i}")
+            );
+        }
+        assert!(s.contained());
+        s.cancel();
+    }
+
+    #[test]
+    fn streamed_cancel_returns_while_a_grandchild_holds_stdout() {
+        let mut s = feed("grandchild", &[]);
+        let grandchild = pid_after(&line_with(&mut s, "GRANDCHILD ", Duration::from_secs(20)));
+        assert!(s.contained());
+        let started = Instant::now();
+        s.cancel();
+        assert!(
+            started.elapsed() <= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // Unix: the grandchild left the group and outlives the cancel; it is the test's to end.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(grandchild as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        assert!(
+            gone_within(grandchild, Duration::from_secs(2)),
+            "the job kept {grandchild}"
+        );
+    }
+
+    #[test]
+    fn streamed_cancel_ends_guard_and_feed_and_nothing_outside() {
+        let mut outside = Std::new(me())
+            .args(probe_args("probe_sleep", &[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut s = feed("silent", &[]);
+        let guard = s.pid();
+        let events = pid_after(&line_with(&mut s, "PID ", Duration::from_secs(20)));
+        assert!(s.contained());
+        let started = Instant::now();
+        s.cancel();
+        assert!(
+            started.elapsed() <= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            gone_within(guard, Duration::from_secs(2)),
+            "guard {guard} survived"
+        );
+        assert!(
+            gone_within(events, Duration::from_secs(2)),
+            "feed {events} survived"
+        );
+        assert!(
+            alive(outside.id()),
+            "the cancel reached a process outside the group"
+        );
+        outside.kill().unwrap();
+        outside.wait().unwrap();
+    }
+
+    #[test]
+    fn the_guard_exits_at_once_when_its_feed_exits() {
+        let mut s = feed("heartbeat-exit", &[]);
+        line_with(&mut s, "HEARTBEAT", Duration::from_secs(20));
+        let started = Instant::now();
+        let end = loop {
+            match s.next(Duration::from_millis(100)) {
+                Got::End(end) => break end,
+                _ if started.elapsed() > Duration::from_secs(5) => panic!("the feed never ended"),
+                _ => {}
+            }
+        };
+        assert!(matches!(end, End::Eof | End::Exited), "{end:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        s.cancel();
+    }
+
+    #[test]
+    fn a_feed_past_its_bound_is_full() {
+        let mut s = feed("flood", &[]);
+        // Nothing read until the reader has had time to fill the channel.
+        let until = Instant::now() + Duration::from_secs(30);
+        std::thread::sleep(Duration::from_secs(1));
+        let got = loop {
+            match s.next(Duration::from_millis(1)) {
+                Got::End(end) => break end,
+                _ if Instant::now() > until => panic!("never full"),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert_eq!(got, End::Full);
+        s.cancel();
+    }
+
+    #[test]
+    fn take_lines_splits_strips_and_bounds() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let mut pending = Vec::new();
+        assert!(take_lines(&mut pending, b"a\r\nb", &tx));
+        assert!(take_lines(&mut pending, b"c\n", &tx));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["a", "bc"]);
+        assert!(take_lines(&mut pending, b"1\n2\n", &tx));
+        assert!(
+            !take_lines(&mut pending, b"3\n", &tx),
+            "a third line past a bound of two"
+        );
+        let mut big = Vec::new();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        assert!(
+            !take_lines(&mut big, &vec![b'x'; LINE_MAX + 1], &tx),
+            "an endless line"
+        );
+    }
+
+    // The board killed outright (SIGKILL / TerminateProcess): its feed ends with it, and the core is not touched
+    // (the feed never starts or signals one; the live test checks a frozen private core).
+    #[test]
+    fn a_killed_board_takes_its_guard_and_feed_along() {
+        let dir = TempDir::new();
+        let mut board = Std::new(me())
+            .args(probe_args("probe_board", &[dir.path().to_str().unwrap()]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let read = |name: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(dir.path().join(name)) {
+                    return text.trim().parse::<u32>().unwrap();
+                }
+                assert!(Instant::now() < until, "no {name} pid");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (guard, events) = (read("guard"), read("events"));
+        board.kill().unwrap();
+        board.wait().unwrap();
+        assert!(
+            gone_within(guard, Duration::from_secs(2)),
+            "guard {guard} survived its board"
+        );
+        assert!(
+            gone_within(events, Duration::from_secs(2)),
+            "feed {events} survived its board"
+        );
+    }
+
+    // Windows: a board killed right after it created the guard, before it read a line; the job ends the guard.
+    #[cfg(windows)]
+    #[test]
+    fn a_board_killed_at_creation_leaves_no_guard() {
+        let dir = TempDir::new();
+        let mut board = Std::new(me())
+            .args(probe_args("probe_board", &[dir.path().to_str().unwrap()]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let guard = loop {
+            if let Ok(text) = std::fs::read_to_string(dir.path().join("guard")) {
+                break text.trim().parse::<u32>().unwrap();
+            }
+            assert!(Instant::now() < until, "no guard pid");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        board.kill().unwrap();
+        board.wait().unwrap();
+        assert!(
+            gone_within(guard, Duration::from_secs(2)),
+            "guard {guard} survived"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_lines_and_environment_blocks() {
+        let line = win_stream::command_line(
+            Path::new(r"C:\a b\x.exe"),
+            &["", "plain", "sp ace", r#"q"t"#, r"tr\"],
+        );
+        assert_eq!(line, r#""C:\a b\x.exe" "" plain "sp ace" "q\"t" tr\"#);
+        assert_eq!(
+            win_stream::command_line(Path::new("x"), &[r"a b\"]),
+            r#"x "a b\\""#
+        );
+        let block = win_stream::env_block(&[("b".into(), "2".into()), ("A".into(), "1".into())]);
+        assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0b=2\0\0");
+        assert_eq!(win_stream::env_block(&[]), [0, 0]);
     }
 
     #[cfg(feature = "live")]

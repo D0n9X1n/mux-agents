@@ -3,7 +3,7 @@
 
 pub(crate) mod input;
 mod jobs;
-mod keys;
+pub(crate) mod keys;
 mod pick;
 mod tree;
 

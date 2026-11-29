@@ -1,0 +1,51 @@
+# Board
+
+[简体中文](Board-zh-CN)
+
+`mux-agent board` is a full-screen, live list of the agents on your default herdr-core core, ordered as Herdr orders them: who needs you first. It runs in any terminal (tmux, rmux, a herdr terminal or a plain one) and writes nothing: no label, no pane, no team state. Enter takes over an agent and `ctrl+\` brings you back.
+
+<p align="center"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/preview/mux-agents-board.png" alt="The board: a header with the core id, live, and the counts; five agents ranked needs you, done, working, working, idle, the first one selected; a member of a mux-agents team shows its name and team; the key hint row at the bottom"></p>
+
+## What it shows
+
+| part | what it is |
+|---|---|
+| header | the core's id (first 8 characters), `live`, `connecting` or `feed down <age> (<why>)`, and how many agents are in each state |
+| a notice | a refused key, `feed lost <n> s while you were away` after a takeover, or `the core changed` when the core's id is not the one before |
+| one row per agent | its state, name, client, how long since its state changed, the last two parts of its folder; a mux-agents member also shows `[mux <name> · <team>]` |
+| the last line | the keys |
+
+A terminal that never reported a state (OSC 7501) is not an agent and is not listed; a finished terminal leaves the list.
+
+| state | when |
+|---|---|
+| needs you | the agent reports `blocked` or `error` |
+| done | it finished a turn you have not seen: `turn` is past `herdr.seen`, or past the turn it was at when you last came back from it on this board |
+| working | it reports `working` |
+| idle | anything else |
+
+Rows are ordered `herdr.pinned` first, then needs you, done, working and idle, the newest state change first. The board rings the terminal bell once when an agent starts needing you; a state it already had when the board started does not ring.
+
+## Keys
+
+| key | what it does |
+|---|---|
+| `↑` `↓`, `k` `j` | move |
+| `g` `G` | first, last row |
+| `n` `N` | next, previous agent that needs you |
+| Enter | take over the agent (`hc attach <id> --history 2000`); `ctrl+\` comes back |
+| `p` | watch it only (`--observe`): your keys never reach it; `ctrl+\` comes back |
+| `?` | the keys |
+| `q`, Esc | quit (Esc first closes the keys) |
+
+The keys you type right after Enter or `p`, and any still waiting when you come back with `ctrl+\`, are dropped: they never reach the board or the agent by mistake. Killing the takeover (closing it from outside, for example) comes back to the board; the agent keeps running.
+
+## When the feed is lost
+
+The board follows `hc events --json`: a snapshot, then each change, one line each. It starts the core if none runs (`hc server start`, bounded), and drops and rebuilds the list whenever the feed cannot be trusted: a gap in its numbering, a `missed` notice, the feed ending, or 35 seconds without a word (the core sends a heartbeat every 15). While the feed is down the rows go grey and Enter and `p` refuse; the board tries again every second, also while you are attached to an agent, and tells you how long it was down when you come back.
+
+The feed runs as `mux-agent feed-guard -- hc events --json`: the guard ends `hc events` when the board goes, however it ends, and ends itself at once when `hc events` does. On Windows both start inside a kill-on-close job.
+
+## Which core
+
+The board shows the `default` core only: every inherited `HC_*` variable is dropped for every hc call the board makes, so a board started in a named session's pane still shows `default`.

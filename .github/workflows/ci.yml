@@ -213,6 +213,10 @@ jobs:
       - name: Private core fixture tests
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_core -- --nocapture
+      # The board's feed on a private core: line by line, and a cancelled feed leaves its core (the Windows gate).
+      - name: Board feed on a private core
+        shell: bash
+        run: cargo test --features live,test-panic --locked --test live_board -- --nocapture
       - name: Session registry on the real process table
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_session -- --nocapture
@@ -315,6 +319,10 @@ jobs:
       - name: Private core fixture tests
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_core -- --nocapture
+      # The board's feed on a private core: line by line, and a cancelled feed leaves its core (the Windows gate).
+      - name: Board feed on a private core
+        shell: bash
+        run: cargo test --features live,test-panic --locked --test live_board -- --nocapture
       - name: Session registry on the real process table
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_session -- --nocapture
