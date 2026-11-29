@@ -10,7 +10,6 @@ pub mod cli;
 pub mod ctx;
 pub mod error;
 pub mod hc;
-pub mod hc_core;
 pub mod hold;
 pub mod json;
 pub mod launcher;

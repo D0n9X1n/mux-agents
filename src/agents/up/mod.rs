@@ -55,28 +55,10 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         return refuse(1, "state", "the state folder path is not absolute");
     }
     let caller = person(ctx)?;
-    // Before hc is asked anything: the caller's own session (`up` may finish a cascade there) and the team's.
-    crate::hc_core::check(ctx, &super::team_state::Scope::of(&caller))?;
+    let core = crate::hc::connect(ctx)?;
     let folder = identity::folder(ctx)?;
     let name = request.value("Name").unwrap_or("").to_string();
     let team = identity::team(ctx, &folder, client, &name)?;
-    // An index file that is there but cannot be parsed (torn) is left to `drive`, which repairs it and checks the core
-    // again under the admission lock; any other failure to read it refuses here, before hc is asked anything.
-    let ix = match index::read(ctx, &team) {
-        Ok(ix) => ix,
-        Err(_) if std::fs::symlink_metadata(index::path(ctx, &team)).is_ok_and(|m| m.is_file()) => {
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    if let Some(a) = ix.and_then(|ix| ix.anchor) {
-        let scope = super::team_state::Scope {
-            key: a.key,
-            session: a.session,
-        };
-        crate::hc_core::check(ctx, &scope)?;
-    }
-    let core = crate::hc::connect(ctx)?;
     admit(ctx, &format!("up|{team}"), || {
         // cascade-3d C8: the caller's session's journals first (lock order up|T, then the team lock).
         let scope = super::team_state::Scope::of(&caller);
@@ -190,14 +172,6 @@ fn drive(
 ) -> Res<Map<String, Value>> {
     use replay::Step;
     let mut ix = index::read(ctx, team)?.ok_or_else(|| Refusal::internal("index vanished"))?;
-    // Before anything is started, restored or shown: the team must be bound to the caller's hc core.
-    if let Some(a) = &ix.anchor {
-        let scope = super::team_state::Scope {
-            key: a.key.clone(),
-            session: a.session.clone(),
-        };
-        crate::hc_core::check(ctx, &scope)?;
-    }
     let mut reentered = team_exists(ctx, &ix)?;
     leaders::readable(ctx, &ix)?; // restore-6c decision 9
     let mut run = Run::default();

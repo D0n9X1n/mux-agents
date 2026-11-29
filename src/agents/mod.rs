@@ -144,24 +144,17 @@ pub(crate) fn state_dir(ctx: &Ctx, caller: &Caller) -> Res<PathBuf> {
     Ok(state)
 }
 
-/// Runs `f` under the per-user lock for `key`. Under a team lock, a person's hc core is compared with the team's
-/// first (`hc_core::under`), whoever takes it.
+/// Runs `f` under the per-user lock for `key`.
 #[cfg(not(test))]
 pub(crate) fn lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    crate::state::lock::with_lock(ctx, key, || {
-        crate::hc_core::under(ctx, key)?;
-        f()
-    })
+    crate::state::lock::with_lock(ctx, key, f)
 }
 
 /// Tests record the hold instead (state::lock has its own tests), so they never touch the real lock root under
 /// the passwd home and can assert the lock order.
 #[cfg(test)]
-pub(crate) fn lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    crate::testing::locked(key, || {
-        crate::hc_core::under(ctx, key)?;
-        f()
-    })
+pub(crate) fn lock<T>(_: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
+    crate::testing::locked(key, f)
 }
 
 /// The team admission lock of `up` (state::lock::admission).
@@ -179,19 +172,13 @@ pub(crate) fn admit<T>(_: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T>
 /// Runs `f` under the per-user lock for `key` when one attempt takes it, never waiting; `None` when it is busy.
 #[cfg(not(test))]
 pub(crate) fn try_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    crate::state::lock::try_with_lock(ctx, key, || {
-        crate::hc_core::under(ctx, key)?;
-        f()
-    })
+    crate::state::lock::try_with_lock(ctx, key, f)
 }
 
 /// Tests record the hold as `lock` does; a key held elsewhere (a shared gate or `lock_timeout`) is busy at once.
 #[cfg(test)]
-pub(crate) fn try_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    crate::testing::try_locked(key, || {
-        crate::hc_core::under(ctx, key)?;
-        f()
-    })
+pub(crate) fn try_lock<T>(_: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
+    crate::testing::try_locked(key, f)
 }
 
 /// 2 `usage` with the verb's usage line.

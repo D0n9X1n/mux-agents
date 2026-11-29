@@ -518,8 +518,6 @@ fn success(def: &VerbDef, data: Map<String, Value>) -> Map<String, Value> {
 /// the tokens (`wants_text`); an unknown verb has neither. A panic in the verb is 1 `internal`; unwinding has already
 /// released its locks.
 pub fn run<C: Borrow<Ctx>>(args: &[String], ctx: impl FnOnce() -> Res<C>) -> (u8, String) {
-    // A verb's caller is a person only once a resolution says so (`hc_core::mark`).
-    crate::hc_core::mark(false);
     // `report -Quiet` or `sidebar -Auto -Quiet` (a client's hook): nothing printed and success whatever happens, so no hook needs a shell
     // to discard its output or its exit code.
     let outcome = answer(args, ctx);
@@ -1442,9 +1440,8 @@ mod tests {
             [hc[0].0.to_str().unwrap(), "attach", "t1"]
         );
         assert!(!calls.iter().flatten().any(|t| t == "launcher"));
-        // The view gets the state root and the caller's hc core as the bar does: exactly `-e MUX_AGENTS_STATE=<root>`,
-        // `-e HC_SESSION=` and `-e HC_SOCKET=` (this caller names no core) on Unix, none on Windows, whose panes
-        // inherit them.
+        // The view gets the state root as the bar does: exactly `-e MUX_AGENTS_STATE=<root>` on Unix, none on
+        // Windows, whose panes inherit it.
         let env: Vec<&String> = create
             .iter()
             .enumerate()
@@ -1454,11 +1451,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(
             env,
-            [
-                &format!("MUX_AGENTS_STATE={}", w.ctx.state_root.display()),
-                "HC_SESSION=",
-                "HC_SOCKET=",
-            ]
+            [&format!("MUX_AGENTS_STATE={}", w.ctx.state_root.display())]
         );
         #[cfg(windows)]
         assert!(env.is_empty() && !create.iter().any(|t| t == "-e"));
@@ -1802,10 +1795,7 @@ mod tests {
             }
             // A Windows pane gets no environment.
             let line = if cfg!(windows) {
-                line.replace(
-                    " -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET=",
-                    "",
-                )
+                line.replace(" -e MUX_AGENTS_STATE=<state>", "")
             } else {
                 line.to_string()
             };

@@ -51,11 +51,7 @@ pub fn attach(
     });
     // A Unix pane gets the server's environment, not the caller's: the state root reaches the view as it does the
     // bar. Windows panes inherit it and get none.
-    let env = super::spawn::pane_env(
-        utf8(&ctx.state_root)?,
-        &crate::hc_core::for_panes(ctx, &crate::agents::scope::state(caller))?,
-        crate::state::root::HOST,
-    );
+    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, crate::state::root::HOST);
     let program = utf8(core.binary())?;
     let session = format!("{}:", caller.session);
     let create = |plan: Option<&super::split::Plan>| -> Res<Created> {
@@ -437,16 +433,11 @@ mod tests {
             .unwrap();
         let at = create.iter().position(|t| t == "-c").unwrap();
         #[cfg(unix)]
-        // The state root and the caller's hc core, so the pane's `hc attach` asks the core the member runs on.
         assert_eq!(
-            &create[at - 6..at],
+            &create[at - 2..at],
             [
                 "-e".to_string(),
-                format!("MUX_AGENTS_STATE={}", w.ctx.state_root.display()),
-                "-e".to_string(),
-                "HC_SESSION=".to_string(),
-                "-e".to_string(),
-                "HC_SOCKET=".to_string(),
+                format!("MUX_AGENTS_STATE={}", w.ctx.state_root.display())
             ],
             "{create:?}"
         );

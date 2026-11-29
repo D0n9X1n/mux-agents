@@ -85,10 +85,6 @@ A state file that cannot be read, is not JSON or is larger than 1 MB (`STATE_MAX
 
 Each generation of a member runs as `hc run --bg --keep --outlive-parent --no-notify` with labels `mux.managed`, `mux.team`, `mux.id`, `mux.gen` and `mux.name` (`src/agents/core_launch.rs`). The pane a person sees is only a view running `hc attach <address>` (`src/agents/attachment.rs`); the side bar, `list` and `stop` find members by their labels and recorded address (`src/agents/core_facts.rs`, `src/agents/membership.rs`). Why: a pane dies with its tab or its server. A terminal hc keeps outlives both, so closing a view or killing the server leaves the agent running, and `up` opens its views again. When a terminal itself is lost, `restore` and `up` start the member's next generation on the same conversation (`src/agents/reconcile.rs`), and the old terminal stays as a kept shell.
 
-### One team, one hc core
-
-hc picks its core from `HC_SOCKET`, else `HC_SESSION`, else its default; every hc call mux-agent makes inherits the caller's environment, while a pane it opens gets the multiplexer session's. So the first launch in a team binds the team to the caller's core, under the team lock, in `cores/<sha16>.json` beside `teams/` (`src/hc_core.rs`); each view and side bar mux-agent opens on Unix is given the team's bound core (else the caller's) as `HC_SESSION` and `HC_SOCKET` with `-e`, so its `hc attach` or `watch` asks that core (`spawn::pane_env`). A person or unproven agent whose core is not the team's is refused 2 `core` before the verb calls hc, and again under each team lock it takes; a proven member runs in its own hc terminal, which hc gives its core's environment, so it is never compared. Not covered: `up`'s plain status and hold windows keep the server's environment, and Windows panes are not given the core yet. Why: a team split across two cores shows views of nothing, or of the other core's terminal at the same address, and members that read `unknown`. A team an earlier build made has no binding and is never bound, since its core is not known.
-
 ### Every child process is bounded
 
 Only `src/spawn.rs` starts a process; `tests/repo.rs` (`process_spawn_only_in_spawn_rs`) fails on any other spawn site. Its `captured` call closes stdin, reads both pipes to the end and, past its timeout, kills the child's whole tree: its process group on Unix, its job object on Windows. Multiplexer and hc calls wait at most 15 s, version probes 5 s (`src/mux.rs`, `src/hc.rs`). The one unbounded wait is `attached`: the launcher waiting for the client it runs in its own terminal. Why: a verb runs inside a client's turn, a hook or the side bar's tick, often under a team lock; one hung child would stall all of them.
@@ -103,7 +99,7 @@ A process is signalled only through a handle opened after its start time was rea
 |---|---|
 | Entry and dispatch | `src/main.rs`, `src/cli.rs`, `src/ctx.rs`, `src/error.rs`, `src/json.rs` |
 | Caller and spawn checks | `src/caller.rs`, `src/checks.rs`, `src/sandbox.rs` |
-| Outside world | `src/mux.rs`, `src/hc.rs`, `src/hc_core.rs`, `src/spawn.rs`, `src/proc/` |
+| Outside world | `src/mux.rs`, `src/hc.rs`, `src/spawn.rs`, `src/proc/` |
 | Launch and lifecycle | `src/agents/core_launch.rs`, `src/launcher.rs`, `src/agents/gens.rs`, `src/agents/settle.rs`, `src/agents/reconcile.rs` |
 | State and locks | `src/state/`, `src/agents/team_state.rs` |
 | Side bar | `src/sidebar.rs`, `src/sidebar/`, `src/agents/board.rs`, `src/paint.rs` |

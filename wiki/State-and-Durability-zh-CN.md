@@ -34,7 +34,6 @@ mux-agents 没有守护进程。每个命令都是一个短进程：读取状态
     teams/<sha16>.cascade/        the stop cascade's journal
     teams/<sha16>/notes/          notebook.jsonl and notebook.state.json
     teams/<sha16>/sends/          one durable intent per team send
-    cores/<sha16>.json            the hc core the team is bound to
   up/<team>.json                  the index of a team that up started
   live/<kind>-<pid>-<start>.json  the newest session report of one client process
 ```
