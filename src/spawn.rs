@@ -39,11 +39,42 @@ pub fn captured_env(
     captured_with(path, args, timeout, Some(env))
 }
 
+/// `captured_env` for a call that may start an hc core (`server start`): the core it starts must outlive the call,
+/// so no kill-on-close job holds it (spec A decision 2, the Windows gate). A timeout kills only this client, while it
+/// is unreaped so its pid names no one else; whatever it started is left running.
+pub fn captured_start(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(String, String)],
+) -> io::Result<Out> {
+    captured_kill(path, args, timeout, Some(env), Reach::Client)
+}
+
+/// What a timeout of a captured call kills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Its tree: the process group on Unix, the kill-on-close job on Windows.
+    Tree,
+    /// The client process alone; no job is made.
+    Client,
+}
+
 fn captured_with(
     path: &Path,
     args: &[&str],
     timeout: Duration,
     env: Option<&[(String, String)]>,
+) -> io::Result<Out> {
+    captured_kill(path, args, timeout, env, Reach::Tree)
+}
+
+fn captured_kill(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: Option<&[(String, String)]>,
+    reach: Reach,
 ) -> io::Result<Out> {
     audit(path)?;
     let mut command = Command::new(path);
@@ -60,7 +91,10 @@ fn captured_with(
     }
     own_group(&mut command);
     let mut child = command.spawn()?;
-    let tree = Tree::new(&mut child);
+    let tree = match reach {
+        Reach::Tree => Tree::new(&mut child),
+        Reach::Client => Tree::client(),
+    };
     let deadline = Instant::now() + timeout;
     let [stdout, stderr] = collect(&mut child, &tree, deadline)?;
     let code = exit_code(child.wait()?);
@@ -319,14 +353,18 @@ pub fn attached_env(
     Ok(exit_code(child.wait()?))
 }
 
-/// What a timeout kills: on Unix the child's own process group, which needs nothing held.
+/// What a timeout kills: on Unix the child's own process group (true), which needs nothing held, or the child alone.
 #[cfg(unix)]
-struct Tree;
+struct Tree(bool);
 
 #[cfg(unix)]
 impl Tree {
     fn new(_: &mut Child) -> Tree {
-        Tree
+        Tree(true)
+    }
+
+    fn client() -> Tree {
+        Tree(false)
     }
 }
 
@@ -338,6 +376,11 @@ struct Tree(Option<std::os::windows::io::OwnedHandle>);
 
 #[cfg(windows)]
 impl Tree {
+    /// No job: a timeout kills only the child, and what it started is never in a job of ours.
+    fn client() -> Tree {
+        Tree(None)
+    }
+
     fn new(child: &mut Child) -> Tree {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
@@ -414,9 +457,15 @@ fn exited(child: &mut Child) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn kill_tree(child: &mut Child, _: &Tree) {
-    // SAFETY: the group is the unreaped child's own, so its id cannot name anyone else's group yet.
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+fn kill_tree(child: &mut Child, tree: &Tree) {
+    // SAFETY: the child is unreaped, so its pid and group id cannot name anyone else's yet.
+    unsafe {
+        if tree.0 {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        } else {
+            libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+    }
     let _ = child.wait();
 }
 
@@ -1645,6 +1694,38 @@ mod tests {
             }
             Err(error) => println!("HELD error {error}"),
         }
+    }
+
+    // The start path makes no job and kills only its client: a descendant (a core the start launched) outlives both
+    // the call's end and its timeout.
+    #[test]
+    fn a_start_call_leaves_what_it_started_running() {
+        let dir = TempDir::new();
+        let args = probe_args("probe_tree", &[dir.path().to_str().unwrap()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let error = captured_start(&me(), &args, Duration::from_millis(1500), &env).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
+            .expect("the probe started its descendant in time")
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = alive(pid);
+        // The descendant is the test's to end.
+        #[cfg(unix)]
+        // SAFETY: the sleeper this test's probe started.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = Std::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .output();
+        }
+        assert!(survived, "a start call's timeout ended what it started");
     }
 
     #[test]
