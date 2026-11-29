@@ -2,6 +2,8 @@
 
 [English](Home)
 
+<p align="center"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/icon/mux-agents.svg" width="96" height="96" alt="mux-agents 图标"></p>
+
 mux-agents 是 Claude Code 和 GitHub Copilot CLI 的插件。在 tmux 或 rmux 窗格中运行的客户端可以用它在你看得见的窗格里启动一个由 Claude Code 和 Copilot CLI 代理组成的团队，让它们通过文件互相发消息，并在窗格关闭、多路复用器服务器退出或机器重启后让每个代理继续运行。
 它是一个原生 Rust 二进制文件 `mux-agent`，运行在 macOS、Linux 和 Windows 上。**先阅读[使用](Usage-zh-CN)**，安装它并运行你的第一个团队。
 

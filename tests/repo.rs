@@ -3220,6 +3220,7 @@ fn icons_png_sizes_svg_title() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon");
     for (name, view_box) in [
         ("mux-agents.svg", "0 0 512 512"),
+        ("mux-agents-light.svg", "0 0 512 512"),
         ("mux-agents-16.svg", "0 0 16 16"),
     ] {
         let svg = std::fs::read_to_string(dir.join(name)).unwrap();
@@ -3298,10 +3299,20 @@ fn icons_png_sizes_svg_title() {
         let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         assert_eq!((be(16), be(20)), (size, size), "{size}");
     }
+    // The README header: the light icon on a light page, the dark one otherwise (and where `<picture>` is unknown).
     assert_eq!(
         file_lines("README.md")[0],
-        r#"<p align="center"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/icon/mux-agents.svg" width="128" height="128" alt="mux-agents icon"></p>"#
+        r#"<p align="center"><picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/icon/mux-agents-light.svg"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/icon/mux-agents.svg" width="128" height="128" alt="mux-agents icon"></picture></p>"#
     );
+    // The wiki's Home pages show it too, in both languages.
+    for home in ["wiki/Home.md", "wiki/Home-zh-CN.md"] {
+        assert!(
+            file_lines(home)
+                .iter()
+                .any(|l| l.contains("assets/icon/mux-agents.svg")),
+            "{home} does not show the icon"
+        );
+    }
 }
 
 #[test]
