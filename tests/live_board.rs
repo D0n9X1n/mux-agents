@@ -249,22 +249,22 @@ mod pty {
         }
 
         fn start(&mut self) {
-            assert_eq!(self.hc(&["server", "start"]).code, 0);
+            let started = self.try_hc(&["server", "start"]);
+            // The socket is ours: under this fixture's runtime folder, never the user's. Proven right after the start,
+            // before anything else can fail, so a core this fixture started is always stopped.
+            self.proven = std::fs::read_dir(self.dir.join("run"))
+                .is_ok_and(|mut entries| entries.next().is_some());
+            assert!(
+                self.proven,
+                "the default core's socket is not under the private runtime folder"
+            );
+            assert_eq!(started.unwrap().code, 0);
             let status: Value =
                 serde_json::from_str(self.hc(&["server", "status", "--json"]).stdout.trim())
                     .unwrap();
             let pid = status["pid"].as_u64().map(|p| p as u32);
             let table = mux_agent::proc::host().table().unwrap();
             self.pid = pid.map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
-            // The socket is ours: under this fixture's runtime folder, never the user's.
-            assert!(
-                std::fs::read_dir(self.dir.join("run"))
-                    .unwrap()
-                    .next()
-                    .is_some(),
-                "the default core's socket is not under the private runtime folder"
-            );
-            self.proven = true;
         }
     }
 
@@ -286,6 +286,37 @@ mod pty {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    // A core the fixture started and proved its own (its socket under the private runtime folder) is stopped even
+    // when the status read after the start fails.
+    #[test]
+    fn a_default_core_whose_status_fails_after_start_is_still_stopped() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
+        let hc = fake.join("hc");
+        let log = fake.join("calls.log");
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && : > \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') exit 1 ;;\nesac\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            core.start();
+        });
+        assert!(started.is_err(), "the status read passed");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&fake);
+        assert!(
+            calls.contains("server stop"),
+            "a core this fixture started and proved its own was left running: {calls:?}"
+        );
     }
 
     // A fixture whose private-socket check failed stops nothing: the core it reached was not proven its own.
