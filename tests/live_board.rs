@@ -23,14 +23,16 @@ fn root() -> PathBuf {
     base.join(format!("mxl-{}", mux_agent::util::hex_id().unwrap()))
 }
 
-fn env_of(core: &PrivateCore) -> Vec<(String, String)> {
+type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+fn env_of(core: &PrivateCore) -> OsEnv {
     core.env
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()))
+        .map(|(k, v)| ((*k).into(), v.clone()))
         .collect()
 }
 
-fn status(hc: &Path, env: &[(String, String)]) -> Value {
+fn status(hc: &Path, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Value {
     let out = spawn::captured_env(
         hc,
         &["server", "status", "--json"],
@@ -44,7 +46,7 @@ fn status(hc: &Path, env: &[(String, String)]) -> Value {
 
 /// Stops the core of `env` when dropped, whatever happened: a test that fails between its first start and the
 /// fixture's ownership leaves no core behind. Never panics.
-struct Stop(PathBuf, Vec<(String, String)>);
+struct Stop(PathBuf, OsEnv);
 
 impl Drop for Stop {
     fn drop(&mut self) {
@@ -197,7 +199,7 @@ mod pty {
     // A private `default` core: no HC_* at all, private HOME and XDG folders, so the default socket is under `dir`.
     struct DefaultCore {
         dir: PathBuf,
-        env: Vec<(String, String)>,
+        env: OsEnv,
         hc: PathBuf,
         // The core this fixture started, by pid and process start, for a kill only if its stop fails.
         pid: Option<(u32, Option<i64>)>,
@@ -214,16 +216,19 @@ mod pty {
                 .unwrap();
             let p = |s: &str| dir.join(s).to_string_lossy().into_owned();
             let bin = hc.parent().unwrap().to_string_lossy().into_owned();
-            let env = vec![
-                ("PATH".to_string(), format!("{bin}:/usr/bin:/bin")),
-                ("HOME".into(), p("home")),
-                ("XDG_RUNTIME_DIR".into(), p("run")),
-                ("XDG_STATE_HOME".into(), p("state")),
-                ("XDG_CONFIG_HOME".into(), p("config")),
-                ("TMPDIR".into(), p("tmp")),
-                ("TERM".into(), "xterm-256color".into()),
-                ("MUX_AGENTS_STATE".into(), p("mux-state")),
-            ];
+            let env: OsEnv = [
+                ("PATH", format!("{bin}:/usr/bin:/bin")),
+                ("HOME", p("home")),
+                ("XDG_RUNTIME_DIR", p("run")),
+                ("XDG_STATE_HOME", p("state")),
+                ("XDG_CONFIG_HOME", p("config")),
+                ("TMPDIR", p("tmp")),
+                ("TERM", "xterm-256color".into()),
+                ("MUX_AGENTS_STATE", p("mux-state")),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
             DefaultCore {
                 dir,
                 env,
@@ -281,7 +286,7 @@ mod pty {
     }
 
     impl Pty {
-        fn board(env: &[(String, String)], cwd: &Path) -> Pty {
+        fn board(env: &[(std::ffi::OsString, std::ffi::OsString)], cwd: &Path) -> Pty {
             let (mut master, mut slave) = (0, 0);
             let mut size = libc::winsize {
                 ws_row: 30,

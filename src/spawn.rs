@@ -44,7 +44,7 @@ pub fn captured_env(
     path: &Path,
     args: &[&str],
     timeout: Duration,
-    env: &[(String, String)],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> io::Result<Out> {
     captured_with(path, args, timeout, Some(env))
 }
@@ -56,7 +56,7 @@ pub fn captured_start(
     path: &Path,
     args: &[&str],
     timeout: Duration,
-    env: &[(String, String)],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> io::Result<Out> {
     captured_kill(path, args, timeout, Some(env), Reach::Client)
 }
@@ -74,7 +74,7 @@ fn captured_with(
     path: &Path,
     args: &[&str],
     timeout: Duration,
-    env: Option<&[(String, String)]>,
+    env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
 ) -> io::Result<Out> {
     captured_kill(path, args, timeout, env, Reach::Tree)
 }
@@ -83,7 +83,7 @@ fn captured_kill(
     path: &Path,
     args: &[&str],
     timeout: Duration,
-    env: Option<&[(String, String)]>,
+    env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
     reach: Reach,
 ) -> io::Result<Out> {
     audit(path)?;
@@ -388,6 +388,19 @@ pub fn attached_exact(
         command.spawn()?
     };
     Ok(exit_code(child.wait()?))
+}
+
+/// Unix: becomes `path args` (exec), keeping this process's environment and terminal; returns only on failure.
+#[cfg(unix)]
+pub fn replace(path: &Path, args: &[String]) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    if let Err(error) = audit(path) {
+        return error;
+    }
+    let mut command = Command::new(path);
+    command.args(args);
+    let _alone = alone();
+    command.exec()
 }
 
 /// What a timeout kills: on Unix the child's own process group (true), which needs nothing held, or the child alone.
@@ -700,7 +713,11 @@ fn take_lines(
 
 /// Starts `path args` with exactly the environment `env` (nothing inherited), stdin a pipe this handle holds, stdout
 /// read line by line, stderr drained and dropped.
-pub fn streamed(path: &Path, args: &[&str], env: &[(String, String)]) -> io::Result<Streamed> {
+pub fn streamed(
+    path: &Path,
+    args: &[&str],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> io::Result<Streamed> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU8};
     audit(path)?;
@@ -739,7 +756,7 @@ impl StreamChild {
     fn start(
         path: &Path,
         args: &[&str],
-        env: &[(String, String)],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> io::Result<(Self, FeedPipes)> {
         let mut command = Command::new(path);
         command
@@ -949,12 +966,16 @@ mod win_stream {
     }
 
     /// A Unicode environment block, sorted by name without case as Windows expects, doubly terminated.
-    pub(crate) fn env_block(env: &[(String, String)]) -> Vec<u16> {
-        let mut pairs: Vec<&(String, String)> = env.iter().collect();
-        pairs.sort_by_key(|(k, _)| k.to_uppercase());
+    pub(crate) fn env_block(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut pairs: Vec<&(std::ffi::OsString, std::ffi::OsString)> = env.iter().collect();
+        pairs.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
         let mut block: Vec<u16> = Vec::new();
         for (k, v) in pairs {
-            block.extend(format!("{k}={v}").encode_utf16());
+            // As the OS has them: wide strings, never through UTF-8.
+            block.extend(k.encode_wide());
+            block.push(u16::from(b'='));
+            block.extend(v.encode_wide());
             block.push(0);
         }
         if block.is_empty() {
@@ -1061,7 +1082,7 @@ mod win_stream {
         pub fn start(
             path: &Path,
             args: &[&str],
-            env: &[(String, String)],
+            env: &[(std::ffi::OsString, std::ffi::OsString)],
         ) -> io::Result<(Child, Pipes)> {
             let job = kill_on_close_job()?;
             // From the first inheritable handle to the last one closed: no other child starts in between.
@@ -1289,8 +1310,13 @@ mod win_stream {
                     &mut *self.overlapped,
                 )
             };
+            if ok != 0 {
+                // Done at once: its event need not be set by the system, so it is set here and the wait sees it.
+                self.posted = true;
+                // SAFETY: the event created in `new`.
+                unsafe { SetEvent(self.overlapped.hEvent) };
             // SAFETY: plain call.
-            if ok != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING {
+            } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
                 self.posted = true;
             } else {
                 self.open = false;
@@ -1446,7 +1472,7 @@ impl StreamChild {
     fn start(
         path: &Path,
         args: &[&str],
-        env: &[(String, String)],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> io::Result<(Self, FeedPipes)> {
         let (child, pipes) = win_stream::Child::start(path, args, env)?;
         let stop = win_stream::Child::stop_signal(&pipes);
@@ -1739,7 +1765,7 @@ mod tests {
 
     #[test]
     fn captured_env_passes_exactly_the_given_environment() {
-        let mut env: Vec<(String, String)> = std::env::vars()
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
             .filter(|(k, _)| k != "MUX_SPAWN_KEPT")
             .collect();
         env.push(("MUX_SPAWN_KEPT".into(), "given".into()));
@@ -1823,7 +1849,7 @@ mod tests {
         let dir = TempDir::new();
         let args = probe_args("probe_tree", &[dir.path().to_str().unwrap()]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let env: Vec<(String, String)> = std::env::vars().collect();
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
         let error = captured_start(&me(), &args, Duration::from_millis(1500), &env).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
@@ -2095,8 +2121,8 @@ mod tests {
 
     // ---- streamed / guarded (spec A decision 3) ----
 
-    fn all_env() -> Vec<(String, String)> {
-        std::env::vars().collect()
+    fn all_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        std::env::vars_os().collect()
     }
 
     // The test binary as the guard over a probe feed in `mode`, with `extra` after it.

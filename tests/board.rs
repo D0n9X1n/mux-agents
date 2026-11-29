@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const SNAPSHOT: &str = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"alpha","cwd":"/tmp/demo/alpha","state":"live","status":{"app":"claude","state":"working"},"status_ms":0,"turn":0,"labels":{}}]}"#;
+const SNAPSHOT: &str = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"alpha","cwd":"/tmp/demo/alpha","state":"live","status":{"app":"claude","state":"working"},"status_ms":0,"turn":0,"labels":{}},{"address":"t2","name":"beta","cwd":"/tmp/demo/beta","state":"live","status":{"app":"claude","state":"idle"},"status_ms":0,"turn":1,"labels":{}}]}"#;
 
 // The fake hc: `--version`, `server start|status`, `events` (by `events-mode`) and `attach` (by `attach-mode`), each
 // attach logged. `stty` is the attach's own raw mode, as hc's.
@@ -27,6 +27,8 @@ case "$1" in
       start) exit 0 ;;
       status) echo '{{"core":{{"id":"fakecore0123456789abcdef","name":"x"}},"pid":1}}' ;;
     esac ;;
+  get)
+    if [ -e "$D/gone" ]; then echo '{{"address":"t1","state":"finished"}}'; else echo '{{"address":"t1","state":"live"}}'; fi ;;
   events)
     case "$(cat "$D/events-mode" 2>/dev/null)" in
       nosnap) exit 3 ;;
@@ -41,6 +43,7 @@ case "$1" in
       *) printf '%s\n' '{snap}'; exec sleep 600 ;;
     esac ;;
   attach)
+    ps -o args= -p $PPID >> "$D/attach-parent.log"
     echo "$*" >> "$D/attach.log"
     case "$(cat "$D/attach-mode" 2>/dev/null)" in
       killed) kill -9 $$ ;;
@@ -181,6 +184,26 @@ impl Board {
         board
     }
 
+    // The text since the last frame began, without SGR.
+    fn frame(&self) -> String {
+        let s = self.screen();
+        let last = s.rsplit("\u{1b}[?2026h").next().unwrap_or("").to_string();
+        let mut out = String::new();
+        let mut chars = last.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for d in chars.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     fn screen(&self) -> String {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
@@ -255,6 +278,14 @@ impl Board {
     }
 }
 
+fn row(frame: &str, name: &str) -> String {
+    frame
+        .split("\r\n")
+        .find(|l| l.contains(name))
+        .unwrap_or("")
+        .to_string()
+}
+
 impl Drop for Board {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -267,6 +298,8 @@ impl Drop for Board {
 fn keys_in_the_read_that_holds_enter_never_reach_the_board() {
     let mut b = Board::start("", "read");
     // One read: Enter, then `q`. The board stops at Enter; the `q` is dropped, so the board does not quit.
+    b.type_(b"j");
+    std::thread::sleep(Duration::from_millis(300));
     b.type_(b"\rq");
     b.wait_for("the attach", |b| b.attaches() == 1);
     b.back(1);
@@ -302,6 +335,8 @@ fn keys_typed_right_after_enter_never_reach_the_board() {
 #[test]
 fn keys_buffered_at_ctrl_backslash_do_nothing() {
     let mut b = Board::start("", "detach");
+    b.type_(b"j");
+    std::thread::sleep(Duration::from_millis(300));
     b.type_(b"p");
     b.wait_for("the attach", |b| b.attaches() == 1);
     std::thread::sleep(Duration::from_millis(300));
@@ -399,12 +434,38 @@ fn a_lone_esc_after_a_refused_enter_does_not_quit() {
     b.quit();
 }
 
+// The takeover is another process: `hc attach` runs under `mux-agent take`, never under a board, and the board
+// comes back afterwards with the row still selected and what it saw kept.
 #[test]
-fn the_feed_lost_while_away_is_shown_on_return() {
-    let mut b = Board::start("dies", "away");
+fn the_takeover_runs_across_the_exec_boundary_and_the_board_comes_back() {
+    let mut b = Board::start("", "read");
+    // beta (t2) is done at turn 1, listed first: take it over, come back: seen, so idle; still selected.
+    b.wait_for("beta done", |b| row(&b.frame(), "beta").contains("done"));
     b.type_(b"\r");
     b.wait_for("the attach", |b| b.attaches() == 1);
-    b.wait_for("the notice", |b| b.screen().contains("feed lost"));
+    b.back(1);
+    let parent = std::fs::read_to_string(b.dir.join("attach-parent.log")).unwrap();
+    assert!(
+        parent.contains(" take t2 0 ") && !parent.split(" -- ").next().unwrap().contains(" board"),
+        "hc attach ran under {parent:?}"
+    );
+    b.wait_for("beta seen", |b| row(&b.frame(), "beta").contains("idle"));
+    assert!(
+        row(&b.frame(), "beta").starts_with('\u{203a}')
+            || b.frame().contains("\u{203a} \u{b7} idle"),
+        "beta still selected:\n{}",
+        b.frame()
+    );
+    b.quit();
+}
+
+#[test]
+fn take_refuses_an_agent_that_went_and_comes_back_saying_so() {
+    let mut b = Board::start("", "read");
+    std::fs::write(b.dir.join("gone"), "").unwrap();
+    b.type_(b"\r");
+    b.wait_for("the notice", |b| b.screen().contains("that agent is gone"));
+    assert_eq!(b.attaches(), 0, "nothing was attached");
     b.quit();
 }
 

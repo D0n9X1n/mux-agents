@@ -6,4 +6,4 @@ pub mod model;
 pub mod run;
 pub mod ui;
 
-pub use run::{board, guard_main};
+pub use run::{board, guard_main, take_main};

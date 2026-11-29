@@ -278,7 +278,8 @@ pub static VERBS: &[VerbDef] = &[
     },
     VerbDef {
         name: "board",
-        values: &[],
+        // Hidden: what a board carries across a takeover (`board::run::Resume`); a person passes none.
+        values: &["Select", "Seen", "Back", "Core", "Notice"],
         switches: &[],
         min: 0,
         max: 0,

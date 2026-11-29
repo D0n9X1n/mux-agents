@@ -80,6 +80,10 @@ fn main() -> ExitCode {
     if let Some(code) = mux_agent::board::guard_main(&args) {
         std::process::exit(code);
     }
+    // The board's takeover across the exec boundary (Unix): becomes a board again, so it returns only on failure.
+    if let Some(code) = mux_agent::board::take_main(&args) {
+        std::process::exit(code);
+    }
     if let Some(spec) = cli::launcher_spec(&args) {
         let (code, reply) = cli::run_launcher(spec, || ctx(&args));
         let mut out = std::io::stdout().lock();

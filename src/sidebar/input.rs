@@ -64,6 +64,19 @@ pub fn open(env: &Env) -> Box<dyn Input> {
     )
 }
 
+/// The terminal set up for reading, or none: no terminal, a dumb one, or one that did not set up. For a caller that
+/// cannot run draw-only (the board).
+pub(crate) fn open_strict(env: &Env) -> Option<Box<dyn Input>> {
+    use std::io::IsTerminal;
+    (wanted(
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        paint::dumb(env),
+    ))
+    .then(platform_setup)
+    .flatten()
+}
+
 /// Unix: the terminal on stdin and stdout, set up.
 #[cfg(unix)]
 fn platform_setup() -> Option<Box<dyn Input>> {

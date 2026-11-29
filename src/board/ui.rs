@@ -57,12 +57,17 @@ pub enum Cmd {
 }
 
 impl Cursor {
+    /// On `address`, when it is listed.
+    pub fn at(address: Option<String>) -> Cursor {
+        Cursor { address, at: 0 }
+    }
+
     /// Keeps the selection on a listed row: its own, else the one now where it was, else none.
     pub fn fix(&mut self, rows: &[(State, &Terminal)]) {
         if let Some(at) = self.index(rows) {
             self.at = at;
         } else if rows.is_empty() {
-            self.address = None;
+            // Nothing listed yet (a board waiting for its first snapshot): the selection it was given is kept.
         } else {
             self.select(rows, self.at.min(rows.len() - 1));
         }
@@ -270,8 +275,8 @@ fn header(shared: &Shared, now_ms: u64) -> String {
         .map_or("?".to_string(), |c| c.chars().take(8).collect());
     let state = if shared.connected {
         "live".to_string()
-    } else if let Some(o) = shared.outages.last().filter(|o| o.to.is_none()) {
-        let mut s = format!("feed down {}", age(now_ms.saturating_sub(o.from)));
+    } else if let Some(from) = shared.down_since {
+        let mut s = format!("feed down {}", age(now_ms.saturating_sub(from)));
         if let Some(why) = &shared.reason {
             s.push_str(&format!(" ({why})"));
         }
@@ -742,10 +747,7 @@ mod tests {
     #[test]
     fn a_disconnected_feed_greys_the_rows_and_says_so() {
         let mut s = shared(vec![agent("t1", "blocked", 0, json!({}))], false);
-        s.outages.push(crate::board::feed::Outage {
-            from: 100_000,
-            to: None,
-        });
+        s.down_since = Some(100_000);
         s.reason = Some("the feed closed".into());
         // As the board draws: the cursor on the only row.
         let mut c = Cursor::default();

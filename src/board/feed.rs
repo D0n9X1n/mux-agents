@@ -69,16 +69,6 @@ pub trait Source: Send {
     fn subscribe(&mut self) -> Result<Box<dyn Sub>, String>;
 }
 
-/// One time the feed was down: from, and to (none while it still is).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outage {
-    pub from: u64,
-    pub to: Option<u64>,
-}
-
-/// Outages kept between attaches.
-const OUTAGES: usize = 64;
-
 /// What the board reads, under one lock.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -90,53 +80,24 @@ pub struct Shared {
     pub core_changed: Option<(String, String)>,
     /// Every change of core id seen, in order: the board's reply lists them.
     pub core_changes: Vec<(String, String)>,
-    pub outages: Vec<Outage>,
+    /// Since when the feed is down (from its last line, for silence); none while it is up.
+    pub down_since: Option<u64>,
     pub subscriptions: u32,
     /// Why the feed is down, for the header.
     pub reason: Option<String>,
-    /// While the owner is attached: when that began. No outage after it is dropped until the board has counted it.
-    pub watching_since: Option<u64>,
 }
 
 impl Shared {
-    /// How long the feed was down within `[since, now]`, in whole seconds; none when it never was.
-    pub fn lost_secs(&self, since: u64, now: u64) -> Option<u64> {
-        let mut lost = None;
-        for o in &self.outages {
-            let to = o.to.unwrap_or(now);
-            if o.from <= now && to >= since {
-                *lost.get_or_insert(0) += to.min(now) - o.from.max(since);
-            }
-        }
-        lost.map(|ms: u64| ms.div_ceil(1000))
-    }
-
     fn down(&mut self, at: u64, reason: &str) {
         self.connected = false;
         self.reason = Some(reason.to_string());
-        // Each outage as it was: from its start to its end, the time up in between never counted.
-        if self.outages.last().is_none_or(|o| o.to.is_some()) {
-            self.outages.push(Outage { from: at, to: None });
-        }
-        // Only what no question can need goes: outages that ended before the current attach began (or, between
-        // attaches, all but the newest `OUTAGES`).
-        match self.watching_since {
-            Some(since) => self.outages.retain(|o| o.to.is_none_or(|to| to >= since)),
-            None => {
-                let extra = self.outages.len().saturating_sub(OUTAGES);
-                self.outages.drain(..extra);
-            }
-        }
+        self.down_since.get_or_insert(at);
     }
 
-    fn up(&mut self, at: u64) {
+    fn up(&mut self, _at: u64) {
         self.connected = true;
         self.reason = None;
-        if let Some(o) = self.outages.last_mut()
-            && o.to.is_none()
-        {
-            o.to = Some(at);
-        }
+        self.down_since = None;
     }
 }
 
@@ -177,7 +138,9 @@ impl Supervisor {
             self.start(now, ticks);
             return;
         };
-        let got = sub.next(WAIT);
+        // Never past the deadline: a feed that goes silent is down at 35 s, not up to a wait later.
+        let left = Duration::from_millis(self.deadline.saturating_sub(now).max(1));
+        let got = sub.next(left.min(WAIT));
         let now = ticks.now_ms();
         // Past the deadline is lost, whatever came: a line read late (the supervisor was not scheduled) does not
         // make up for the silence before it.
@@ -194,6 +157,11 @@ impl Supervisor {
                     let step = s.model.apply_line(&line, now);
                     if step == Step::Applied && s.model.live() && !s.connected {
                         s.up(now);
+                    }
+                    // Down under the same lock that found the rows invalid: no attach in between.
+                    if let Step::Resubscribe(why) = step {
+                        s.model.reset();
+                        s.down(now, why);
                     }
                     step
                 };
@@ -553,8 +521,7 @@ mod tests {
                 "{name}: rebuilt"
             );
             let s = r.sup.shared.lock().unwrap();
-            assert_eq!(s.outages.len(), 1, "{name}");
-            assert!(s.outages[0].to.is_some(), "{name}: the outage is closed");
+            assert_eq!(s.down_since, None, "{name}: up again");
         }
     }
 
@@ -595,32 +562,6 @@ mod tests {
         r.turns(2);
         assert!(r.connected());
         assert_eq!(r.rows(), [("t1".into(), "idle")]);
-    }
-
-    #[test]
-    fn the_supervisor_resubscribes_while_the_owner_is_attached() {
-        // Silent from the snapshot; the owner attaches at 10 s; the stale subscription would only beat at 50 s; the
-        // owner is back at 55 s: already resubscribed (at the 35 s deadline), and the outage is there to show.
-        let mut r = rig(
-            vec![],
-            vec![
-                vec![
-                    (0, snap(0, vec![agent("t1", "working")])),
-                    (50_000, heartbeat(0)),
-                ],
-                vec![(0, snap(3, vec![agent("t1", "working")]))],
-            ],
-        );
-        r.turns(1);
-        let attached = 10_000;
-        r.until(55_000);
-        assert_eq!(r.subscriptions(), 2);
-        assert!(r.connected());
-        let s = r.sup.shared.lock().unwrap();
-        assert_eq!(s.outages.len(), 1);
-        // Lost from the last line (0 s), so within the attach: 10 s to the resubscribe just past 35 s.
-        let lost = s.lost_secs(attached, 55_000).unwrap();
-        assert!((25..=28).contains(&lost), "{lost}");
     }
 
     #[test]
@@ -697,8 +638,7 @@ mod tests {
         r.turns(3);
         assert!(!r.connected(), "the late line did not count");
         let s = r.sup.shared.lock().unwrap();
-        assert_eq!(s.outages.len(), 1);
-        assert_eq!(s.outages[0].from, 0, "lost since the last line");
+        assert_eq!(s.down_since, Some(0), "lost since the last line");
     }
 
     #[test]
@@ -721,36 +661,39 @@ mod tests {
         assert!(!r.connected());
     }
 
+    // The wait is never longer than what is left of the deadline: a silent feed is down at 35 s, not a wait later.
     #[test]
-    fn a_flapping_feed_is_counted_whole_within_an_attach() {
-        // Between attaches a long flapping feed keeps only its newest outages.
-        let mut s = Shared::default();
-        for i in 0..200u64 {
-            s.down(i * 5000, "x");
-            s.up(i * 5000 + 1000);
-        }
-        assert!(s.outages.len() <= 64);
-        // While attached: every one of them is kept until the board counts them.
-        let mut s = Shared {
-            watching_since: Some(0),
-            ..Shared::default()
-        };
-        for i in 0..20_000u64 {
-            s.down(i * 5000, "x");
-            s.up(i * 5000 + 1000);
-        }
-        assert_eq!(s.lost_secs(0, 100_000_000), Some(20_000));
-        // Back after 1.5 s up: two outages, the time up between them not counted.
-        let mut s = Shared::default();
-        s.down(0, "x");
-        s.up(1000);
-        s.down(2500, "x");
-        s.up(3000);
-        assert_eq!(
-            s.lost_secs(0, 10_000),
-            Some(2),
-            "1.5 s of loss, rounded up, never 3"
+    fn a_silent_feed_is_down_at_the_deadline_not_after_it() {
+        let mut r = rig(
+            vec![],
+            vec![vec![(0, snap(0, vec![agent("t1", "working")]))]],
         );
+        r.turns(2);
+        // 34.5 s in, then one more turn: its wait stops at 35 s.
+        r.clock.0.store(34_500, Ordering::SeqCst);
+        r.turns(1);
+        assert!(
+            r.clock.now_ms() <= DEADLINE_MS,
+            "waited past the deadline: {}",
+            r.clock.now_ms()
+        );
+        r.turns(1);
+        assert!(!r.connected());
+    }
+
+    // A gap is down in the same step that found it: a reader taking the lock right after sees it down.
+    #[test]
+    fn a_gap_is_down_in_the_step_that_finds_it() {
+        let mut r = rig(
+            vec![],
+            vec![vec![
+                (0, snap(0, vec![agent("t1", "working")])),
+                (0, ev(5, "t1", "turn", json!({"turn": 1}))),
+            ]],
+        );
+        r.turns(3);
+        assert!(!r.connected());
+        assert_eq!(*r.connected_at_cancel.lock().unwrap(), [false]);
     }
 
     #[test]
@@ -786,24 +729,5 @@ mod tests {
         );
         let rows: Vec<&str> = s.model.rows().iter().map(|(st, _)| st.word()).collect();
         assert_eq!(rows, ["done"]);
-    }
-
-    #[test]
-    fn lost_secs_counts_only_the_window() {
-        let s = Shared {
-            outages: vec![
-                Outage {
-                    from: 0,
-                    to: Some(5_000),
-                },
-                Outage {
-                    from: 20_000,
-                    to: None,
-                },
-            ],
-            ..Shared::default()
-        };
-        assert_eq!(s.lost_secs(10_000, 15_000), None);
-        assert_eq!(s.lost_secs(2_000, 30_000), Some(13));
     }
 }
