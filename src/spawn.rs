@@ -10,6 +10,16 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Held while a process is created: pipes made for one child, and the moment it starts, are never also those of a
+/// child another thread is starting. Unix pipes get close-on-exec only just after they are made, and a Windows child
+/// inherits every inheritable handle when its creator asks for inheritance (std does): without this, the board's
+/// feed pipes could stay open in a takeover started at the same time.
+static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    CREATING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// One finished captured call; output is UTF-8, invalid bytes replaced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Out {
@@ -90,7 +100,10 @@ fn captured_kill(
         command.current_dir(home);
     }
     own_group(&mut command);
-    let mut child = command.spawn()?;
+    let mut child = {
+        let _alone = alone();
+        command.spawn()?
+    };
     let tree = match reach {
         Reach::Tree => Tree::new(&mut child),
         Reach::Client => Tree::client(),
@@ -347,9 +360,33 @@ pub fn attached_env(
     started: &mut dyn FnMut(u32),
 ) -> io::Result<i32> {
     audit(path)?;
-    let mut child = attached_command(path, args, remove, set).spawn()?;
+    let mut command = attached_command(path, args, remove, set);
+    let mut child = {
+        let _alone = alone();
+        command.spawn()?
+    };
     // The unreaped child holds its pid, so the start read from it names this client.
     started(child.id());
+    Ok(exit_code(child.wait()?))
+}
+
+/// The client on the caller's own console, as `attached`, with exactly the environment `env` (nothing inherited); its
+/// exit code. OS strings, so a name that is not UTF-8 is matched and dropped as the OS has it.
+pub fn attached_exact(
+    path: &Path,
+    args: &[String],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> io::Result<i32> {
+    audit(path)?;
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let mut child = {
+        let _alone = alone();
+        command.spawn()?
+    };
     Ok(exit_code(child.wait()?))
 }
 
@@ -604,6 +641,11 @@ impl Streamed {
         self.child.contained()
     }
 
+    /// Windows: the pids in this feed's job (the guard, `hc events`, and what they started); Unix: none.
+    pub fn job_pids(&self) -> Vec<u32> {
+        self.child.job_pids()
+    }
+
     /// Ends the feed: the stop flag, then the whole group or job (never anything outside it), the child reaped, the
     /// reader joined. Returns within about `READ_POLL` plus the kill, even when a process outside the group holds
     /// stdout open.
@@ -665,9 +707,16 @@ pub fn streamed(path: &Path, args: &[&str], env: &[(String, String)]) -> io::Res
     let (tx, lines) = std::sync::mpsc::sync_channel(STREAM_LINES);
     let ended = Arc::new(AtomicU8::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    let (child, pipes) = StreamChild::start(path, args, env)?;
+    let (mut child, pipes) = StreamChild::start(path, args, env)?;
     let (e, s) = (ended.clone(), stop.clone());
-    let reader = std::thread::spawn(move || read_feed(pipes, tx, e, s));
+    // A reader that cannot start leaves nothing running: the child is ended and reaped, and the call fails.
+    let reader = match std::thread::Builder::new().spawn(move || read_feed(pipes, tx, e, s)) {
+        Ok(reader) => reader,
+        Err(error) => {
+            child.kill();
+            return Err(error);
+        }
+    };
     Ok(Streamed {
         child,
         lines,
@@ -704,7 +753,10 @@ impl StreamChild {
             command.current_dir(home);
         }
         own_group(&mut command);
-        let mut child = command.spawn()?;
+        let mut child = {
+            let _alone = alone();
+            command.spawn()?
+        };
         let out = child.stdout.take().expect("stdout was requested");
         let err = child.stderr.take().expect("stderr was requested");
         Ok((StreamChild(child), (out, err)))
@@ -720,6 +772,10 @@ impl StreamChild {
 
     fn contained(&self) -> bool {
         true
+    }
+
+    fn job_pids(&self) -> Vec<u32> {
+        Vec::new()
     }
 
     // The group while the child is unreaped, so its id names no one else's; then reaped, its code kept. Stdin
@@ -1008,6 +1064,8 @@ mod win_stream {
             env: &[(String, String)],
         ) -> io::Result<(Child, Pipes)> {
             let job = kill_on_close_job()?;
+            // From the first inheritable handle to the last one closed: no other child starts in between.
+            let alone = super::alone();
             let (stdin_read, stdin_write) = in_pipe()?;
             let (out_read, out_write) = out_pipe()?;
             let (err_read, err_write) = out_pipe()?;
@@ -1092,6 +1150,7 @@ mod win_stream {
             drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
             // The child's ends are closed here, so only the child (and what it starts) holds them.
             drop((stdin_read, out_write, err_write));
+            drop(alone);
             Ok((
                 Child {
                     process: process_handle,
@@ -1129,6 +1188,43 @@ mod win_stream {
                 )
             };
             ok != 0 && inside != 0
+        }
+
+        pub fn job_pids(&self) -> Vec<u32> {
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+                QueryInformationJobObject,
+            };
+            // Room for 64 pids after the two counts.
+            #[repr(C)]
+            struct List {
+                head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                more: [usize; 63],
+            }
+            let mut list = List {
+                head: Default::default(),
+                more: [0; 63],
+            };
+            // SAFETY: a live job handle and a buffer of the size passed.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    size_of::<List>() as u32,
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            if !ok {
+                return Vec::new();
+            }
+            let n = (list.head.NumberOfProcessIdsInList as usize).min(64);
+            let first = list.head.ProcessIdList[0];
+            std::iter::once(first)
+                .chain(list.more.iter().copied())
+                .take(n)
+                .map(|p| p as u32)
+                .collect()
         }
 
         pub fn kill(&mut self, stop: &super::StopSignal) -> Option<i32> {
@@ -1301,6 +1397,23 @@ mod win_stream {
         }
     }
 
+    /// Test only: the reader's pipes with their write ends kept by the caller.
+    #[cfg(test)]
+    pub fn test_pipes() -> io::Result<(Pipes, (OwnedHandle, OwnedHandle))> {
+        let (out_read, out_write) = out_pipe()?;
+        let (err_read, err_write) = out_pipe()?;
+        // SAFETY: a manual-reset event, initially clear.
+        let stop = owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?;
+        Ok((
+            Pipes {
+                out: out_read,
+                err: err_read,
+                stop,
+            },
+            (out_write, err_write),
+        ))
+    }
+
     pub fn signal(event: &OwnedHandle) {
         // SAFETY: a live event handle.
         unsafe { SetEvent(event.as_raw_handle()) };
@@ -1315,7 +1428,7 @@ pub struct StopSignal(Option<std::os::windows::io::OwnedHandle>);
 
 #[cfg(windows)]
 impl StopSignal {
-    fn set(&self) {
+    pub(crate) fn set(&self) {
         if let Some(event) = &self.0 {
             win_stream::signal(event);
         }
@@ -1346,6 +1459,10 @@ impl StreamChild {
 
     fn exited(&mut self) -> bool {
         self.0.exited()
+    }
+
+    fn job_pids(&self) -> Vec<u32> {
+        self.0.job_pids()
     }
 
     fn contained(&self) -> bool {
@@ -1394,7 +1511,10 @@ pub fn guarded(path: &Path, args: &[String], clock: &dyn crate::ctx::Clock) -> i
         while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
         let _ = tx.send(());
     })?;
-    let mut child = command.spawn()?;
+    let mut child = {
+        let _alone = alone();
+        command.spawn()?
+    };
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(exit_code(status));
@@ -2319,6 +2439,45 @@ mod tests {
             gone_within(guard, Duration::from_secs(2)),
             "guard {guard} survived"
         );
+    }
+
+    // Windows: the feed process (here the probe standing in for `hc events`) is in the guard's job, not only the guard.
+    #[cfg(windows)]
+    #[test]
+    fn the_feed_is_in_the_guards_job() {
+        let mut s = feed("silent", &[]);
+        let events = pid_after(&line_with(&mut s, "PID ", Duration::from_secs(20)));
+        let members = s.job_pids();
+        assert!(members.contains(&s.pid()), "the guard: {members:?}");
+        assert!(members.contains(&events), "the feed {events}: {members:?}");
+        s.cancel();
+    }
+
+    // Windows: the reader stops on its flag and event within 2 s while a writer outside any job of ours (this test)
+    // still holds the pipe open.
+    #[cfg(windows)]
+    #[test]
+    fn the_reader_stops_while_an_outside_writer_holds_the_pipe() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let (pipes, _writer) = win_stream::test_pipes().unwrap();
+        let stop_event = win_stream::Child::stop_signal(&pipes);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let (ended, stop) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicBool::new(false)));
+        let flag = stop.clone();
+        let reader = std::thread::spawn(move || win_stream::read(pipes, tx, ended, flag));
+        std::thread::sleep(Duration::from_millis(300));
+        let at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        stop_event.set();
+        while !reader.is_finished() {
+            assert!(
+                at.elapsed() < Duration::from_secs(2),
+                "the reader waited on a pipe still open"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reader.join().unwrap();
     }
 
     #[cfg(windows)]

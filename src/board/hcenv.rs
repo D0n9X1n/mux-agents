@@ -15,12 +15,24 @@ pub fn default_env(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(Str
     vars.into_iter().filter(|(k, _)| !is_hc(k)).collect()
 }
 
-/// The `HC_*` names in `vars`, for a child that inherits the rest (`attached_env` removes them).
-pub fn hc_names(vars: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
-    vars.into_iter()
-        .map(|(k, _)| k)
-        .filter(|k| is_hc(k))
-        .collect()
+/// `is_hc` on the name as the OS has it: a Unix name that is not UTF-8 is matched by its bytes.
+pub fn is_hc_os(name: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().starts_with(b"HC_")
+    }
+    #[cfg(windows)]
+    {
+        is_hc(&name.to_string_lossy())
+    }
+}
+
+/// `vars` (the process environment as the OS has it) without any `HC_*`, for a child given exactly this.
+pub fn default_env_os(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter().filter(|(k, _)| !is_hc_os(k)).collect()
 }
 
 #[cfg(test)]
@@ -56,14 +68,26 @@ mod tests {
         }
         want.push("HOME");
         assert_eq!(names, want);
-        let removed = hc_names(vars());
-        assert!(removed.iter().all(|n| is_hc(n)));
-        assert_eq!(removed.len(), if cfg!(windows) { 7 } else { 6 });
+        let os: Vec<_> = vars()
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let kept = default_env_os(os);
+        assert_eq!(kept.len(), if cfg!(windows) { 4 } else { 5 });
     }
 
-    // The real child sees none of them: the spawn probe prints its environment through `captured_env`.
+    #[cfg(unix)]
     #[test]
-    fn a_child_started_with_the_default_env_sees_no_hc_variable() {
+    fn a_name_that_is_not_utf8_is_matched_by_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"HC_\xff");
+        assert!(is_hc_os(name));
+        assert!(!is_hc_os(std::ffi::OsStr::from_bytes(b"XHC_\xff")));
+    }
+
+    // Filtering twice drops a name added between: the PTY tests start real children with these.
+    #[test]
+    fn default_env_drops_hc_variables_added_later() {
         let mut env = default_env(std::env::vars());
         env.push(("HC_SESSION".into(), "must-not-pass".into()));
         let env = default_env(env);

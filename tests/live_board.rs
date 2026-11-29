@@ -42,6 +42,21 @@ fn status(hc: &Path, env: &[(String, String)]) -> Value {
     serde_json::from_str(out.stdout.trim()).unwrap()
 }
 
+/// Stops the core of `env` when dropped, whatever happened: a test that fails between its first start and the
+/// fixture's ownership leaves no core behind. Never panics.
+struct Stop(PathBuf, Vec<(String, String)>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = spawn::captured_env(
+            &self.0,
+            &["server", "stop"],
+            Duration::from_secs(30),
+            &self.1,
+        );
+    }
+}
+
 fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
     let end = Instant::now() + within;
     loop {
@@ -81,6 +96,8 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
     let env = env_of(&core);
+    // From the first start on, the core is stopped however this test ends; the fixture's own stop follows.
+    let _stop = Stop(hc.clone(), env.clone());
     // The board's start step, as the board runs it.
     let started =
         spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
@@ -216,7 +233,11 @@ mod pty {
         }
 
         fn hc(&self, args: &[&str]) -> spawn::Out {
-            spawn::captured_env(&self.hc, args, Duration::from_secs(30), &self.env).unwrap()
+            self.try_hc(args).unwrap()
+        }
+
+        fn try_hc(&self, args: &[&str]) -> std::io::Result<spawn::Out> {
+            spawn::captured_env(&self.hc, args, Duration::from_secs(30), &self.env)
         }
 
         fn start(&mut self) {
@@ -240,7 +261,8 @@ mod pty {
 
     impl Drop for DefaultCore {
         fn drop(&mut self) {
-            let stopped = self.hc(&["server", "stop"]).code == 0;
+            // Never a panic here: a stop that fails or times out falls to the checked kill.
+            let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
             // Only a core that would not stop is killed, and only the very process this fixture started.
             if !stopped && let Some((pid, start)) = self.pid {
                 let host = mux_agent::proc::host();

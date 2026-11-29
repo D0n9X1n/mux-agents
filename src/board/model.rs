@@ -150,8 +150,8 @@ impl Model {
     /// Forgets where the feed was (a resubscribe): only a snapshot is taken next, which replaces the rows. Until then
     /// the rows stay, for the board to show greyed; what the person saw stays too.
     pub fn reset(&mut self) {
+        // Alerts already seen stay until drawn: a feed lost before the next frame still rings.
         self.seq = None;
-        self.alerts.clear();
     }
 
     /// One line of `hc events --json`.
@@ -207,8 +207,7 @@ impl Model {
             .map(|t| (t.address.clone(), t))
             .collect();
         self.seq = Some(seq);
-        // A snapshot tells what is, not what happened: nothing in it alerts.
-        self.alerts.clear();
+        // A snapshot tells what is, not what happened: nothing in it alerts (alerts from events before it stay).
         Step::Applied
     }
 
@@ -228,8 +227,13 @@ impl Model {
             }
             "status" => {
                 if let Some(t) = self.terminals.get_mut(address) {
-                    t.status = status_of(data.get("status"));
-                    t.status_ms = Some(now_ms);
+                    let status = status_of(data.get("status"));
+                    // As hc: the time moves only when the state word does, not on progress within it.
+                    let word = |s: &Option<(String, String)>| s.as_ref().map(|(w, _)| w.clone());
+                    if word(&status) != word(&t.status) {
+                        t.status_ms = Some(now_ms);
+                    }
+                    t.status = status;
                 }
             }
             "turn" => {
@@ -487,8 +491,42 @@ mod tests {
         assert!(m.take_alerts().is_empty(), "already needs you");
         // A rebuild after a resubscribe: the row that needs you does not alert again.
         m.reset();
-        m.apply_line(&snap(9, vec![term("t2", Some("blocked"), 1, json!({}))]), 0);
+        m.apply_line(
+            &snap(
+                9,
+                vec![
+                    term("t1", Some("idle"), 0, json!({})),
+                    term("t2", Some("blocked"), 1, json!({})),
+                ],
+            ),
+            0,
+        );
         assert!(m.take_alerts().is_empty());
+        // An alert seen just before the feed is lost still rings once.
+        m.apply_line(
+            &ev(
+                10,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "working"}}),
+            ),
+            0,
+        );
+        m.apply_line(
+            &ev(
+                11,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "blocked"}}),
+            ),
+            0,
+        );
+        m.reset();
+        m.apply_line(
+            &snap(20, vec![term("t1", Some("blocked"), 0, json!({}))]),
+            0,
+        );
+        assert_eq!(m.take_alerts(), ["t1"]);
     }
 
     #[test]
@@ -557,6 +595,45 @@ mod tests {
         );
         m.apply_line(&ev(7, "t1", "labels", json!({"labels": {}})), 0);
         assert!(!m.rows()[0].1.pinned());
+    }
+
+    #[test]
+    fn the_age_moves_only_with_the_state_word() {
+        let mut m = Model::default();
+        m.apply_line(&snap(0, vec![term("t1", Some("idle"), 0, json!({}))]), 0);
+        m.apply_line(
+            &ev(
+                1,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "working"}}),
+            ),
+            5_000,
+        );
+        m.apply_line(
+            &ev(
+                2,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "working", "progress": 40}}),
+            ),
+            90_000,
+        );
+        assert_eq!(
+            m.rows()[0].1.status_ms,
+            Some(5_000),
+            "progress within working is no new state"
+        );
+        m.apply_line(
+            &ev(
+                3,
+                "t1",
+                "status",
+                json!({"status": {"app": "claude", "state": "blocked"}}),
+            ),
+            99_000,
+        );
+        assert_eq!(m.rows()[0].1.status_ms, Some(99_000));
     }
 
     #[test]

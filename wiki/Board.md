@@ -44,6 +44,11 @@ The keys you type right after Enter or `p` (taken or refused), and any still wai
 
 The board follows `hc events --json`: a snapshot, then each change, one line each. It starts the core if none runs (`hc server start`, bounded; a timeout ends only that `hc`, and no job of the board holds the core it starts, so the core outlives the call), and drops and rebuilds the list whenever the feed cannot be trusted: a gap in its numbering, a `missed` notice, the feed ending, or 35 seconds without a word (the core sends a heartbeat every 15). While the feed is down the rows go grey and Enter and `p` refuse; the board tries again every second, also while you are attached to an agent, and tells you how long it was down when you come back.
 
+Two things the board cannot rule out, because hc offers no way to:
+
+- `hc events` starts a core if none answers. The board's own start step runs just before it, so this happens only if the core stops between `server status` and the subscription. No data is lost. On Windows the replacement core ends with the feed, the next start step starts one, and the board shows the core change.
+- `hc attach` names a terminal by address, not by core. The board checks that the chosen row is still on the same, live core just before the takeover, but a core replaced in the instant between that check and the attach is not detected.
+
 The feed runs as `mux-agent feed-guard -- hc events --json`: the guard ends `hc events` when the board goes, however it ends, and ends itself at once when `hc events` does. On Windows both start inside a kill-on-close job.
 
 ## Which core

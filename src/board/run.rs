@@ -116,6 +116,11 @@ mod term {
         Mode(ok.then_some(t))
     }
 
+    /// The mode the board draws in: on Unix the one it started in.
+    pub fn drawing(start: &Mode) -> Mode {
+        Mode(start.0)
+    }
+
     impl Mode {
         pub fn restore(&self) {
             if let Some(t) = &self.0 {
@@ -154,8 +159,9 @@ mod term {
     use super::Size;
     use windows_sys::Win32::System::Console::{
         CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT,
-        FlushConsoleInputBuffer, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
-        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, FlushConsoleInputBuffer, GetConsoleMode,
+        GetConsoleScreenBufferInfo, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetConsoleCtrlHandler, SetConsoleMode,
     };
 
     pub fn size() -> Option<Size> {
@@ -188,6 +194,16 @@ mod term {
         Mode([read(STD_INPUT_HANDLE), read(STD_OUTPUT_HANDLE)])
     }
 
+    /// The mode the board draws in: output with virtual-terminal processing on (its frames are escape sequences),
+    /// set now; the input mode as it started.
+    pub fn drawing(start: &Mode) -> Mode {
+        let [input, output] = start.0;
+        let output = output.map(|m| m | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        let drawing = Mode([input, output]);
+        drawing.restore();
+        drawing
+    }
+
     impl Mode {
         pub fn restore(&self) {
             for (std, m) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE]
@@ -207,26 +223,20 @@ mod term {
         (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
     }
 
-    /// Ctrl-C ignored (a flag the child inherits) and both Ctrl-C and Ctrl-Break swallowed by the board while an
-    /// attach runs.
+    /// Ctrl-C and Ctrl-Break swallowed by the board's own handler while an attach runs; the process's Ctrl-C flag
+    /// (whatever it inherited) is never touched. The attach reads the console raw, so its keys are input there.
     pub struct Quiet;
 
     pub fn quiet() -> Quiet {
-        // SAFETY: a null handler with TRUE ignores Ctrl-C; `swallow` is a valid handler for the process's life.
-        unsafe {
-            SetConsoleCtrlHandler(None, 1);
-            SetConsoleCtrlHandler(Some(swallow), 1);
-        }
+        // SAFETY: `swallow` is a valid handler for the process's life.
+        unsafe { SetConsoleCtrlHandler(Some(swallow), 1) };
         Quiet
     }
 
     impl Drop for Quiet {
         fn drop(&mut self) {
-            // SAFETY: the handler added in `quiet`, then the Ctrl-C flag back to the default.
-            unsafe {
-                SetConsoleCtrlHandler(Some(swallow), 0);
-                SetConsoleCtrlHandler(None, 0);
-            }
+            // SAFETY: the handler added in `quiet`.
+            unsafe { SetConsoleCtrlHandler(Some(swallow), 0) };
         }
     }
 }
@@ -257,8 +267,9 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let env = hcenv::default_env(vars.clone());
-    let remove = hcenv::hc_names(vars);
+    let env = hcenv::default_env(vars);
+    // The takeover's environment: the process's own, as the OS has it, without any HC_*.
+    let attach_env = hcenv::default_env_os(std::env::vars_os());
     // Found on PATH and its version checked with the board's environment: no inherited HC_* reaches any hc call.
     let hc = crate::hc::locate(ctx)?;
     let version = spawn::captured_env(&hc, &["--version"], CALL, &env);
@@ -283,11 +294,13 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
     };
     let keys = Keymap::default();
     let ticks = WallTicks::new();
-    let mode = term::mode();
+    // The mode to draw in (Windows: VT output on), restored after each attach; the starting mode at the end.
+    let start = term::mode();
+    let mode = term::drawing(&start);
     let board = Board {
         shared: &shared,
         hc: &hc,
-        remove: &remove,
+        attach_env: &attach_env,
         look,
         keys: &keys,
         ctx,
@@ -295,6 +308,7 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
         mode: &mode,
     };
     let result = run(&board);
+    start.restore();
     stop.store(true, Ordering::SeqCst);
     // The supervisor's turn waits at most a second, then cancels its feed (guard and feed gone, reader joined).
     let _ = thread.join();
@@ -321,7 +335,7 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
 struct Board<'a> {
     shared: &'a Arc<Mutex<Shared>>,
     hc: &'a Path,
-    remove: &'a [String],
+    attach_env: &'a [(std::ffi::OsString, std::ffi::OsString)],
     look: Look,
     keys: &'a Keymap,
     ctx: &'a Ctx,
@@ -405,12 +419,16 @@ fn run(board: &Board) -> Res<()> {
                 }
                 Cmd::Refused(why) => {
                     notice = Some(why.to_string());
-                    // As for an accepted one: what came after the key in this read is dropped.
+                    // As for an accepted one: what came after the key in this read is dropped, a sequence the
+                    // decoder holds (a lone Esc) and anything still waiting in the terminal too.
+                    decoder = Decoder::new(keys.clone());
+                    term::flush();
                     break;
                 }
                 Cmd::Attach { address, observe } => {
-                    // The keys after it in this read belong to the agent, never to the board: dropped.
-                    attach = Some((address, observe));
+                    // The keys after it in this read belong to the agent, never to the board: dropped. The core
+                    // the row was on is kept, and checked again just before the takeover.
+                    attach = Some((address, observe, lock(shared).core.clone()));
                     break;
                 }
             }
@@ -418,9 +436,9 @@ fn run(board: &Board) -> Res<()> {
         if quit {
             break Ok(());
         }
-        if let Some((address, observe)) = attach {
+        if let Some((address, observe, core)) = attach {
             decoder = Decoder::new(keys.clone());
-            match attach_one(board, &address, observe, input) {
+            match attach_one(board, &address, observe, core, input) {
                 Ok((back, said)) => {
                     input = back;
                     notice = said;
@@ -438,19 +456,28 @@ fn attach_one(
     board: &Board,
     address: &str,
     observe: bool,
+    core: Option<String>,
     input: Box<dyn input::Input>,
 ) -> Res<(Box<dyn input::Input>, Option<String>)> {
     let Board {
         shared,
         hc,
-        remove,
+        attach_env,
         ctx,
         ticks,
         mode,
         ..
     } = *board;
+    // Still the core the row was chosen on, still live, the row still listed: else nothing is attached. (`hc attach`
+    // names a terminal by address only, so a core replaced between this check and its start is a residual.)
+    {
+        let s = lock(shared);
+        if let Err(why) = attach_check(&s, address, core.as_deref()) {
+            return Ok((input, Some(why.to_string())));
+        }
+    }
     let since = ticks.now_ms();
-    let core = lock(shared).core.clone();
+    lock(shared).watching_since = Some(since);
     // What was typed after the key, before the attach takes the terminal, is nobody's.
     term::flush();
     // Raw mode and mouse reports off, the board's signal handlers put back.
@@ -465,16 +492,16 @@ fn attach_one(
     if observe {
         args.push("--observe".into());
     }
-    let removed: Vec<&str> = remove.iter().map(String::as_str).collect();
-    let code = {
-        let _quiet = term::quiet();
-        spawn::attached_env(hc, &args, &removed, &[], &mut |_| {})
-    };
+    // Interrupts stay ignored until the terminal is the board's again: one at the handback would end the board in
+    // the attach's mode.
+    let quiet = term::quiet();
+    let code = spawn::attached_exact(hc, &args, attach_env);
     // Whatever was typed into the attach and not read (keys at ctrl+\) is nobody's either.
     term::flush();
-    // The mode the board started in, whatever the attach left (one killed in raw mode leaves raw mode), so the
-    // board's setup saves the right mode to restore when it ends.
+    // The board's drawing mode, whatever the attach left (one killed in raw mode leaves raw mode), so the board's
+    // setup saves the right mode to restore when it ends.
     mode.restore();
+    drop(quiet);
     let input = input::open(&ctx.env);
     out(ENTER);
     let now = ticks.now_ms();
@@ -485,6 +512,7 @@ fn attach_one(
     let mut said = s
         .lost_secs(since, now)
         .map(|secs| format!("feed lost {secs} s while you were away"));
+    s.watching_since = None;
     if !matches!(code, Ok(0)) && said.is_none() {
         said = Some(match code {
             Ok(n) => format!("the attach ended with {n}"),
@@ -492,6 +520,20 @@ fn attach_one(
         });
     }
     Ok((input, said))
+}
+
+/// Whether a takeover of `address` chosen on `core` may start now.
+fn attach_check(s: &Shared, address: &str, core: Option<&str>) -> Result<(), &'static str> {
+    if !s.connected {
+        return Err("the feed is down: wait until it is back");
+    }
+    if core.is_none() || s.core.as_deref() != core {
+        return Err("the core changed: choose again");
+    }
+    if !s.model.rows().iter().any(|(_, t)| t.address == address) {
+        return Err("that agent is gone");
+    }
+    Ok(())
 }
 
 /// Whether coming back from an attach counts as having seen the row: only when the attach ran, on the core the
@@ -503,6 +545,28 @@ fn seen_after(code: &std::io::Result<i32>, before: Option<&str>, after: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_takeover_starts_only_on_the_core_and_row_that_were_chosen() {
+        let mut s = Shared {
+            connected: true,
+            core: Some("a".into()),
+            ..Shared::default()
+        };
+        s.model.apply_line(
+            r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","state":"live","status":{"app":"claude","state":"working"},"turn":0,"labels":{}}]}"#,
+            0,
+        );
+        assert_eq!(attach_check(&s, "t1", Some("a")), Ok(()));
+        assert!(
+            attach_check(&s, "t1", Some("b")).is_err(),
+            "core b's t1 is another agent"
+        );
+        assert!(attach_check(&s, "t1", None).is_err());
+        assert!(attach_check(&s, "t2", Some("a")).is_err(), "gone");
+        s.connected = false;
+        assert!(attach_check(&s, "t1", Some("a")).is_err(), "down");
+    }
 
     #[test]
     fn a_row_is_seen_only_after_an_attach_that_ran_on_the_same_core() {
