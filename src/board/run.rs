@@ -616,6 +616,8 @@ fn take_once(hc: &Path, env: &OsEnv, address: &str, observe: bool, mut resume: R
     ));
     let core = resume.core.clone().unwrap_or_default();
     if let Err(why) = take_check(status.as_deref(), get.as_deref(), &core) {
+        // Typed during the checks: nobody's. Dropped here, not by the next board, which may never start.
+        term::flush();
         resume.notice = Some(why.to_string());
         return resume;
     }

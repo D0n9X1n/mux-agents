@@ -25,6 +25,29 @@ fn root() -> PathBuf {
 
 type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
 
+/// A test's own folder, removed when the test ends however it ends. Declared before the core in each test, so it is
+/// dropped after it: the core stops first, then its folder goes.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        Folder(root())
+    }
+}
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn env_of(core: &PrivateCore) -> OsEnv {
     core.env
         .iter()
@@ -77,7 +100,7 @@ fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
 // so a status that does not answer after a `captured` start is the core gone, not another environment.
 #[test]
 fn captured_calls_reach_a_core_the_fixture_started() {
-    let dir = root();
+    let dir = Folder::new();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
@@ -93,7 +116,7 @@ fn captured_calls_reach_a_core_the_fixture_started() {
 // same core answering. Events come one per line.
 #[test]
 fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
-    let dir = root();
+    let dir = Folder::new();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
@@ -205,6 +228,8 @@ mod pty {
         pid: Option<(u32, Option<i64>)>,
         // The socket was found under this fixture's runtime folder: only then is the core it reached its own.
         proven: bool,
+        // How long one hc call may take.
+        call: Duration,
     }
 
     impl DefaultCore {
@@ -237,6 +262,7 @@ mod pty {
                 hc,
                 pid: None,
                 proven: false,
+                call: Duration::from_secs(30),
             }
         }
 
@@ -245,7 +271,7 @@ mod pty {
         }
 
         fn try_hc(&self, args: &[&str]) -> std::io::Result<spawn::Out> {
-            spawn::captured_env(&self.hc, args, Duration::from_secs(30), &self.env)
+            spawn::captured_env(&self.hc, args, self.call, &self.env)
         }
 
         fn start(&mut self) {
@@ -254,32 +280,93 @@ mod pty {
             // before anything else can fail, so a core this fixture started is always stopped.
             // A socket hc made under this fixture's private XDG_RUNTIME_DIR (wherever in it this hc version puts
             // it): a socket, not a folder or a file a failed start left.
-            self.proven = has_socket(&self.dir.join("run"), 4);
+            let socket = find_socket(&self.dir.join("run"), 4);
+            self.proven = socket.is_some();
             assert!(
                 self.proven,
                 "the default core's socket is not under the private runtime folder"
             );
+            // The core is the process holding that socket, found without asking it: a core that hangs after it
+            // bound the socket is still killed (by this pid and its start) when its stop times out.
+            let table = mux_agent::proc::host().table().unwrap();
+            self.pid = socket
+                .as_deref()
+                .and_then(socket_owner)
+                .map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
             assert_eq!(started.unwrap().code, 0);
             let status: Value =
                 serde_json::from_str(self.hc(&["server", "status", "--json"]).stdout.trim())
                     .unwrap();
-            let pid = status["pid"].as_u64().map(|p| p as u32);
-            let table = mux_agent::proc::host().table().unwrap();
-            self.pid = pid.map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
+            // The status names the same process.
+            assert_eq!(
+                status["pid"].as_u64().map(|p| p as u32),
+                self.pid.map(|(p, _)| p),
+                "the socket's holder is not the core that answers"
+            );
         }
     }
 
-    // Whether a Unix socket is under `dir`, at most `depth` folders down; links are not followed.
-    fn has_socket(dir: &Path, depth: u32) -> bool {
+    // A Unix socket under `dir`, at most `depth` folders down; links are not followed.
+    fn find_socket(dir: &Path, depth: u32) -> Option<PathBuf> {
         use std::os::unix::fs::FileTypeExt;
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        entries.flatten().any(|e| {
-            e.file_type().is_ok_and(|t| {
-                t.is_socket() || (t.is_dir() && depth > 0 && has_socket(&e.path(), depth - 1))
-            })
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+            let t = e.file_type().ok()?;
+            if t.is_socket() {
+                Some(e.path())
+            } else if t.is_dir() && depth > 0 {
+                find_socket(&e.path(), depth - 1)
+            } else {
+                None
+            }
         })
+    }
+
+    // The one process listening on the Unix socket at `path`: on macOS by lsof, on Linux by the socket's inode in
+    // /proc/net/unix and the process whose descriptor names it. None when it is not exactly one.
+    fn socket_owner(path: &Path) -> Option<u32> {
+        let mut owners: Vec<u32> = if cfg!(target_os = "macos") {
+            let out = Command::new("/usr/sbin/lsof")
+                .args(["-t", "-U", "-a"])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .collect()
+        } else {
+            let want = path.to_str()?;
+            let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+            let inodes: Vec<String> = table
+                .lines()
+                .skip(1)
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    (f.len() >= 8 && f[7] == want).then(|| format!("socket:[{}]", f[6]))
+                })
+                .collect();
+            std::fs::read_dir("/proc")
+                .ok()?
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|pid| {
+                    std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                        fds.flatten().any(|fd| {
+                            std::fs::read_link(fd.path())
+                                .is_ok_and(|l| inodes.iter().any(|i| l.as_os_str() == i.as_str()))
+                        })
+                    })
+                })
+                .collect()
+        };
+        owners.sort_unstable();
+        owners.dedup();
+        match owners[..] {
+            [one] => Some(one),
+            _ => None,
+        }
     }
 
     impl Drop for DefaultCore {
@@ -292,10 +379,12 @@ mod pty {
             // Never a panic here: a stop that fails or times out falls to the checked kill.
             let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
             // Only a core that would not stop is killed, and only the very process this fixture started.
-            if !stopped && let Some((pid, start)) = self.pid {
+            // The process is checked by its start time right before the signal, so a reused pid is never hit.
+            if !stopped && let Some((pid, Some(start))) = self.pid {
                 let host = mux_agent::proc::host();
-                if let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
-                    host.kill(opened);
+                if host.open(pid).is_some_and(|o| o.start == start) {
+                    private_core::kill_pid(pid);
+                    private_core::wait_gone(&[(pid, Some(start))], Duration::from_secs(5));
                 }
             }
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -366,6 +455,56 @@ mod pty {
                 !calls.contains("server stop"),
                 "{start}: a core not proven private was stopped: {calls:?}"
             );
+        }
+    }
+
+    // A core that bound its private socket and then hangs (its status and its stop time out) is still ended: the
+    // fixture knows it by the socket's holder, not by its answer.
+    #[test]
+    fn a_core_that_binds_and_hangs_is_still_ended() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
+        let hc = fake.join("hc");
+        let held = fake.join("holder.pid");
+        // The core: binds the socket, says its pid, then hangs.
+        let core = fake.join("core.py");
+        std::fs::write(
+            &core,
+            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\ntime.sleep(120)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'server start')\n    mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\"\n    python3 '{core}' \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" '{held}' </dev/null >/dev/null 2>&1 &\n    while [ ! -e '{held}' ]; do sleep 0.05; done ;;\n  *) sleep 10 ;;\nesac\nexit 0\n",
+                core = core.display(),
+                held = held.display(),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            core.call = Duration::from_secs(2);
+            core.start();
+        });
+        assert!(started.is_err(), "the status read of a hung core passed");
+        let holder: i32 = std::fs::read_to_string(&held)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&fake);
+        let end = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the pid is there.
+        while unsafe { libc::kill(holder, 0) } == 0 {
+            if Instant::now() > end {
+                // SAFETY: the holder this test's fake started.
+                unsafe { libc::kill(holder, libc::SIGKILL) };
+                panic!("the hung core {holder} was left running");
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 

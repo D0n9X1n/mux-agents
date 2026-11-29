@@ -470,8 +470,13 @@ fn own_group(command: &mut Command) {
     command.process_group(0);
 }
 
+/// Its own process group: a Ctrl-C at the console is the person's key for what they are attached to, never the end
+/// of a call made for them (a new group starts with Ctrl-C ignored). The timeout ends it, by its job.
 #[cfg(windows)]
-fn own_group(_: &mut Command) {}
+fn own_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+}
 
 /// Whether the child exited, without reaping it: until `wait`, its pid and group id cannot be reused, so a kill
 /// after an exit still reaches only what it started.
@@ -1761,6 +1766,66 @@ mod tests {
             "{}",
             out.stdout
         );
+    }
+
+    // Windows: a Ctrl-C at the console (sent to every process on it) does not end a captured call; it is the attach's
+    // key or nobody's. `take`'s checks (`server status`, `hc get`) run while the person may press it. The driver runs
+    // on a console of its own (CREATE_NEW_CONSOLE), so the Ctrl-C it sends reaches nothing outside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_console_ctrl_c_does_not_end_a_captured_call() {
+        use std::os::windows::process::CommandExt;
+        let out = Std::new(me())
+            .args(probe_args("probe_ctrl_c_driver", &[]))
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("\nCALL 0\n"),
+            "the captured call was ended:\n{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // On its own console: ignores Ctrl-C (as `take` does), starts a captured call of two seconds, sends a Ctrl-C to the
+    // whole console during it, and reports the call's exit code.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_ctrl_c_driver() {
+        use windows_sys::Win32::System::Console::{
+            CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+        };
+        if !probing() {
+            return;
+        }
+        // SAFETY: the null handler with TRUE makes this process ignore Ctrl-C.
+        unsafe { SetConsoleCtrlHandler(None, 1) };
+        let call = std::thread::spawn(|| {
+            let args = probe_args("probe_hold", &["2"]);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            captured(&me(), &args, Duration::from_secs(20))
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        // SAFETY: group 0 is every process on this (the driver's own) console.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        let code = call.join().unwrap().map_or(-1, |o| o.code);
+        println!("\nCALL {code}");
+        std::process::exit(0);
+    }
+
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_hold() {
+        if probing() {
+            let secs: u64 = probe_arg().to_string_lossy().parse().unwrap();
+            std::thread::sleep(Duration::from_secs(secs));
+            std::process::exit(0);
+        }
     }
 
     #[test]
