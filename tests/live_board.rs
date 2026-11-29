@@ -81,8 +81,9 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
     let env = env_of(&core);
+    // The board's start step, as the board runs it.
     let started =
-        spawn::captured_env(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
+        spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
     assert_eq!(started.code, 0, "{started:?}");
     // What the start said: the core it started (or found), and whether that process outlived the call's job.
     let said: Value = serde_json::from_str(started.stdout.trim()).unwrap_or(Value::Null);

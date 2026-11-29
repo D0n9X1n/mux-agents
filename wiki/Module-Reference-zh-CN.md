@@ -23,7 +23,7 @@ mux-agents 是一个 Rust crate，名为 `mux-agent`（`Cargo.toml`），edition
 | `sandbox` | `sandbox` 检查：拒绝在沙箱里运行的调用者 | `assert_unsandboxed`、`decide` |
 | `mux` | 多路复用器接缝：套接字和二进制都已解析好的 `<mux> -S <socket> -N <argv>`；tmux 和 rmux 的版本关卡 | `Mux`、`RealMux`、`endpoint`、`gate`、`native` |
 | `hc` | herdr-core 传输层；每次调用都经过有界的进程捕获，并检查 hc 的版本 | `Hc`、`connect`、`Core`（`run`、`get`、`ls`、`kill`、`read`、`send`、`label`）、`Lazy` |
-| `spawn` | 唯一启动子进程的地方：带超时的捕获调用、附着的客户端，以及面板的流式事件源及其守护进程 | `captured`、`captured_env`、`attached`、`attached_env`、`streamed`、`guarded`、`Out` |
+| `spawn` | 唯一启动子进程的地方：带超时的捕获调用、附着的客户端，以及面板的流式事件源及其守护进程 | `captured`、`captured_env`、`captured_start`、`attached`、`attached_env`、`streamed`、`guarded`、`Out` |
 | `proc` | 进程表接缝；`proc/linux.rs`、`proc/macos.rs` 和 `proc/windows.rs` 各自提供一个 `Os`，`proc/seam.rs` 负责打开和杀进程，`proc/unix.rs` 是 Linux 和 macOS 共用的部分 | `Os`、`host`、`seam::open_with`、`seam::kill_with` |
 | `parse` | 对内核和命令行返回内容的纯解析器，在每种主机上都测试 | `linux_stat`、`linux_cmdline`、`procargs2`、`vnode_cwd` |
 | `launcher` | 窗格启动器：等待启动提交，运行客户端一次，记录它的退出码 | `launcher`、`SCRUB` |

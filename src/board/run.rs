@@ -39,7 +39,8 @@ pub fn core_id(status: &str) -> Option<String> {
 impl Source for HcSource {
     fn connect(&mut self) -> Result<String, String> {
         // One bounded start; whether it found a core running or started one, the status read decides.
-        let _ = spawn::captured_env(&self.hc, &["server", "start"], CALL, &self.env);
+        // The core it may start outlives the call: no job holds it (spec A decision 2).
+        let _ = spawn::captured_start(&self.hc, &["server", "start"], CALL, &self.env);
         let out = spawn::captured_env(&self.hc, &["server", "status", "--json"], CALL, &self.env)
             .map_err(|_| "hc did not answer".to_string())?;
         if out.code != 0 {
