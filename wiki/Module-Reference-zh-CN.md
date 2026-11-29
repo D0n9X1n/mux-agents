@@ -23,7 +23,7 @@ mux-agents 是一个 Rust crate，名为 `mux-agent`（`Cargo.toml`），edition
 | `sandbox` | `sandbox` 检查：拒绝在沙箱里运行的调用者 | `assert_unsandboxed`、`decide` |
 | `mux` | 多路复用器接缝：套接字和二进制都已解析好的 `<mux> -S <socket> -N <argv>`；tmux 和 rmux 的版本关卡 | `Mux`、`RealMux`、`endpoint`、`gate`、`native` |
 | `hc` | herdr-core 传输层；每次调用都经过有界的进程捕获，并检查 hc 的版本 | `Hc`、`connect`、`Core`（`run`、`get`、`ls`、`kill`、`read`、`send`、`label`）、`Lazy` |
-| `spawn` | 唯一启动子进程的地方：带超时的捕获调用、附着的客户端，以及面板的流式事件源及其守护进程 | `captured`、`captured_env`、`captured_start`、`attached`、`attached_env`、`streamed`、`guarded`、`Out` |
+| `spawn` | 唯一启动子进程的地方：带超时的捕获调用、附着的客户端，以及面板的流式事件源及其守护进程 | `captured`、`captured_env`、`captured_start`、`attached`、`attached_env`、`attached_exact`、`replace`、`streamed`、`guarded`、`Out` |
 | `proc` | 进程表接缝；`proc/linux.rs`、`proc/macos.rs` 和 `proc/windows.rs` 各自提供一个 `Os`，`proc/seam.rs` 负责打开和杀进程，`proc/unix.rs` 是 Linux 和 macOS 共用的部分 | `Os`、`host`、`seam::open_with`、`seam::kill_with` |
 | `parse` | 对内核和命令行返回内容的纯解析器，在每种主机上都测试 | `linux_stat`、`linux_cmdline`、`procargs2`、`vnode_cwd` |
 | `launcher` | 窗格启动器：等待启动提交，运行客户端一次，记录它的退出码 | `launcher`、`SCRUB` |
@@ -31,7 +31,7 @@ mux-agents 是一个 Rust crate，名为 `mux-agent`（`Cargo.toml`），edition
 | `hold` | `mux-agent hold <release file>`：`up` 新建会话时的第一个窗口 | `main`、`wait` |
 | `state` | 状态文件夹：根目录、私有性检查、锁和文件（见下文） | `state::root::root`、`state::lock::with_lock` |
 | `sidebar` | `sidebar [-Close \| -Toggle]` 打开、关闭或切换会话中运行 `watch` 的侧边栏，`watch` 绘制看板直到它的窗格关闭 | `sidebar`、`watch`、`ensure`、`run_watch`、`bar_width` |
-| `board` | `board`：默认核心上的代理，实时且只读；`board::model` 把事件流折叠成行，`board::feed` 拥有订阅及其 35 秒期限，`board::ui` 绘制并映射按键，`board::run` 驱动终端和接管，`board::hcenv` 去掉继承来的所有 `HC_*` | `board`、`guard_main`、`Model`、`Supervisor`、`allowed` |
+| `board` | `board`：默认核心上的代理，实时且只读；`board::model` 把事件流折叠成行，`board::feed` 拥有订阅及其 35 秒期限，`board::ui` 绘制并映射按键，`board::run` 驱动终端，并经由 exec 把每次接管交给 `mux-agent take`，`board::hcenv` 去掉继承来的所有 `HC_*` | `board`、`guard_main`、`Model`、`Supervisor`、`allowed` |
 | `paint` | 侧边栏和 `list -Text` 的终端文本：颜色开关、16 种命名 ANSI 颜色、显示列宽 | `color_on`、`ascii`、`paint`、`hue` |
 | `util` | 哈希、随机 id 和 `createdAt` 时间文本 | `sha256_hex`、`hex_id`、`guid`、`utc_o`、`parse_utc` |
 | `testing` | 仅用于测试：`Ctx` 各接缝的记录型替身 | `Fakes`、`TempDir`、`row` |

@@ -23,7 +23,7 @@ mux-agents is one Rust crate, `mux-agent` (`Cargo.toml`), edition 2024. It build
 | `sandbox` | The `sandbox` check: refuses a caller running inside a sandbox | `assert_unsandboxed`, `decide` |
 | `mux` | The multiplexer seam: `<mux> -S <socket> -N <argv>` with the socket and binary resolved; the tmux and rmux version gate | `Mux`, `RealMux`, `endpoint`, `gate`, `native` |
 | `hc` | The herdr-core transport; every call goes through the bounded process capture and hc's version is checked | `Hc`, `connect`, `Core` (`run`, `get`, `ls`, `kill`, `read`, `send`, `label`), `Lazy` |
-| `spawn` | The only place a child process starts: captured calls with a timeout, the attached client, and the board's streamed feed with its guard | `captured`, `captured_env`, `captured_start`, `attached`, `attached_env`, `streamed`, `guarded`, `Out` |
+| `spawn` | The only place a child process starts: captured calls with a timeout, the attached client, and the board's streamed feed with its guard | `captured`, `captured_env`, `captured_start`, `attached`, `attached_env`, `attached_exact`, `replace`, `streamed`, `guarded`, `Out` |
 | `proc` | The process table seam; `proc/linux.rs`, `proc/macos.rs` and `proc/windows.rs` each supply an `Os`, `proc/seam.rs` holds open and kill, `proc/unix.rs` what Linux and macOS share | `Os`, `host`, `seam::open_with`, `seam::kill_with` |
 | `parse` | Pure parsers of what the kernels and command lines hand back, tested on every host | `linux_stat`, `linux_cmdline`, `procargs2`, `vnode_cwd` |
 | `launcher` | The pane launcher: waits for the launch commit, runs the client once, records its exit code | `launcher`, `SCRUB` |
@@ -31,7 +31,7 @@ mux-agents is one Rust crate, `mux-agent` (`Cargo.toml`), edition 2024. It build
 | `hold` | `mux-agent hold <release file>`: the first window of a session `up` creates | `main`, `wait` |
 | `state` | The state folder: its root, privacy checks, locks and files (see below) | `state::root::root`, `state::lock::with_lock` |
 | `sidebar` | `sidebar [-Close \| -Toggle]` opens, closes or toggles the session's bars running `watch`, and `watch` draws the board until its pane closes | `sidebar`, `watch`, `ensure`, `run_watch`, `bar_width` |
-| `board` | `board`: the default core's agents, live and read only; `board::model` folds the feed into rows, `board::feed` owns the subscription and its 35 s deadline, `board::ui` draws and maps keys, `board::run` drives the terminal and the takeover, `board::hcenv` drops every inherited `HC_*` | `board`, `guard_main`, `Model`, `Supervisor`, `allowed` |
+| `board` | `board`: the default core's agents, live and read only; `board::model` folds the feed into rows, `board::feed` owns the subscription and its 35 s deadline, `board::ui` draws and maps keys, `board::run` drives the terminal and hands each takeover to `mux-agent take` across an exec, `board::hcenv` drops every inherited `HC_*` | `board`, `guard_main`, `Model`, `Supervisor`, `allowed` |
 | `paint` | Terminal text for the side bar and `list -Text`: color switches, the 16 named ANSI colors, display columns | `color_on`, `ascii`, `paint`, `hue` |
 | `util` | Hashes, random ids and the `createdAt` time text | `sha256_hex`, `hex_id`, `guid`, `utc_o`, `parse_utc` |
 | `testing` | Test only: recording fakes for the `Ctx` seams | `Fakes`, `TempDir`, `row` |

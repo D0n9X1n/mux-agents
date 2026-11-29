@@ -272,6 +272,21 @@ impl Model {
         }
     }
 
+    /// What this board saw, to carry across a takeover.
+    pub fn seen_list(&self) -> Vec<(String, u64)> {
+        self.local_seen
+            .iter()
+            .map(|(a, t)| (a.clone(), *t))
+            .collect()
+    }
+
+    /// What the last board saw, on the same core.
+    pub fn seed_seen(&mut self, seen: &[(String, u64)]) {
+        for (a, t) in seen {
+            self.local_seen.insert(a.clone(), *t);
+        }
+    }
+
     /// The core changed: the turns this board saw were another core's terminals.
     pub fn forget_seen(&mut self) {
         self.local_seen.clear();

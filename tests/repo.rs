@@ -395,34 +395,49 @@ fn every_creation_holds_the_creation_lock() {
     let code = &text[..text
         .find("#[cfg(test)]\nmod tests {")
         .expect("the tests module")];
-    let lines: Vec<&str> = code.lines().collect();
+    let lines: Vec<&str> = code
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .collect();
     let mut sites = 0;
     for (at, line) in lines.iter().enumerate() {
-        let l = line.split("//").next().unwrap_or("");
-        if l.contains(".spawn()") || l.contains("CreateProcessW(") {
+        if line.contains(".spawn()") || line.contains(".exec()") {
             sites += 1;
-            // Within the same function: back to the nearest `fn` at the site's own nesting or less (a helper
-            // `fn drop` nested inside it does not end the search).
-            let depth = |l: &str| l.len() - l.trim_start().len();
-            let here = depth(lines[at]);
-            let from = (0..at)
-                .rev()
-                .find(|&i| {
-                    let t = lines[i].trim_start();
-                    (t.starts_with("fn ")
-                        || t.starts_with("pub fn ")
-                        || t.starts_with("pub(crate) fn "))
-                        && depth(lines[i]) + 8 <= here
-                })
-                .unwrap_or(0);
-            assert!(
-                lines[from..at].iter().any(|b| b.contains("alone()")),
-                "src/spawn.rs:{}: a process created without the creation lock",
+            // The guard is bound (not `let _ = ...`, which drops it at once) on the line just before.
+            assert_eq!(
+                lines[at - 1],
+                "let _alone = alone();",
+                "src/spawn.rs:{}: a process created without the creation lock held",
                 at + 1
             );
         }
+        if line.contains("CreateProcessW(") {
+            sites += 1;
+            // Taken before the first inheritable handle, released only after the child's ends are closed.
+            let taken = (0..at)
+                .rev()
+                .find(|&i| lines[i] == "let alone = super::alone();")
+                .expect("the creation lock before CreateProcessW");
+            assert!(
+                !lines[taken..at].iter().any(|l| l.contains("drop(alone)")),
+                "released before CreateProcessW"
+            );
+            let released = (at..lines.len())
+                .find(|&i| lines[i] == "drop(alone);")
+                .expect("the creation lock released");
+            assert!(
+                lines[at..released]
+                    .iter()
+                    .any(|l| l.contains("drop((stdin_read, out_write, err_write))")),
+                "released before the child's pipe ends are closed"
+            );
+            assert!(
+                lines[taken..at].iter().any(|l| l.contains("in_pipe()")),
+                "pipes made outside the lock"
+            );
+        }
     }
-    assert!(sites >= 6, "only {sites} creation sites found");
+    assert!(sites >= 7, "only {sites} creation sites found");
 }
 
 #[test]

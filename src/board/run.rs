@@ -1,5 +1,11 @@
-//! The board on a real terminal: the supervisor's thread, the key loop, and the attach (spec A decisions 2, 3, 6).
+//! The board on a real terminal: the supervisor's thread and the key loop; and `take`, the takeover across the exec
+//! boundary (spec A decisions 2, 3, 6, as shrunk by the PM). The board never attaches in its own process: on Enter or
+//! `p` it ends its feed, gives the terminal back, and becomes `mux-agent take` (Unix exec), which checks the core,
+//! runs `hc attach`, puts the terminal back as it found it, and becomes `mux-agent board` again with what the board
+//! carries (`Resume`). Windows has no exec: the board's own process ends everything first, runs the same take, then
+//! starts a new board from nothing.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,16 +24,18 @@ use crate::sidebar::input::{self, Waited};
 use crate::sidebar::keys::{Decoder, Keymap};
 use crate::spawn::{self, Got, Streamed};
 
-/// How long one start or status call may take.
+/// How long one start, status or get call may take.
 const CALL: Duration = Duration::from_secs(15);
 /// Scrollback an attach shows first.
 const HISTORY: &str = "2000";
+
+type OsEnv = Vec<(OsString, OsString)>;
 
 /// The default core through `hc` and its events through the guard.
 pub struct HcSource {
     pub hc: PathBuf,
     pub exe: PathBuf,
-    pub env: Vec<(String, String)>,
+    pub env: OsEnv,
 }
 
 /// The core id `server status --json` names.
@@ -104,8 +112,8 @@ mod term {
         unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
     }
 
-    /// The terminal's mode when the board started, put back after each attach: an attach killed in raw mode leaves
-    /// that raw mode behind, and the board's own setup would otherwise save it as the mode to restore at the end.
+    /// The terminal's mode at a start, put back at the end: `take` saves it before `hc attach` and puts it back after,
+    /// so an attach killed in raw mode leaves nothing behind for the next board to save.
     pub struct Mode(Option<libc::termios>);
 
     pub fn mode() -> Mode {
@@ -117,8 +125,8 @@ mod term {
     }
 
     /// The mode the board draws in: on Unix the one it started in.
-    pub fn drawing(start: &Mode) -> Mode {
-        Mode(start.0)
+    pub fn drawing(start: &Mode) -> Option<Mode> {
+        Some(Mode(start.0))
     }
 
     impl Mode {
@@ -159,9 +167,9 @@ mod term {
     use super::Size;
     use windows_sys::Win32::System::Console::{
         CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT,
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING, FlushConsoleInputBuffer, GetConsoleMode,
-        GetConsoleScreenBufferInfo, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        SetConsoleCtrlHandler, SetConsoleMode,
+        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FlushConsoleInputBuffer,
+        GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     };
 
     pub fn size() -> Option<Size> {
@@ -182,7 +190,7 @@ mod term {
         unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
     }
 
-    /// The console's input and output modes when the board started, put back after each attach.
+    /// The console's input and output modes when the board started, put back when the board ends or hands the terminal to a takeover.
     pub struct Mode([Option<CONSOLE_MODE>; 2]);
 
     pub fn mode() -> Mode {
@@ -194,14 +202,16 @@ mod term {
         Mode([read(STD_INPUT_HANDLE), read(STD_OUTPUT_HANDLE)])
     }
 
-    /// The mode the board draws in: output with virtual-terminal processing on (its frames are escape sequences),
-    /// set now; the input mode as it started.
-    pub fn drawing(start: &Mode) -> Mode {
+    /// The mode the board draws in, set now: output processed with virtual-terminal processing on (its frames are
+    /// escape sequences, which need both), the input mode as it started. None when the console refuses it.
+    pub fn drawing(start: &Mode) -> Option<Mode> {
         let [input, output] = start.0;
-        let output = output.map(|m| m | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        let drawing = Mode([input, output]);
-        drawing.restore();
-        drawing
+        let output = output? | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        // SAFETY: the process's own output handle and a mode for it.
+        if unsafe { SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), output) } == 0 {
+            return None;
+        }
+        Some(Mode([input, Some(output)]))
     }
 
     impl Mode {
@@ -218,12 +228,12 @@ mod term {
         }
     }
 
-    // The board's own handler while an attach runs: Ctrl-C and Ctrl-Break end the attach, never the board.
+    // The handler while an attach runs: Ctrl-C and Ctrl-Break end the attach, never what started it.
     unsafe extern "system" fn swallow(event: u32) -> windows_sys::core::BOOL {
         (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
     }
 
-    /// Ctrl-C and Ctrl-Break swallowed by the board's own handler while an attach runs; the process's Ctrl-C flag
+    /// Ctrl-C and Ctrl-Break swallowed by this process's own handler while an attach runs; the process's Ctrl-C flag
     /// (whatever it inherited) is never touched. The attach reads the console raw, so its keys are input there.
     pub struct Quiet;
 
@@ -243,6 +253,10 @@ mod term {
 
 const ENTER: &str = "\u{1b}[?1049h\u{1b}[?25l";
 const LEAVE: &str = "\u{1b}[?25h\u{1b}[?1049l";
+/// After `hc attach`, whatever its end: the terminal-emulator modes an attach killed before its own cleanup can leave
+/// on (focus reports, bracketed paste, mouse reports, the kitty keyboard stack, modifyOtherKeys, the alternate
+/// screen, a hidden cursor, colors). A terminal that knows none of them ignores them.
+const RESET: &str = "\u{1b}[?1004l\u{1b}[?2004l\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[<99u\u{1b}[>4;0m\u{1b}[0m\u{1b}[?1049l\u{1b}[?25h";
 
 fn out(text: &str) {
     let mut o = std::io::stdout().lock();
@@ -254,32 +268,174 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// What a board carries to the next across a takeover: the row selected, the turns this board saw, the row the owner
+/// is coming back from (seen at the next board's first snapshot), the core all of it was on, and a notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resume {
+    pub select: Option<String>,
+    pub seen: Vec<(String, u64)>,
+    pub back: Option<String>,
+    pub core: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl Resume {
+    /// As the board's hidden values: `-Select`, `-Seen t1=3,t4=1`, `-Back`, `-Core`, `-Notice`.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut put = |name: &str, value: Option<String>| {
+            if let Some(v) = value {
+                args.push(format!("-{name}"));
+                args.push(v);
+            }
+        };
+        put("Select", self.select.clone());
+        let seen: Vec<String> = self.seen.iter().map(|(a, t)| format!("{a}={t}")).collect();
+        put("Seen", (!seen.is_empty()).then(|| seen.join(",")));
+        put("Back", self.back.clone());
+        put("Core", self.core.clone());
+        put("Notice", self.notice.clone());
+        args
+    }
+
+    pub fn from_request(request: &Request) -> Resume {
+        let value = |name| request.value(name).map(str::to_string);
+        let seen = request
+            .value("Seen")
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|pair| {
+                let (a, t) = pair.split_once('=')?;
+                Some((a.to_string(), t.parse().ok()?))
+            })
+            .collect();
+        Resume {
+            select: value("Select"),
+            seen,
+            back: value("Back"),
+            core: value("Core"),
+            notice: value("Notice"),
+        }
+    }
+}
+
+/// How one board run ended.
+enum Ended {
+    Quit,
+    /// Take over `address` (only watch it with `observe`); the board's feed is ended and the terminal given back.
+    Take {
+        address: String,
+        observe: bool,
+        resume: Resume,
+    },
+}
+
+/// What one board run needs from the process.
+struct Setup<'a> {
+    ctx: &'a Ctx,
+    hc: &'a Path,
+    env: &'a OsEnv,
+    look: Look,
+    keys: &'a Keymap,
+}
+
 /// `mux-agent board`: the default core's agents, live, until `q` or Esc. Needs a terminal on stdin and stdout.
-pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
+pub fn board(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
         || crate::paint::dumb(&ctx.env)
     {
         return refuse(2, "usage", "board needs a terminal");
     }
-    let vars: Vec<(String, String)> = ctx
-        .env
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    let env = hcenv::default_env(vars);
-    // The takeover's environment: the process's own, as the OS has it, without any HC_*.
-    let attach_env = hcenv::default_env_os(std::env::vars_os());
-    // Found on PATH and its version checked with the board's environment: no inherited HC_* reaches any hc call.
+    // Every hc call gets the process environment as the OS has it, with no HC_* (decision 1).
+    let env = hcenv::default_env_os(std::env::vars_os());
+    // Found on PATH and its version checked with that environment.
     let hc = crate::hc::locate(ctx)?;
     let version = spawn::captured_env(&hc, &["--version"], CALL, &env);
     if !version.is_ok_and(|out| out.code == 0 && crate::hc::version_ok(&out.stdout)) {
         return refuse(1, "hc", crate::hc::INSTALL);
     }
-    let source = HcSource {
-        hc: hc.clone(),
-        exe: ctx.exe.clone(),
+    let setup = Setup {
+        ctx,
+        hc: &hc,
+        env: &env,
+        look: Look {
+            color: crate::paint::color_on(&ctx.env, true),
+            ascii: crate::paint::ascii(&ctx.env),
+        },
+        keys: &Keymap::default(),
+    };
+    let resume = Resume::from_request(request);
+    // Unix: one board per process; a takeover becomes `take` (exec), which becomes a board again, so nothing of
+    // this one goes on.
+    #[cfg(unix)]
+    {
+        let (ended, data) = run_board(&setup, &resume)?;
+        let Ended::Take {
+            address,
+            observe,
+            resume: carried,
+        } = ended
+        else {
+            return Ok(data);
+        };
+        let mut args = vec![
+            "take".to_string(),
+            address,
+            if observe { "1" } else { "0" }.to_string(),
+            carried.core.clone().unwrap_or_default(),
+            "--".to_string(),
+        ];
+        args.extend(carried.to_args());
+        let _ = spawn::replace(&ctx.exe, &args);
+        Err(crate::error::Refusal::internal(
+            "the takeover could not start",
+        ))
+    }
+    // Windows has no exec: each board is ended completely, the takeover runs, and a new board starts from nothing.
+    #[cfg(windows)]
+    {
+        let mut resume = resume;
+        loop {
+            let (ended, data) = run_board(&setup, &resume)?;
+            let Ended::Take {
+                address,
+                observe,
+                resume: carried,
+            } = ended
+            else {
+                return Ok(data);
+            };
+            resume = take_once(&hc, &env, &address, observe, carried);
+        }
+    }
+}
+
+/// One board, set up from nothing and ended completely: its feed, its terminal, its keys.
+fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)> {
+    let Setup {
+        ctx,
+        hc,
         env,
+        look,
+        keys,
+    } = *setup;
+    let start = term::mode();
+    let Some(drawing) = term::drawing(&start) else {
+        return refuse(2, "usage", "board needs a terminal it can draw on");
+    };
+    let Some(mut input) = input::open_strict(&ctx.env) else {
+        start.restore();
+        return refuse(2, "usage", "board needs a terminal it can read");
+    };
+    // Back from a takeover: whatever was typed during the handback is nobody's.
+    if resume.back.is_some() || resume.notice.is_some() {
+        term::flush();
+    }
+    let source = HcSource {
+        hc: hc.to_path_buf(),
+        exe: ctx.exe.clone(),
+        env: env.clone(),
     };
     let supervisor = Supervisor::new(Box::new(source));
     let shared = supervisor.shared.clone();
@@ -288,80 +444,28 @@ pub fn board(ctx: &Ctx, _request: &Request) -> Res<Map<String, Value>> {
         let stop = stop.clone();
         std::thread::spawn(move || supervisor.run(&WallTicks::new(), &stop))
     };
-    let look = Look {
-        color: crate::paint::color_on(&ctx.env, true),
-        ascii: crate::paint::ascii(&ctx.env),
-    };
-    let keys = Keymap::default();
     let ticks = WallTicks::new();
-    // The mode to draw in (Windows: VT output on), restored after each attach; the starting mode at the end.
-    let start = term::mode();
-    let mode = term::drawing(&start);
-    let board = Board {
-        shared: &shared,
-        hc: &hc,
-        attach_env: &attach_env,
-        look,
-        keys: &keys,
-        ctx,
-        ticks: &ticks,
-        mode: &mode,
-    };
-    let result = run(&board);
-    start.restore();
-    stop.store(true, Ordering::SeqCst);
-    // The supervisor's turn waits at most a second, then cancels its feed (guard and feed gone, reader joined).
-    let _ = thread.join();
-    let mut data = Map::new();
-    let s = lock(&shared);
-    data.insert("subscriptions".into(), s.subscriptions.into());
-    if let Some(core) = &s.core {
-        data.insert("core".into(), core.clone().into());
-    }
-    // A changed core id is shown on screen and kept here (spec A decision 1).
-    let changes: Vec<Value> = s
-        .core_changes
-        .iter()
-        .map(|(old, new)| serde_json::json!({"from": old, "to": new}))
-        .collect();
-    if !changes.is_empty() {
-        data.insert("coreChanges".into(), changes.into());
-    }
-    drop(s);
-    result.map(|()| data)
-}
-
-/// What the key loop and the attach share for the board's whole run.
-struct Board<'a> {
-    shared: &'a Arc<Mutex<Shared>>,
-    hc: &'a Path,
-    attach_env: &'a [(std::ffi::OsString, std::ffi::OsString)],
-    look: Look,
-    keys: &'a Keymap,
-    ctx: &'a Ctx,
-    ticks: &'a WallTicks,
-    mode: &'a term::Mode,
-}
-
-fn run(board: &Board) -> Res<()> {
-    let Board {
-        shared,
-        look,
-        keys,
-        ctx,
-        ticks,
-        ..
-    } = *board;
-    let mut input = input::open(&ctx.env);
     out(ENTER);
     let mut decoder = Decoder::new(keys.clone());
-    let mut cursor = Cursor::default();
+    let mut cursor = Cursor::at(resume.select.clone());
     let mut help = false;
-    let mut notice: Option<String> = None;
-    let result = loop {
+    let mut notice = resume.notice.clone();
+    // What the last board saw, applied once this board's first snapshot shows the same core.
+    let mut carried = Some(resume.clone());
+    let ended = loop {
         // Draw.
         {
-            let mut s = lock(shared);
+            let mut s = lock(&shared);
+            if s.model.live()
+                && let Some(r) = carried.take()
+                && r.core.is_some()
+                && s.core == r.core
+            {
+                s.model.seed_seen(&r.seen);
+                if let Some(back) = &r.back {
+                    s.model.mark_seen(back);
+                }
+            }
             let bell = ui::bells(s.model.take_alerts().len());
             if let Some((old, new)) = s.core_changed.take() {
                 let changed = format!(
@@ -369,7 +473,6 @@ fn run(board: &Board) -> Res<()> {
                     old.chars().take(8).collect::<String>(),
                     new.chars().take(8).collect::<String>()
                 );
-                // Beside what the notice already says (an outage while away), never in its place.
                 notice = Some(match notice.take() {
                     Some(said) => format!("{said} \u{b7} {changed}"),
                     None => changed,
@@ -391,18 +494,18 @@ fn run(board: &Board) -> Res<()> {
             };
             let lines = ui::lines(&view, size, look, keys);
             drop(s);
-            out(&format!("{}{}", bell, ui::frame(&lines)));
+            out(&format!("{bell}{}", ui::frame(&lines)));
         }
         // One wait for keys.
         let reads = match input.wait(&SystemClock, Duration::from_millis(200)) {
             Waited::Bytes(bytes) => decoder.push(&bytes, std::time::SystemTime::now()),
             Waited::Timeout => decoder.idle(),
-            Waited::Closed => break Ok(()),
+            Waited::Closed => break Ended::Quit,
         };
-        let mut attach = None;
+        let mut take = None;
         let mut quit = false;
         for read in reads {
-            let s = lock(shared);
+            let s = lock(&shared);
             let rows = s.model.rows();
             let cmd = ui::on_key(read.event, &mut cursor, &rows, s.connected);
             drop(rows);
@@ -419,70 +522,101 @@ fn run(board: &Board) -> Res<()> {
                 }
                 Cmd::Refused(why) => {
                     notice = Some(why.to_string());
-                    // As for an accepted one: what came after the key in this read is dropped, a sequence the
-                    // decoder holds (a lone Esc) and anything still waiting in the terminal too.
+                    // What came after the key in this read is dropped, a sequence the decoder holds (a lone Esc)
+                    // and anything still waiting in the terminal too.
                     decoder = Decoder::new(keys.clone());
                     term::flush();
                     break;
                 }
                 Cmd::Attach { address, observe } => {
-                    // The keys after it in this read belong to the agent, never to the board: dropped. The core
-                    // the row was on is kept, and checked again just before the takeover.
-                    attach = Some((address, observe, lock(shared).core.clone()));
+                    // The keys after it are the agent's or nobody's: the board reads no more.
+                    take = Some((address, observe));
                     break;
                 }
             }
         }
         if quit {
-            break Ok(());
+            break Ended::Quit;
         }
-        if let Some((address, observe, core)) = attach {
-            decoder = Decoder::new(keys.clone());
-            match attach_one(board, &address, observe, core, input) {
-                Ok((back, said)) => {
-                    input = back;
-                    notice = said;
-                }
-                Err(e) => break Err(e),
-            }
+        if let Some((address, observe)) = take {
+            let s = lock(&shared);
+            let resume = Resume {
+                select: Some(address.clone()),
+                seen: s.model.seen_list(),
+                back: None,
+                core: s.core.clone(),
+                notice: None,
+            };
+            drop(s);
+            break Ended::Take {
+                address,
+                observe,
+                resume,
+            };
         }
     };
-    out(LEAVE);
-    result
-}
-
-/// One attach, the board's terminal handed over and taken back (decision 6).
-fn attach_one(
-    board: &Board,
-    address: &str,
-    observe: bool,
-    core: Option<String>,
-    input: Box<dyn input::Input>,
-) -> Res<(Box<dyn input::Input>, Option<String>)> {
-    let Board {
-        shared,
-        hc,
-        attach_env,
-        ctx,
-        ticks,
-        mode,
-        ..
-    } = *board;
-    // Still the core the row was chosen on, still live, the row still listed: else nothing is attached. (`hc attach`
-    // names a terminal by address only, so a core replaced between this check and its start is a residual.)
-    {
-        let s = lock(shared);
-        if let Err(why) = attach_check(&s, address, core.as_deref()) {
-            return Ok((input, Some(why.to_string())));
-        }
-    }
-    let since = ticks.now_ms();
-    lock(shared).watching_since = Some(since);
-    // What was typed after the key, before the attach takes the terminal, is nobody's.
-    term::flush();
-    // Raw mode and mouse reports off, the board's signal handlers put back.
+    // Everything ends before anything else runs: the feed (guard and `hc events` gone, reader joined), the keys,
+    // the screen, the mode.
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
     drop(input);
     out(LEAVE);
+    let _ = drawing;
+    start.restore();
+    term::flush();
+    let mut data = Map::new();
+    let s = lock(&shared);
+    data.insert("subscriptions".into(), s.subscriptions.into());
+    if let Some(core) = &s.core {
+        data.insert("core".into(), core.clone().into());
+    }
+    // A changed core id is shown on screen and kept here (spec A decision 1).
+    let changes: Vec<Value> = s
+        .core_changes
+        .iter()
+        .map(|(old, new)| serde_json::json!({"from": old, "to": new}))
+        .collect();
+    if !changes.is_empty() {
+        data.insert("coreChanges".into(), changes.into());
+    }
+    Ok((ended, data))
+}
+
+/// Whether `take` may attach `address`: the core still the one the row was chosen on, the terminal still live.
+fn take_check(status: Option<&str>, get: Option<&str>, core: &str) -> Result<(), &'static str> {
+    if core.is_empty() || status.and_then(core_id).as_deref() != Some(core) {
+        return Err("the core changed: choose again");
+    }
+    let live = get
+        .and_then(|g| serde_json::from_str::<Value>(g.trim()).ok())
+        .is_some_and(|v| v["state"] == "live");
+    if !live {
+        return Err("that agent is gone");
+    }
+    Ok(())
+}
+
+/// The takeover itself, in a process with no board in it: the check, `hc attach`, the terminal put back as it was
+/// found. What the next board carries.
+fn take_once(hc: &Path, env: &OsEnv, address: &str, observe: bool, mut resume: Resume) -> Resume {
+    let ok = |out: std::io::Result<spawn::Out>| out.ok().filter(|o| o.code == 0).map(|o| o.stdout);
+    let status = ok(spawn::captured_env(
+        hc,
+        &["server", "status", "--json"],
+        CALL,
+        env,
+    ));
+    let get = ok(spawn::captured_env(
+        hc,
+        &["get", address, "--json"],
+        CALL,
+        env,
+    ));
+    let core = resume.core.clone().unwrap_or_default();
+    if let Err(why) = take_check(status.as_deref(), get.as_deref(), &core) {
+        resume.notice = Some(why.to_string());
+        return resume;
+    }
     let mut args = vec![
         "attach".to_string(),
         address.to_string(),
@@ -492,99 +626,97 @@ fn attach_one(
     if observe {
         args.push("--observe".into());
     }
-    // Interrupts stay ignored until the terminal is the board's again: one at the handback would end the board in
-    // the attach's mode.
-    let quiet = term::quiet();
-    let code = spawn::attached_exact(hc, &args, attach_env);
-    // Whatever was typed into the attach and not read (keys at ctrl+\) is nobody's either.
-    term::flush();
-    // The board's drawing mode, whatever the attach left (one killed in raw mode leaves raw mode), so the board's
-    // setup saves the right mode to restore when it ends.
-    mode.restore();
-    drop(quiet);
-    let input = input::open(&ctx.env);
-    out(ENTER);
-    let now = ticks.now_ms();
-    let mut s = lock(shared);
-    if seen_after(&code, core.as_deref(), s.core.as_deref()) {
-        s.model.mark_seen(address);
+    let mode = term::mode();
+    let code = {
+        // Interrupts reach the attach (raw, as keys), never this process, until the terminal is put back.
+        let _quiet = term::quiet();
+        let code = spawn::attached_exact(hc, &args, env);
+        out(RESET);
+        mode.restore();
+        term::flush();
+        code
+    };
+    match code {
+        Ok(0) => resume.back = Some(address.to_string()),
+        Ok(n) => {
+            resume.back = Some(address.to_string());
+            resume.notice = Some(format!("the attach ended with {n}"));
+        }
+        Err(_) => resume.notice = Some("the attach did not start".to_string()),
     }
-    let mut said = s
-        .lost_secs(since, now)
-        .map(|secs| format!("feed lost {secs} s while you were away"));
-    s.watching_since = None;
-    if !matches!(code, Ok(0)) && said.is_none() {
-        said = Some(match code {
-            Ok(n) => format!("the attach ended with {n}"),
-            Err(_) => "the attach did not start".to_string(),
-        });
-    }
-    Ok((input, said))
+    resume
 }
 
-/// Whether a takeover of `address` chosen on `core` may start now.
-fn attach_check(s: &Shared, address: &str, core: Option<&str>) -> Result<(), &'static str> {
-    if !s.connected {
-        return Err("the feed is down: wait until it is back");
+/// `mux-agent take <address> <observe 0|1> <core> -- <board values>`: hidden; the takeover, then a board again
+/// (Unix: exec). `None` for anything else.
+#[cfg(unix)]
+pub fn take_main(args: &[String]) -> Option<i32> {
+    let [verb, address, observe, core, dash, rest @ ..] = args else {
+        return None;
+    };
+    if verb != "take" || dash != "--" {
+        return None;
     }
-    if core.is_none() || s.core.as_deref() != core {
-        return Err("the core changed: choose again");
-    }
-    if !s.model.rows().iter().any(|(_, t)| t.address == address) {
-        return Err("that agent is gone");
-    }
-    Ok(())
+    let env = hcenv::default_env_os(std::env::vars_os());
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let found = crate::hc::INSTALL_NAMES
+        .iter()
+        .find_map(|name| crate::mux::find_on_path(name, &path));
+    let exe = std::env::current_exe().ok()?;
+    let mut resume = parse_resume(rest);
+    resume.core = Some(core.clone());
+    let resume = match found {
+        Some(hc) => take_once(&hc, &env, address, observe == "1", resume),
+        None => Resume {
+            notice: Some("hc is not on PATH".into()),
+            ..resume
+        },
+    };
+    let mut board = vec!["board".to_string()];
+    board.extend(resume.to_args());
+    let _ = spawn::replace(&exe, &board);
+    eprintln!("mux-agent: the board could not start again");
+    Some(1)
 }
 
-/// Whether coming back from an attach counts as having seen the row: only when the attach ran, on the core the
-/// row was on.
-fn seen_after(code: &std::io::Result<i32>, before: Option<&str>, after: Option<&str>) -> bool {
-    code.is_ok() && before.is_some() && before == after
+/// The board values `take` was given, back as a `Resume`.
+#[cfg(unix)]
+fn parse_resume(rest: &[String]) -> Resume {
+    let mut resume = Resume::default();
+    let mut it = rest.iter();
+    while let (Some(name), Some(value)) = (it.next(), it.next()) {
+        match name.as_str() {
+            "-Select" => resume.select = Some(value.clone()),
+            "-Seen" => {
+                resume.seen = value
+                    .split(',')
+                    .filter_map(|p| {
+                        let (a, t) = p.split_once('=')?;
+                        Some((a.to_string(), t.parse().ok()?))
+                    })
+                    .collect()
+            }
+            "-Back" => resume.back = Some(value.clone()),
+            "-Core" => resume.core = Some(value.clone()),
+            "-Notice" => resume.notice = Some(value.clone()),
+            _ => {}
+        }
+    }
+    resume
+}
+
+#[cfg(windows)]
+pub fn take_main(_: &[String]) -> Option<i32> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_takeover_starts_only_on_the_core_and_row_that_were_chosen() {
-        let mut s = Shared {
-            connected: true,
-            core: Some("a".into()),
-            ..Shared::default()
-        };
-        s.model.apply_line(
-            r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","state":"live","status":{"app":"claude","state":"working"},"turn":0,"labels":{}}]}"#,
-            0,
-        );
-        assert_eq!(attach_check(&s, "t1", Some("a")), Ok(()));
-        assert!(
-            attach_check(&s, "t1", Some("b")).is_err(),
-            "core b's t1 is another agent"
-        );
-        assert!(attach_check(&s, "t1", None).is_err());
-        assert!(attach_check(&s, "t2", Some("a")).is_err(), "gone");
-        s.connected = false;
-        assert!(attach_check(&s, "t1", Some("a")).is_err(), "down");
-    }
-
-    #[test]
-    fn a_row_is_seen_only_after_an_attach_that_ran_on_the_same_core() {
-        let ran: std::io::Result<i32> = Ok(0);
-        let killed: std::io::Result<i32> = Ok(137);
-        let failed: std::io::Result<i32> = Err(std::io::ErrorKind::NotFound.into());
-        assert!(seen_after(&ran, Some("a"), Some("a")));
-        assert!(
-            seen_after(&killed, Some("a"), Some("a")),
-            "it ran, and the person was there"
-        );
-        assert!(!seen_after(&failed, Some("a"), Some("a")), "never shown");
-        assert!(
-            !seen_after(&ran, Some("a"), Some("b")),
-            "another core's terminal now"
-        );
-        assert!(!seen_after(&ran, None, None));
-    }
 
     #[test]
     fn the_core_id_comes_from_server_status() {
@@ -603,5 +735,61 @@ mod tests {
         assert_eq!(guard_main(&s(&["feed-guard"])), None);
         assert_eq!(guard_main(&s(&["feed-guard", "hc", "events"])), None);
         assert_eq!(guard_main(&s(&["board"])), None);
+    }
+
+    #[test]
+    fn take_attaches_only_on_the_chosen_core_and_a_live_terminal() {
+        let a = r#"{"core":{"id":"a"}}"#;
+        let b = r#"{"core":{"id":"b"}}"#;
+        let live = r#"{"address":"t1","state":"live"}"#;
+        let gone = r#"{"address":"t1","state":"finished"}"#;
+        assert_eq!(take_check(Some(a), Some(live), "a"), Ok(()));
+        assert_eq!(
+            take_check(Some(b), Some(live), "a"),
+            Err("the core changed: choose again")
+        );
+        assert_eq!(
+            take_check(None, Some(live), "a"),
+            Err("the core changed: choose again")
+        );
+        assert_eq!(
+            take_check(Some(a), Some(live), ""),
+            Err("the core changed: choose again")
+        );
+        assert_eq!(
+            take_check(Some(a), Some(gone), "a"),
+            Err("that agent is gone")
+        );
+        assert_eq!(take_check(Some(a), None, "a"), Err("that agent is gone"));
+    }
+
+    #[test]
+    fn what_a_board_carries_survives_the_exec_boundary() {
+        let resume = Resume {
+            select: Some("t1".into()),
+            seen: vec![("t1".into(), 3), ("t4".into(), 1)],
+            back: Some("t1".into()),
+            core: Some("abc".into()),
+            notice: Some("the attach ended with 137".into()),
+        };
+        let args = resume.to_args();
+        assert_eq!(
+            args,
+            [
+                "-Select",
+                "t1",
+                "-Seen",
+                "t1=3,t4=1",
+                "-Back",
+                "t1",
+                "-Core",
+                "abc",
+                "-Notice",
+                "the attach ended with 137"
+            ]
+        );
+        #[cfg(unix)]
+        assert_eq!(parse_resume(&args), resume);
+        assert_eq!(Resume::default().to_args(), Vec::<String>::new());
     }
 }
