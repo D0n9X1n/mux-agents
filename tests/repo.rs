@@ -361,19 +361,68 @@ fn the_feed_joins_its_job_at_creation() {
         .expect("the Windows streamed module");
     let module = &text[start..];
     let end = module.find("\n}\n").expect("its end");
-    let module = &module[..end];
+    // The code alone: comments say nothing about what runs.
+    let code: String = module[..end]
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squashed: String = code.split_whitespace().collect();
+    // The job list set on the attribute list the process is created with, and that list passed to CreateProcessW.
     assert!(
-        module.contains("PROC_THREAD_ATTRIBUTE_JOB_LIST"),
-        "no JOB_LIST attribute"
+        squashed.contains("UpdateProcThreadAttribute(list.0,0,PROC_THREAD_ATTRIBUTE_JOB_LIST"),
+        "the job is not set on the creation's attribute list"
     );
     assert!(
-        module.contains("CreateProcessW("),
-        "not created through CreateProcessW"
+        squashed.contains("info.lpAttributeList=list.0;"),
+        "the attribute list is not the creation's"
     );
     assert!(
-        !module.contains("AssignProcessToJobObject"),
+        squashed.contains("CreateProcessW(") && squashed.contains("EXTENDED_STARTUPINFO_PRESENT"),
+        "not created with the extended startup info"
+    );
+    assert!(
+        !squashed.contains("AssignProcessToJobObject"),
         "assigned after creation"
     );
+}
+
+// Every process `spawn.rs` creates is created while the creation lock is held (`alone()`), so no child inherits pipes
+// another thread has just made for its own child.
+#[test]
+fn every_creation_holds_the_creation_lock() {
+    let text = repo_file("src/spawn.rs");
+    let code = &text[..text
+        .find("#[cfg(test)]\nmod tests {")
+        .expect("the tests module")];
+    let lines: Vec<&str> = code.lines().collect();
+    let mut sites = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let l = line.split("//").next().unwrap_or("");
+        if l.contains(".spawn()") || l.contains("CreateProcessW(") {
+            sites += 1;
+            // Within the same function: back to the nearest `fn` at the site's own nesting or less (a helper
+            // `fn drop` nested inside it does not end the search).
+            let depth = |l: &str| l.len() - l.trim_start().len();
+            let here = depth(lines[at]);
+            let from = (0..at)
+                .rev()
+                .find(|&i| {
+                    let t = lines[i].trim_start();
+                    (t.starts_with("fn ")
+                        || t.starts_with("pub fn ")
+                        || t.starts_with("pub(crate) fn "))
+                        && depth(lines[i]) + 8 <= here
+                })
+                .unwrap_or(0);
+            assert!(
+                lines[from..at].iter().any(|b| b.contains("alone()")),
+                "src/spawn.rs:{}: a process created without the creation lock",
+                at + 1
+            );
+        }
+    }
+    assert!(sites >= 6, "only {sites} creation sites found");
 }
 
 #[test]

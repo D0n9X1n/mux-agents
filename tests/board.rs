@@ -19,7 +19,7 @@ fn fake_hc(dir: &Path) -> String {
     format!(
         r#"#!/bin/sh
 D='{d}'
-env | grep '^HC_' >> "$D/hc-env.log"
+env >> "$D/hc-env.log"
 case "$1" in
   --version) echo "hc 0.1.22" ;;
   server)
@@ -30,6 +30,14 @@ case "$1" in
   events)
     case "$(cat "$D/events-mode" 2>/dev/null)" in
       nosnap) exit 3 ;;
+      dies)
+        # The first feed dies while the owner is attached; later feeds serve.
+        if mkdir "$D/first-feed" 2>/dev/null; then
+          printf '%s\n' '{snap}'
+          while [ ! -e "$D/attached" ]; do sleep 0.1; done
+          exit 0
+        fi
+        printf '%s\n' '{snap}'; exec sleep 600 ;;
       *) printf '%s\n' '{snap}'; exec sleep 600 ;;
     esac ;;
   attach)
@@ -46,6 +54,9 @@ case "$1" in
         : > "$D/detached"
         sleep 1
         stty sane ;;
+      away)
+        : > "$D/attached"
+        sleep 4 ;;
       *)
         stty raw -echo min 0 time 15
         dd bs=256 count=1 2>/dev/null > "$D/attach.got"
@@ -72,7 +83,11 @@ impl Board {
         Board::start_with(events, attach, &[])
     }
 
-    fn start_with(events: &str, attach: &str, extra: &[(&str, &str)]) -> Board {
+    fn start_with(
+        events: &str,
+        attach: &str,
+        extra: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+    ) -> Board {
         let dir = std::env::temp_dir().join(format!(
             "mxb-{}-{}",
             std::process::id(),
@@ -344,9 +359,14 @@ fn no_inherited_hc_variable_reaches_any_hc_call() {
         "",
         "read",
         &[
-            ("HC_SESSION", "inherited"),
-            ("HC_SOCKET", "/nowhere/h.sock"),
-            ("HC_TERMINAL_ID", "t9"),
+            ("HC_SESSION".as_ref(), "inherited".as_ref()),
+            ("HC_SOCKET".as_ref(), "/nowhere/h.sock".as_ref()),
+            ("HC_TERMINAL_ID".as_ref(), "t9".as_ref()),
+            // A name that is not UTF-8: matched by its bytes, so the takeover does not get it either.
+            (
+                std::os::unix::ffi::OsStrExt::from_bytes(b"HC_\xff"),
+                "odd".as_ref(),
+            ),
         ],
     );
     b.type_(b"\r");
@@ -354,8 +374,38 @@ fn no_inherited_hc_variable_reaches_any_hc_call() {
     b.back(1);
     b.quit();
     // Every call (`--version`, start, status, events, attach) logged its HC_* variables: none.
-    let log = std::fs::read_to_string(b.dir.join("hc-env.log")).unwrap_or_default();
-    assert_eq!(log, "", "an inherited HC_* reached hc");
+    // Every call (`--version`, start, status, events, attach) logged its whole environment: no line starts HC_,
+    // read as bytes (a name that is not UTF-8 included).
+    let log = std::fs::read(b.dir.join("hc-env.log")).unwrap();
+    let leaked: Vec<String> = log
+        .split(|&c| c == b'\n')
+        .filter(|l| l.starts_with(b"HC_"))
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "an inherited HC_* reached hc: {leaked:?}"
+    );
+}
+
+#[test]
+fn a_lone_esc_after_a_refused_enter_does_not_quit() {
+    let mut b = Board::start("nosnap", "read");
+    b.wait_for("down", |b| b.screen().contains("feed down"));
+    // One read: Enter (refused) then a lone Esc, which the decoder would hold and later read as quit.
+    b.type_(b"\r\x1b");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(b.running(), "the Esc after a refused Enter quit the board");
+    b.quit();
+}
+
+#[test]
+fn the_feed_lost_while_away_is_shown_on_return() {
+    let mut b = Board::start("dies", "away");
+    b.type_(b"\r");
+    b.wait_for("the attach", |b| b.attaches() == 1);
+    b.wait_for("the notice", |b| b.screen().contains("feed lost"));
+    b.quit();
 }
 
 #[test]

@@ -76,9 +76,8 @@ pub struct Outage {
     pub to: Option<u64>,
 }
 
-/// Outages kept: a day of them, at most this many.
-const OUTAGES: usize = 4096;
-const OUTAGE_DAY_MS: u64 = 24 * 3600 * 1000;
+/// Outages kept between attaches.
+const OUTAGES: usize = 64;
 
 /// What the board reads, under one lock.
 #[derive(Debug, Default)]
@@ -95,6 +94,8 @@ pub struct Shared {
     pub subscriptions: u32,
     /// Why the feed is down, for the header.
     pub reason: Option<String>,
+    /// While the owner is attached: when that began. No outage after it is dropped until the board has counted it.
+    pub watching_since: Option<u64>,
 }
 
 impl Shared {
@@ -113,19 +114,18 @@ impl Shared {
     fn down(&mut self, at: u64, reason: &str) {
         self.connected = false;
         self.reason = Some(reason.to_string());
-        match self.outages.last_mut() {
-            Some(o) if o.to.is_none() => {}
-            // Back up for under two retries: the same outage, reopened, so a flapping feed is one entry.
-            Some(o) if o.to.is_some_and(|to| at <= to + 2 * RETRY_MS) => o.to = None,
-            _ => self.outages.push(Outage { from: at, to: None }),
+        // Each outage as it was: from its start to its end, the time up in between never counted.
+        if self.outages.last().is_none_or(|o| o.to.is_some()) {
+            self.outages.push(Outage { from: at, to: None });
         }
-        // Kept a day, so any attach the board asks about is counted whole; past that, or past `OUTAGES` entries,
-        // the oldest closed ones go.
-        let keep_after = at.saturating_sub(OUTAGE_DAY_MS);
-        self.outages
-            .retain(|o| o.to.is_none_or(|to| to >= keep_after));
-        while self.outages.len() > OUTAGES {
-            self.outages.remove(0);
+        // Only what no question can need goes: outages that ended before the current attach began (or, between
+        // attaches, all but the newest `OUTAGES`).
+        match self.watching_since {
+            Some(since) => self.outages.retain(|o| o.to.is_none_or(|to| to >= since)),
+            None => {
+                let extra = self.outages.len().saturating_sub(OUTAGES);
+                self.outages.drain(..extra);
+            }
         }
     }
 
@@ -723,25 +723,33 @@ mod tests {
 
     #[test]
     fn a_flapping_feed_is_counted_whole_within_an_attach() {
+        // Between attaches a long flapping feed keeps only its newest outages.
         let mut s = Shared::default();
-        // 200 one-second outages, five seconds apart: far more than any small cap.
         for i in 0..200u64 {
             s.down(i * 5000, "x");
             s.up(i * 5000 + 1000);
         }
-        assert_eq!(s.lost_secs(0, 1_000_000), Some(200));
-        // Back within two retries: one outage, reopened.
+        assert!(s.outages.len() <= 64);
+        // While attached: every one of them is kept until the board counts them.
+        let mut s = Shared {
+            watching_since: Some(0),
+            ..Shared::default()
+        };
+        for i in 0..20_000u64 {
+            s.down(i * 5000, "x");
+            s.up(i * 5000 + 1000);
+        }
+        assert_eq!(s.lost_secs(0, 100_000_000), Some(20_000));
+        // Back after 1.5 s up: two outages, the time up between them not counted.
         let mut s = Shared::default();
         s.down(0, "x");
         s.up(1000);
         s.down(2500, "x");
         s.up(3000);
         assert_eq!(
-            s.outages,
-            [Outage {
-                from: 0,
-                to: Some(3000)
-            }]
+            s.lost_secs(0, 10_000),
+            Some(2),
+            "1.5 s of loss, rounded up, never 3"
         );
     }
 
