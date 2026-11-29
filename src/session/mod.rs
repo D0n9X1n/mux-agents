@@ -1,0 +1,217 @@
+//! Sessions: one isolated hc core each, under a name (spec B decision 1, the plan's R1). This holds the registry:
+//! `<state root>/sessions/<name>.json`, the name rules, the core name picked for a new session, and the lock keys.
+//! Nothing here starts a process or calls hc.
+
+pub mod hcenv;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::error::{Refusal, Res};
+use crate::state::fs;
+
+/// The user's own core: never created or deleted here.
+pub const DEFAULT: &str = "default";
+/// The lock every registration and every core pick takes.
+pub const REGISTRY_LOCK: &str = "sessions";
+
+/// Windows device names: a file named so is the device, on any drive and with any extension.
+const DEVICES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A session name: `a-z`, `0-9` and `-`, 1 to 24 characters, not starting with `-` (a flag to the multiplexer),
+/// not `default` (the user's own core) and not a Windows device name.
+pub fn check_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 24 {
+        return Err("a session name is 1 to 24 characters");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("a session name has only a-z, 0-9 and -");
+    }
+    if name.starts_with('-') {
+        return Err("a session name does not start with -");
+    }
+    if name == DEFAULT {
+        return Err("default is the user's own core");
+    }
+    if DEVICES.contains(&name) {
+        return Err("that name is a Windows device");
+    }
+    Ok(())
+}
+
+/// The op lock of one session: finding or creating it, and every board write to it.
+pub fn op_lock(name: &str) -> String {
+    format!("session-{name}")
+}
+
+/// One registered session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    pub name: String,
+    /// The core's `HC_SESSION` (`sw-<8 hex>`); none for `default`.
+    pub core: Option<String>,
+    /// What `server status` reported when the session was made: the core is this one only while it still does.
+    pub core_id: String,
+    pub created_ms: u64,
+    /// The multiplexer server's socket and pid, and the session's id on it.
+    pub mux_socket: Option<String>,
+    pub mux_pid: Option<u32>,
+    pub mux_session: Option<String>,
+    /// The board's own pane and its program's pid.
+    pub ui_pane: Option<String>,
+    pub ui_pid: Option<u32>,
+    /// `default` only: the `HC_SOCKET` the user exported when it was first opened.
+    pub hc_socket: Option<String>,
+}
+
+impl Session {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "core": self.core,
+            "coreId": self.core_id,
+            "createdMs": self.created_ms,
+            "muxSocket": self.mux_socket,
+            "muxPid": self.mux_pid,
+            "muxSession": self.mux_session,
+            "uiPane": self.ui_pane,
+            "uiPid": self.ui_pid,
+            "hcSocket": self.hc_socket,
+        })
+    }
+
+    /// A record as written, or None when it is not one (a required field missing or of the wrong kind, a core name
+    /// that is not `sw-<8 hex>`).
+    pub fn from_json(v: &Value) -> Option<Session> {
+        let text = |k: &str| match v.get(k) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.clone())),
+            Some(_) => None,
+        };
+        let pid = |k: &str| match v.get(k) {
+            None | Some(Value::Null) => Some(None),
+            Some(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some),
+        };
+        let name = v.get("name")?.as_str()?.to_string();
+        let core = text("core")?;
+        if core.as_deref().is_some_and(|c| !is_core_name(c)) {
+            return None;
+        }
+        Some(Session {
+            name,
+            core,
+            core_id: v.get("coreId")?.as_str()?.to_string(),
+            created_ms: v.get("createdMs")?.as_u64()?,
+            mux_socket: text("muxSocket")?,
+            mux_pid: pid("muxPid")?,
+            mux_session: text("muxSession")?,
+            ui_pane: text("uiPane")?,
+            ui_pid: pid("uiPid")?,
+            hc_socket: text("hcSocket")?,
+        })
+    }
+}
+
+/// `sw-` and 8 lowercase hex: a core this registry made.
+pub fn is_core_name(core: &str) -> bool {
+    core.strip_prefix("sw-").is_some_and(|h| {
+        h.len() == 8
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The registry folder under a state root.
+pub fn dir(root: &Path) -> PathBuf {
+    root.join("sessions")
+}
+
+/// The record of `name` (a checked name or `default`).
+pub fn path(root: &Path, name: &str) -> PathBuf {
+    dir(root).join(format!("{name}.json"))
+}
+
+fn unreadable(name: &str) -> Refusal {
+    Refusal::internal(&format!("the record of session {name} is not readable"))
+}
+
+/// The record of `name`, if registered. A record that is not one, or names another session, is an error, never
+/// read as absent.
+pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
+    let Some(v) = fs::read_json(&path(root, name))? else {
+        return Ok(None);
+    };
+    match Session::from_json(&v) {
+        Some(s) if s.name == name => Ok(Some(s)),
+        _ => Err(unreadable(name)),
+    }
+}
+
+/// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
+/// makes it.
+pub fn claim(root: &Path, session: &Session) -> Res<bool> {
+    let sessions = dir(root);
+    #[cfg(unix)]
+    crate::state::private_unix::private_dirs(root, &[&sessions])?;
+    #[cfg(windows)]
+    crate::state::private_windows::private_dirs(&[&sessions])?;
+    fs::claim_json(&path(root, &session.name), &session.to_json())
+}
+
+/// Replaces a registered record (the caller holds the session's op lock).
+pub fn update(root: &Path, session: &Session) -> Res<()> {
+    fs::write_json_durable(&path(root, &session.name), &session.to_json())
+}
+
+/// Every registered session, by name. One record that is not readable is an error: a pick that skipped it could
+/// reuse its core.
+pub fn list(root: &Path) -> Res<Vec<Session>> {
+    let entries = match std::fs::read_dir(dir(root)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let file = entry?.file_name();
+        let Some(file) = file.to_str() else { continue };
+        // Only finished records: a claim's temporary file is `<name>.json.<hex>.tmp`.
+        if let Some(name) = file.strip_suffix(".json")
+            && (name == DEFAULT || check_name(name).is_ok())
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(s) = read(root, &name)? {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// A core name for a new session: `sw-` and the first 8 hex of each candidate, the first that no registration
+/// uses and `free` accepts (no hc state folder, no socket or pipe). None when every candidate is taken.
+pub fn pick_core(
+    registered: &[Session],
+    candidates: impl IntoIterator<Item = String>,
+    free: impl Fn(&str) -> bool,
+) -> Option<String> {
+    candidates
+        .into_iter()
+        .filter_map(|hex| hex.get(..8).map(|h| format!("sw-{h}")))
+        .filter(|c| is_core_name(c))
+        .find(|c| !registered.iter().any(|s| s.core.as_deref() == Some(c)) && free(c))
+}
+
+#[cfg(test)]
+mod tests;
