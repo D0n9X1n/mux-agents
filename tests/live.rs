@@ -5352,6 +5352,259 @@ hc {}:
         }
     }
 
+    /// A second private core beside the server's own: its fixture dir and core, and the `HC_SESSION` / `HC_SOCKET`
+    /// a caller sets to reach it. It lives in a `TwoCores` with the server, which drops the server (its views and bar,
+    /// which attach to this core) first, so no pane of the server outlives this core's teardown, a failing test too.
+    struct OtherCore {
+        core: support::private_core::PrivateCore,
+        dir: Dir,
+        session: String,
+        socket: String,
+    }
+
+    impl OtherCore {
+        fn start(live: &Live) -> OtherCore {
+            let dir = Dir::new();
+            let mut path = std::ffi::OsString::from(live.dir.join("bin"));
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(":");
+                path.push(rest);
+            }
+            let mut core = support::private_core::PrivateCore::new(
+                support::private_core::PrivateCore::installed(),
+                dir.path(),
+                &path,
+            );
+            core.start();
+            let var = |k: &str| {
+                let (_, v) = core.env.iter().find(|(n, _)| *n == k).unwrap();
+                v.to_str().unwrap().to_string()
+            };
+            let (session, socket) = (var("HC_SESSION"), var("HC_SOCKET"));
+            OtherCore {
+                core,
+                dir,
+                session,
+                socket,
+            }
+        }
+
+        /// The live terminals this core runs.
+        fn terminals(&self) -> Vec<String> {
+            let ls =
+                support::private_core::run(self.core.command(&["ls", "--json"]), self.dir.path())
+                    .unwrap();
+            ls["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| s(&t["address"]).to_string())
+                .collect()
+        }
+    }
+
+    /// A test's server and its second core, dropped in that order, on success and on a failed assertion alike.
+    struct TwoCores {
+        live: Option<Live>,
+        b: Option<OtherCore>,
+    }
+
+    impl TwoCores {
+        fn human(mux: Mux) -> Option<TwoCores> {
+            let live = Live::human(mux)?;
+            let b = OtherCore::start(&live);
+            Some(TwoCores {
+                live: Some(live),
+                b: Some(b),
+            })
+        }
+
+        fn parts(&mut self) -> (&mut Live, &OtherCore) {
+            (self.live.as_mut().unwrap(), self.b.as_ref().unwrap())
+        }
+    }
+
+    impl Drop for TwoCores {
+        fn drop(&mut self) {
+            drop(self.live.take());
+            drop(self.b.take());
+        }
+    }
+
+    /// mux-agent from the root pane's shell with this test's state root and `core`'s `HC_SESSION` / `HC_SOCKET`: a
+    /// caller on another core than the one the server's session environment names.
+    fn run_on(live: &mut Live, core: &OtherCore, args: &[&str]) -> (i32, Value) {
+        let state = live.state_text();
+        live.server.run(
+            args,
+            &[
+                ("MUX_AGENTS_STATE", state.as_str()),
+                ("HC_SESSION", core.session.as_str()),
+                ("HC_SOCKET", core.socket.as_str()),
+            ],
+        )
+    }
+
+    // A caller whose HC_SESSION/HC_SOCKET name another core than the server's session environment: the member, its
+    // view and the side bar all run on the caller's core, so the view stays attached, the bar counts the member and
+    // `focus` answers. The server's own core runs nothing.
+    fn views_and_bar_follow_the_callers_core(mux: Mux) {
+        let Some(mut two) = TwoCores::human(mux) else {
+            return;
+        };
+        let (live, b) = two.parts();
+        // The server's core runs a terminal of its own at the address the member will get on the caller's core, so
+        // a view that asked the wrong core would attach to it instead of failing.
+        let decoy = core(
+            live,
+            &[
+                "run",
+                "--bg",
+                "--json",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo DECOY-ON-A; exec sleep 600",
+            ],
+        );
+        let args = live.spawn_args("claude", "w1", &[]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, w) = run_on(live, b, &args);
+        assert_eq!(
+            (code, &w["view"], &w["viewError"]),
+            (0, &json!("attached"), &Value::Null),
+            "{mux:?} {w}"
+        );
+        let address = s(&w["hcAddress"]).to_string();
+        assert_eq!(
+            address,
+            s(&decoy["address"]),
+            "{mux:?}: one address on both cores"
+        );
+        assert_eq!(
+            b.terminals(),
+            [address.as_str()],
+            "{mux:?}: the member runs on the caller's core"
+        );
+        let pane = s(&w["pane"]).to_string();
+        let bar = s(&w["sidebar"]).to_string();
+        live.server
+            .wait("the view attached and the bar counting w1", || {
+                let shown = live.call(&["capture-pane", "-p", "-t", &pane]);
+                assert!(
+                    !shown.contains("DECOY-ON-A"),
+                    "{mux:?}: the view shows the server's core"
+                );
+                let view = live.field(&pane, "#{pane_dead}|#{pane_current_command}");
+                let screen = live.call(&["capture-pane", "-p", "-t", &bar]);
+                let counted = screen.lines().any(|l| {
+                    l.split_whitespace().collect::<Vec<_>>() == ["mux-agents", "1", "working"]
+                });
+                (view.starts_with("0|") && counted).then_some(())
+            });
+        let (code, focused) = run_on(live, b, &["focus", "w1"]);
+        assert_eq!(code, 0, "{mux:?} {focused}");
+        let (code, stopped) = run_on(live, b, &["stop", "w1"]);
+        assert_eq!(
+            (code, &stopped["stopped"]),
+            (0, &json!(true)),
+            "{mux:?} {stopped}"
+        );
+    }
+
+    // `up` from a caller on another core than the server's: the leader and its view run on the caller's core.
+    fn up_follows_the_callers_core(mux: Mux) {
+        let Some(mut two) = TwoCores::human(mux) else {
+            return;
+        };
+        let (live, b) = two.parts();
+        let (code, up) = run_on(live, b, &["up", "-Client", "claude"]);
+        assert_eq!((code, &up["viewError"]), (0, &Value::Null), "{mux:?} {up}");
+        assert!(
+            up["views"].as_array().is_some_and(|v| !v.is_empty()),
+            "{mux:?}: the leader's view is open: {up}"
+        );
+        assert_eq!(
+            b.terminals(),
+            [s(&up["leader"]["hcAddress"])],
+            "{mux:?}: the leader runs on the caller's core"
+        );
+        // `up` again from a caller on the server's core: the team's leader lives on the other core, so it is refused
+        // before anything is started or shown, and the leader keeps running there alone.
+        let (code, again) = live.run(&["up", "-Client", "claude"]);
+        assert_eq!(
+            (code, &again["check"]),
+            (2, &json!("core")),
+            "{mux:?} {again}"
+        );
+        assert_eq!(b.terminals().len(), 1, "{mux:?}");
+        assert!(
+            core(live, &["ls", "--json"])["terminals"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{mux:?}: nothing started on the caller's core"
+        );
+    }
+
+    // A caller on another core than the one its team's members were made on is refused `core` by every verb that
+    // reads the team, and nothing on either core changes. (`up` names its team by folder and client, so from here it
+    // is checked in `up_follows_the_callers_core`, where the team is the one `up` made.)
+    fn a_caller_on_another_core_is_refused(mux: Mux) {
+        let Some(mut two) = TwoCores::human(mux) else {
+            return;
+        };
+        let (live, b) = two.parts();
+        let args = live.spawn_args("claude", "w1", &[]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, w) = run_on(live, b, &args);
+        assert_eq!(code, 0, "{mux:?} {w}");
+        let address = s(&w["hcAddress"]).to_string();
+        let spawn_x = live.spawn_args("claude", "x", &[]);
+        let spawn_x: Vec<&str> = spawn_x.iter().map(String::as_str).collect();
+        let verbs: [&[&str]; 8] = [
+            &["list", "-All"],
+            &["stop", "w1"],
+            &["focus", "w1"],
+            &["send", "w1", "-Body", "hi"],
+            &["peek", "w1"],
+            &["resume", "w1"],
+            &["restore"],
+            &spawn_x,
+        ];
+        for args in verbs {
+            let (code, refused) = live.run(args);
+            assert_eq!(
+                (code, &refused["check"]),
+                (2, &json!("core")),
+                "{mux:?} {args:?}: {refused}"
+            );
+            let message = s(&refused["message"]);
+            assert!(
+                message.contains(&b.session),
+                "{mux:?} {args:?}: names the team's core: {message}"
+            );
+        }
+        assert_eq!(
+            b.terminals(),
+            [address.as_str()],
+            "{mux:?}: the member still runs"
+        );
+        assert!(
+            core(live, &["ls", "--json"])["terminals"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{mux:?}: nothing started on the caller's core"
+        );
+        let (code, stopped) = run_on(live, b, &["stop", "w1"]);
+        assert_eq!(
+            (code, &stopped["stopped"]),
+            (0, &json!(true)),
+            "{mux:?} {stopped}"
+        );
+    }
+
     // One test fn per scenario, each on its own fresh server.
     macro_rules! tests_on {
         ($module:ident, $mux:ident, [$($name:ident),* $(,)?]) => {
@@ -6502,24 +6755,18 @@ hc {}:
                     .unwrap()
                 })
                 .collect();
-            // 6b ambiguity 8 (r6b call 7): both succeed; the later one reconciles the team the first made.
+            // 6b ambiguity 8 (r6b call 7): exactly one creates the team. Each server runs its own private hc core, so
+            // the later one, on another core than the team's, is refused `core` before it starts or shows anything;
+            // with one core it would re-enter the team the index records (reentry-6a Task 9).
             assert_eq!(
-                replies.iter().filter(|r| r["ok"] == true).count(),
-                2,
-                "{mux:?} {replies:?}"
-            );
-            assert_eq!(
-                replies.iter().filter(|r| r["created"] == false).count(),
+                replies.iter().filter(|r| r["created"] == true).count(),
                 1,
-                "{mux:?}: exactly one creates"
+                "{mux:?}: exactly one creates: {replies:?}"
             );
-            // reentry-6a Task 9: the later one re-enters the team the index records.
-            assert!(
-                replies
-                    .iter()
-                    .filter(|r| r["created"] == false)
-                    .all(|r| r["reentered"] == true),
-                "{mux:?} {replies:?}"
+            assert_eq!(
+                replies.iter().filter(|r| r["check"] == "core").count(),
+                1,
+                "{mux:?}: the other core is refused: {replies:?}"
             );
             let t = replies.iter().find(|r| r["ok"] == true).unwrap()["team"]
                 .as_str()
@@ -7097,6 +7344,9 @@ hc {}:
                     a_new_member_reports_before_its_client_json_is_published,
                     worker_is_path_claude_forked_own_tty,
                     state_root_reaches_pane_not_server,
+                    views_and_bar_follow_the_callers_core,
+                    up_follows_the_callers_core,
+                    a_caller_on_another_core_is_refused,
                     list_send_read_name_answer,
                     send_delivers_to_mailbox,
                     read_wait_wakes_on_message,

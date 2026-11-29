@@ -6,7 +6,8 @@
 # Placeholders: <marker> the 32-hex marker, <state> the state root, <cwd> the caller's cwd, <exe> the binary,
 # <id> the new agent's id, <hc> the resolved core binary, <buffer> a read's private buffer (mux-agents-<32 hex>),
 # <root-key> the state root's key (32 random hex stored once in the root's `bar-key`, `sidebar::root_key`).
-# `-e MUX_AGENTS_STATE=<state>` is the Unix pane environment of the sidebar and, since 0.3.0, the view.
+# `-e MUX_AGENTS_STATE=<state>` is the Unix pane environment of the sidebar and, since 0.3.0, the view; the caller's
+# hc core follows it (`-e HC_SESSION= -e HC_SOCKET=`, empty here: this caller names none).
 # A split view first reads the session's member views and the caller's window, then splits at 50% (since 0.3.3).
 # :370 caller probe; :539 tagged-pane list; :1188 gone probe of agent %8 (committed, no notice, not listed).
 # 0.2.2: the tagged-pane list also reads #{pane_dead}, so reap can close a pane remain-on-exit kept.
@@ -28,7 +29,7 @@
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
 # 0.3.0 (views-6f call 5): the launch finds or makes its view under the member lock; it lists the session's panes first, so a pane already attaching the new terminal is adopted, never doubled
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
--N new-window -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t $3: -n hi -e MUX_AGENTS_STATE=<state> -c <cwd> <hc> attach t1
+-N new-window -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t $3: -n hi -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -c <cwd> <hc> attach t1
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 @agent-id <id> ; set-option -p -t %12 @agent-name hi ; set-option -p -t %12 @agent-parent %1 ; set-option -p -t %12 @agent-context brief:human'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'select-pane -T hi -t %12'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 allow-set-title off'
@@ -50,7 +51,7 @@
 -N list-panes -t @7 -F #{pane_pid}|#{pane_dead}|#{pane_id}|#{@mux-agents-bar}
 # 0.2.3 (S1): the window's width sizes the bar (0.2.4: max(30, width * 5 / 100)); a full-height split at the right edge
 -N display-message -p -t @7 #{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @7 -e MUX_AGENTS_STATE=<state> -l 40 <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @7 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -l 40 <exe> watch -Managed <root-key>
 # 0.3.0 (QA): the new pane carries the bar's mark, its own pid, from its split on
 -N if-shell -F -t %13 #{==:#{pane_pid},113} 'set-option -p -t %13 @mux-agents-bar 113'
 -N if-shell -F -t %13 #{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},113}} 'set-option -p -t %13 @agent-role sidebar'
@@ -70,7 +71,7 @@
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
 -N list-panes -t %1 -F #{pane_id}|#{pane_width}|#{pane_height}|#{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}|#{@agent-role}
 -N show-options -qv -t $3 @mux-agents-sidebar
--N split-window -v -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t %1 -l 50% -e MUX_AGENTS_STATE=<state> -c <cwd> <hc> attach t1
+-N split-window -v -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t %1 -l 50% -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -c <cwd> <hc> attach t1
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 @agent-id <id> ; set-option -p -t %12 @agent-name helper ; set-option -p -t %12 @agent-parent %1 ; set-option -p -t %12 @agent-context brief:human'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'select-pane -T helper -t %12'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 allow-set-title off'
@@ -86,7 +87,7 @@
 -N list-panes -t @7 -F #{pane_pid}|#{pane_dead}|#{pane_id}|#{@mux-agents-bar}
 # 0.2.3 (S1): the window's width sizes the bar (0.2.4: max(30, width * 5 / 100)); a full-height split at the right edge
 -N display-message -p -t @7 #{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @7 -e MUX_AGENTS_STATE=<state> -l 40 <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @7 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -l 40 <exe> watch -Managed <root-key>
 # 0.3.0 (QA): the new pane carries the bar's mark, its own pid, from its split on
 -N if-shell -F -t %13 #{==:#{pane_pid},113} 'set-option -p -t %13 @mux-agents-bar 113'
 -N if-shell -F -t %13 #{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},113}} 'set-option -p -t %13 @agent-role sidebar'
@@ -108,7 +109,7 @@
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
 -N list-panes -t %1 -F #{pane_id}|#{pane_width}|#{pane_height}|#{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}|#{@agent-role}
 -N show-options -qv -t $3 @mux-agents-sidebar
--N split-window -h -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t %1 -l 50% -e MUX_AGENTS_STATE=<state> -c <cwd> <hc> attach t1
+-N split-window -h -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t %1 -l 50% -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -c <cwd> <hc> attach t1
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 @agent-id <id> ; set-option -p -t %12 @agent-name hi ; set-option -p -t %12 @agent-parent %1 ; set-option -p -t %12 @agent-context brief:human'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'select-pane -T hi -t %12'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 allow-set-title off'
@@ -122,7 +123,7 @@
 -N show-options -qv -t $3 @mux-agents-placement
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
 -N list-panes -s -t $3 -F <marker>#{pane_id}<marker>#{window_id}<marker>#{pane_pid}<marker>#{pane_dead}<marker>#{pane_start_command}<marker>#{@agent-id}<marker>#{@agent-name}<marker>
--N new-window -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t $3: -n hi -e MUX_AGENTS_STATE=<state> -c <cwd> <hc> attach t1
+-N new-window -d -P -F #{pane_id}|#{window_id}|#{pane_start_command} -t $3: -n hi -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -c <cwd> <hc> attach t1
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'set-option -p -t %12 @agent-id <id> ; set-option -p -t %12 @agent-name hi ; set-option -p -t %12 @agent-parent %1 ; set-option -p -t %12 @agent-context brief:human'
 -N if-shell -F -t %12 '#{==:#{pane_start_command},hc attach t1}' 'kill-pane -t %12'
 -N display-message -p -t %12 #{pane_id}|#{@agent-id}
@@ -134,7 +135,7 @@
 -N list-panes -t @1 -F #{pane_id}|#{&&:#{==:#{@agent-role},sidebar},#{==:#{pane_dead},0}}
 -N list-panes -t @1 -F #{pane_pid}|#{pane_dead}|#{pane_id}|#{@mux-agents-bar}
 -N display-message -p -t @1 #{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -l 40 <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -l 40 <exe> watch -Managed <root-key>
 -N if-shell -F -t %13 #{==:#{pane_pid},113} 'set-option -p -t %13 @mux-agents-bar 113'
 -N if-shell -F -t %13 #{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},113}} 'kill-pane -t %13'
 -N display-message -p -t %13 #{pane_id}|#{pane_pid}
@@ -220,7 +221,7 @@
 -N list-panes -t @1 -F #{pane_pid}|#{pane_dead}|#{pane_id}|#{@mux-agents-bar}
 # 0.2.3 (S1): the window's width, then a full-height split at the right edge (:1578-1579)
 -N display-message -p -t @1 #{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -l 40 <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -l 40 <exe> watch -Managed <root-key>
 # 0.3.0 (QA): the new pane carries the bar's mark, its own pid, from its split on
 -N if-shell -F -t %13 #{==:#{pane_pid},113} 'set-option -p -t %13 @mux-agents-bar 113'
 # :1584
@@ -243,9 +244,9 @@
 # 0.3.0 (QA): before a split, the window's panes with the bar's mark; none here is ours
 -N list-panes -t @1 -F #{pane_pid}|#{pane_dead}|#{pane_id}|#{@mux-agents-bar}
 -N display-message -p -t @1 #{window_width}|#{s/[|\n\r]/x/:@mux-agents-sidebar-min}|#{s/[|\n\r]/x/:@mux-agents-sidebar-percent}
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -l 40 <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= -l 40 <exe> watch -Managed <root-key>
 # :1580
--N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> <exe> watch -Managed <root-key>
+-N split-window -d -f -h -P -F #{pane_id}|#{window_id}|#{pane_pid} -t @1 -e MUX_AGENTS_STATE=<state> -e HC_SESSION= -e HC_SOCKET= <exe> watch -Managed <root-key>
 # 0.3.0 (QA): the new pane carries the bar's mark, its own pid, from its split on
 -N if-shell -F -t %13 #{==:#{pane_pid},113} 'set-option -p -t %13 @mux-agents-bar 113'
 -N if-shell -F -t %13 #{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},113}} 'set-option -p -t %13 @agent-role sidebar'

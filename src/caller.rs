@@ -151,6 +151,8 @@ pub fn resolve_person(ctx: &Ctx) -> Res<Caller> {
 fn resolve_as(ctx: &Ctx, tree: bool) -> Res<Caller> {
     let mut c = unadmitted(ctx, tree)?;
     crate::agents::scope::admit(ctx, &mut c)?;
+    // Before any verb calls hc: a person or unproven agent must name the core its team is bound to.
+    crate::hc_core::guard(ctx, &c, &crate::agents::scope::state(&c))?;
     Ok(c)
 }
 

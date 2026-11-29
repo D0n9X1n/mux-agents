@@ -218,7 +218,7 @@ fn ensure_locked(ctx: &Ctx, caller: &Caller, window: &str) -> Res<Bar> {
         // the view itself.
         let _ = native(ctx, &["set-option", "-w", "-t", window, VIEWED, "1"], true);
         migrate(ctx, &caller.session)?;
-        let (pane, _, opened) = find_or_open(ctx, window)?;
+        let (pane, _, opened) = find_or_open(ctx, caller, window)?;
         Ok(if opened {
             Bar::Opened(pane)
         } else {
@@ -251,7 +251,7 @@ pub fn keep(ctx: &Ctx, caller: &Caller, window: &str, reply: &mut Map<String, Va
 /// `window`'s bar as (pane, window, opened): the proven one, else a new one; refused while a pane of that window
 /// carries the side-bar label without being the proven bar (a 0.2.1 bar, or a label rmux moved), or the bar's mark
 /// for its own pid without being proven (`stuck`), so no second bar opens beside one that cannot be proven.
-fn find_or_open(ctx: &Ctx, window: &str) -> Res<(String, String, bool)> {
+fn find_or_open(ctx: &Ctx, caller: &Caller, window: &str) -> Res<(String, String, bool)> {
     if let Some(bar) = prove(ctx, window)? {
         return Ok((bar.pane, bar.window, false));
     }
@@ -260,7 +260,7 @@ fn find_or_open(ctx: &Ctx, window: &str) -> Res<(String, String, bool)> {
         return refuse(1, "sidebar", unproven(&labelled));
     }
     stuck(ctx, window)?;
-    let (pane, window) = open(ctx, window)?;
+    let (pane, window) = open(ctx, caller, window)?;
     Ok((pane, window, true))
 }
 
@@ -2635,6 +2635,14 @@ fn watch_loop(
             if unknown >= UNKNOWN_MAX {
                 return "probe-failed";
             }
+            // A bar that opened before its team was bound, or whose team was bound since to another core, would read
+            // and act on a core the team does not live on: it leaves, and the next open gets the team's core. File
+            // reads only, once per tick.
+            if caller.member.is_none()
+                && crate::hc_core::check(ctx, &crate::agents::scope::state(caller)).is_err()
+            {
+                return "core-changed";
+            }
             if let Some(read) = proven.and_then(probe_size) {
                 size = read;
             }
@@ -4327,6 +4335,13 @@ pub fn sidebar(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     {
         return Ok(skipped("agents"));
     }
+    // Whoever opens, closes or toggles the bars must reach the core of the team they show, and that team's binding
+    // must be trusted: a malformed or unreadable one refuses here, since a close has no `watch` of its own to refuse it.
+    if caller.member.is_none()
+        && let Ok(bar) = scope::as_bar(ctx, &caller)
+    {
+        crate::hc_core::check(ctx, &scope::state(&bar))?;
+    }
     lock(ctx, &scope::shown_lock("sidebar", &caller), || {
         if auto {
             // The bar by default (a person's chat started or resumed): as `sidebar`, but a session whose bar the
@@ -4425,7 +4440,7 @@ fn bar_window(ctx: &Ctx, caller: &Caller) -> Res<String> {
 /// in, and break-pane or join-pane moves the pane without changing it.
 fn open_locked(ctx: &Ctx, caller: &Caller, here: &str) -> Res<Map<String, Value>> {
     migrate(ctx, &caller.session)?;
-    let (pane, window, opened) = find_or_open(ctx, here)?;
+    let (pane, window, opened) = find_or_open(ctx, caller, here)?;
     let mut reply = Map::new();
     reply.insert("pane".into(), pane.into());
     reply.insert("window".into(), window.into());
@@ -5259,8 +5274,22 @@ fn new_watch(ctx: &Ctx, pid: u32) -> Option<i64> {
 /// be labelled or recorded is closed by the guarded kill, which spares a pane that runs anything else by then. The
 /// bar is proven, in `window`, as the last step; a pane that fails it is not killed, its record is cleared and the
 /// open refuses.
-fn open(ctx: &Ctx, target: &str) -> Res<(String, String)> {
-    let env = pane_env(utf8(&ctx.state_root)?, crate::state::root::HOST);
+fn open(ctx: &Ctx, caller: &Caller, target: &str) -> Res<(String, String)> {
+    // The bar reads the team its window shows: the core that team is bound to, else the caller's. A team that cannot
+    // be told (an index or a binding that cannot be read) gives the caller's; the bar's own `watch` then refuses what
+    // it cannot read. Whoever opens it must reach the core of a team that is bound.
+    let shown =
+        scope::as_bar(ctx, caller).map_or_else(|_| scope::state(caller), |b| scope::state(&b));
+    let core = match crate::hc_core::bound(ctx, &shown) {
+        Ok(Some(team)) => {
+            if caller.member.is_none() {
+                crate::hc_core::check(ctx, &shown)?;
+            }
+            team
+        }
+        _ => crate::hc_core::CoreKey::of(&ctx.env),
+    };
+    let env = pane_env(utf8(&ctx.state_root)?, &core, crate::state::root::HOST);
     let (columns, sizing) = window_width(ctx, target);
     let width = bar_width(columns.unwrap_or(0), sizing).to_string();
     let mut split: Vec<&str> = vec![
@@ -13655,6 +13684,7 @@ mod tests {
     fn env_text(w: &World) -> String {
         let env = crate::agents::spawn::pane_env(
             w.ctx.state_root.to_str().unwrap(),
+            &crate::hc_core::CoreKey::of(&w.ctx.env),
             crate::state::root::HOST,
         );
         env.iter().map(|e| format!(" {e}")).collect()
@@ -15378,6 +15408,60 @@ mod tests {
         }
     }
 
+    // An untagged chat in the view of a team whose hc core binding cannot be trusted: open, close and toggle all refuse
+    // before any bar is touched, since a close has no `watch` of its own to refuse it later.
+    #[test]
+    fn a_malformed_binding_of_the_shown_team_refuses_every_sidebar_verb() {
+        use crate::agents::up::index::{self, Index, Inputs, View};
+        const K1: &str = "a1a1a1a1a1a1a1a1";
+        for args in [
+            &["-Close"][..],
+            &["-Toggle"],
+            &[],
+            &["-Auto", "-Source", "startup"],
+        ] {
+            let (w, panes) = sidebar_world_of(World::agent(""), Mux::default());
+            let ix = Index {
+                team: "1111111111111111".into(),
+                inputs: Inputs {
+                    client: "claude".into(),
+                    options: vec![],
+                    prompt: vec![],
+                    name: String::new(),
+                    folder: "/p".into(),
+                },
+                anchor: Some(crate::caller::Anchor {
+                    key: K1.into(),
+                    session: "$A".into(),
+                }),
+                view: Some(View {
+                    server: index::server_of(&w.caller()),
+                    session: "$3".into(),
+                    name: "p-01234567-v".into(),
+                }),
+                pending: None,
+                aliases: vec![],
+                releases: vec![],
+            };
+            index::write(&w.ctx, &ix).unwrap();
+            record_at(&w, K1, ID, life_record(K1, "$A", ID, json!({})));
+            let scope = crate::agents::team_state::Scope {
+                key: K1.into(),
+                session: "$A".into(),
+            };
+            let file = crate::hc_core::path(&w.ctx, &scope);
+            crate::agents::spawn::private_folder(&w.ctx, file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"{not json").unwrap();
+            let before = roles(&panes);
+            let got = run(&w, args);
+            assert!(
+                got.starts_with("1 evidence") || got.starts_with("1 internal"),
+                "{args:?}: {got}"
+            );
+            assert_eq!(roles(&panes), before, "{args:?}: no bar opened or closed");
+        }
+    }
+
     // Only -Auto looks for records: `sidebar`, `sidebar -Toggle` and a spawn's `ensure` open the bar with none.
     #[test]
     fn plain_toggle_and_ensure_open_with_no_records() {
@@ -15554,6 +15638,7 @@ mod tests {
         .to_vec();
         expected.extend(crate::agents::spawn::pane_env(
             w.ctx.state_root.to_str().unwrap(),
+            &crate::hc_core::CoreKey::of(&w.ctx.env),
             crate::state::root::HOST,
         ));
         expected.extend(

@@ -85,6 +85,10 @@ mux-agents 是一个 Rust crate，构建出一个二进制 `mux-agent`。发布�
 
 成员的每一代都以 `hc run --bg --keep --outlive-parent --no-notify` 运行，带有标签 `mux.managed`、`mux.team`、`mux.id`、`mux.gen` 和 `mux.name`（`src/agents/core_launch.rs`）。人看到的窗格只是一个运行 `hc attach <address>` 的视图（`src/agents/attachment.rs`）；侧边栏、`list` 和 `stop` 按标签和记录的地址找到成员（`src/agents/core_facts.rs`、`src/agents/membership.rs`）。原因：窗格会随标签页或服务器一起消失，而 hc 保留的终端比两者都活得久，所以关掉视图或杀掉服务器后智能体仍在运行，`up` 会重新打开它的视图。当终端本身丢失时，`restore` 和 `up` 会在同一对话上启动该成员的下一代（`src/agents/reconcile.rs`），旧终端作为保留的 shell 留下。
 
+### 一个团队，一个 hc 核心
+
+hc 依据 `HC_SOCKET` 选择核心，没有时依据 `HC_SESSION`，再没有时用默认核心；mux-agent 发出的每次 hc 调用都继承调用者的环境，而它打开的窗格拿到的是多路复用器会话的环境。因此团队中的第一次启动会在团队锁下把团队绑定到调用者的核心，记录在 `teams/` 旁的 `cores/<sha16>.json` 中（`src/hc_core.rs`）；mux-agent 在 Unix 上打开的每个视图和侧边栏都用 `-e` 获得团队绑定的核心（没有绑定时用调用者的）作为 `HC_SESSION` 和 `HC_SOCKET`，所以其中的 `hc attach` 或 `watch` 询问那个核心（`spawn::pane_env`）。核心与团队不同的人或未经证明的代理，会在动词调用 hc 之前以 2 `core` 被拒绝，并在它取得的每个团队锁下再检查一次；已证明的成员运行在自己的 hc 终端中，hc 给该终端的是其核心的环境，所以从不比较。未覆盖：`up` 的普通状态窗口和保持窗口沿用服务器的环境，Windows 窗格暂未获得核心。原因：跨两个核心的团队会显示空的视图，或显示另一核心上同一地址的终端，成员也会读作 `unknown`。早期版本建立的团队没有绑定，也永远不会被绑定，因为它的核心无从得知。
+
 ### 每个子进程都有界
 
 只有 `src/spawn.rs` 会启动进程；`tests/repo.rs`（`process_spawn_only_in_spawn_rs`）遇到任何其他启动位置都会失败。它的 `captured` 调用关闭 stdin，把两个管道读到底，超时后杀掉子进程的整棵树：Unix 上是它的进程组，Windows 上是它的作业对象。多路复用器和 hc 调用最多等待 15 秒，版本探测 5 秒（`src/mux.rs`、`src/hc.rs`）。唯一没有上限的等待是 `attached`：启动器在自己的终端里等待它运行的客户端。原因：动词运行在客户端的一个轮次、一个钩子或侧边栏的一次刷新之内，常常持有团队锁；一个卡住的子进程会让它们全部停摆。
@@ -99,7 +103,7 @@ mux-agents 是一个 Rust crate，构建出一个二进制 `mux-agent`。发布�
 |---|---|
 | 入口与分派 | `src/main.rs`、`src/cli.rs`、`src/ctx.rs`、`src/error.rs`、`src/json.rs` |
 | 调用者与启动检查 | `src/caller.rs`、`src/checks.rs`、`src/sandbox.rs` |
-| 外部世界 | `src/mux.rs`、`src/hc.rs`、`src/spawn.rs`、`src/proc/` |
+| 外部世界 | `src/mux.rs`、`src/hc.rs`、`src/hc_core.rs`、`src/spawn.rs`、`src/proc/` |
 | 启动与生命周期 | `src/agents/core_launch.rs`、`src/launcher.rs`、`src/agents/gens.rs`、`src/agents/settle.rs`、`src/agents/reconcile.rs` |
 | 状态与锁 | `src/state/`、`src/agents/team_state.rs` |
 | 侧边栏 | `src/sidebar.rs`、`src/sidebar/`、`src/agents/board.rs`、`src/paint.rs` |

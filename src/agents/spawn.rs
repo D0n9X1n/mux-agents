@@ -848,12 +848,20 @@ fn decimal_digit(c: char) -> bool {
         .any(|&zero| (zero..zero + 10).contains(&code))
 }
 
-/// Mounts the state root into a Unix pane: a pane gets the server's environment, not the caller's, so a root chosen
-/// by MUX_AGENTS_STATE or XDG_STATE_HOME in the caller's shell would not reach it. Windows panes need none.
-pub fn pane_env(state_root: &str, os: OsKind) -> Vec<String> {
+/// Mounts the state root and the caller's hc core into a Unix pane: a pane gets the server's environment, not the
+/// caller's, so a root chosen by MUX_AGENTS_STATE or XDG_STATE_HOME, or a core chosen by HC_SESSION or HC_SOCKET, in
+/// the caller's shell would not reach it, and its `hc attach` or `watch` would ask the session's core instead. Windows
+/// panes inherit the caller's environment and need none.
+pub fn pane_env(state_root: &str, core: &crate::hc_core::CoreKey, os: OsKind) -> Vec<String> {
     match os {
         OsKind::Windows => Vec::new(),
-        OsKind::Unix => vec!["-e".into(), format!("MUX_AGENTS_STATE={state_root}")],
+        OsKind::Unix => {
+            let mut env = vec!["-e".into(), format!("MUX_AGENTS_STATE={state_root}")];
+            for pair in core.pane_vars() {
+                env.extend(["-e".into(), pair]);
+            }
+            env
+        }
     }
 }
 
@@ -2692,6 +2700,7 @@ mod tests {
         // Windows.
         expected.extend(pane_env(
             w.ctx.state_root.to_str().unwrap(),
+            &crate::hc_core::CoreKey::of(&w.ctx.env),
             crate::state::root::HOST,
         ));
         expected.extend([
@@ -2771,6 +2780,7 @@ mod tests {
             .to_vec();
             expected.extend(pane_env(
                 w.ctx.state_root.to_str().unwrap(),
+                &crate::hc_core::CoreKey::of(&w.ctx.env),
                 crate::state::root::HOST,
             ));
             expected.extend([
@@ -3463,17 +3473,42 @@ mod tests {
     }
 
     #[test]
-    fn unix_pane_env_e_state_root() {
+    fn unix_pane_env_e_state_root_and_core() {
+        let default = crate::hc_core::CoreKey::default();
         assert_eq!(
-            pane_env("/home/u/.local/state/mux agents/state", OsKind::Unix),
+            pane_env(
+                "/home/u/.local/state/mux agents/state",
+                &default,
+                OsKind::Unix
+            ),
             [
                 "-e",
-                "MUX_AGENTS_STATE=/home/u/.local/state/mux agents/state"
+                "MUX_AGENTS_STATE=/home/u/.local/state/mux agents/state",
+                "-e",
+                "HC_SESSION=",
+                "-e",
+                "HC_SOCKET=",
+            ]
+        );
+        let named = crate::hc_core::CoreKey {
+            session: Some("sw-1a2b3c4d".into()),
+            socket: Some("/tmp/c/h.sock".into()),
+        };
+        assert_eq!(
+            pane_env("/s", &named, OsKind::Unix),
+            [
+                "-e",
+                "MUX_AGENTS_STATE=/s",
+                "-e",
+                "HC_SESSION=sw-1a2b3c4d",
+                "-e",
+                "HC_SOCKET=/tmp/c/h.sock",
             ]
         );
         assert!(
             pane_env(
                 r"C:\Users\u\AppData\Local\mux-agents\state",
+                &named,
                 OsKind::Windows
             )
             .is_empty()
@@ -4139,6 +4174,9 @@ pub fn launch_hc_locked(
         (None, None) => launch.prepare_hc(slot)?,
     };
     let scope = super::team_state::Scope::of(caller);
+    // Still under the team lock, after every check that can refuse the launch and before its first write: the first
+    // launch binds the team to the caller's hc core; a launch from another core is refused (`hc_core::bind`).
+    crate::hc_core::bind(ctx, caller, &scope, crate::hc_core::unrecorded(ctx, &scope))?;
     // The caller holds the session spawn lock, which is the team lock (state-0 S1).
     super::team_state::held(ctx, &scope, |tx| {
         let spend = || {
