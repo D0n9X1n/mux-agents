@@ -395,7 +395,7 @@ pub fn pty_host_argv(argv: &[String]) -> bool {
 }
 
 /// For `sidebar`, `spawn`, `placement` and `focus`: 1 `background` when the caller's own rows, read from the process
-/// table alone, reach a Claude Code pty host. The entry asks before an hc terminal proof and in place of a sandbox
+/// table alone, reach a Claude Code pty host before the pane its variables name. The entry asks before an hc terminal proof and in place of a sandbox
 /// refusal, so a stale HC_TERMINAL_ID or a leaked SANDBOX_RUNTIME never hides the step.
 pub(crate) fn background_first(ctx: &Ctx, verb: &str) -> Res<()> {
     match bg::PLACING.contains(&verb) && bg::proven(ctx, None) {

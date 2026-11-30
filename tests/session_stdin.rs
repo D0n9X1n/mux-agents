@@ -222,9 +222,14 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&line);
     let (code, reply, _) = run(sh, "sidebar-compact", compact.as_bytes());
+    // Run from a Claude Code background session, the start refuses `background` before it skips its source.
+    let want = match pty_host::below_pty_host() {
+        true => (Some(1), json!(null), json!("background")),
+        false => (Some(0), json!("source"), json!(null)),
+    };
     assert_eq!(
-        (code, &reply["skipped"]),
-        (Some(0), &json!("source")),
+        (code, reply["skipped"].clone(), reply["check"].clone()),
+        want,
         "{reply}"
     );
     let mut sh = Command::new("sh");

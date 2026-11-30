@@ -43,8 +43,11 @@ pub fn outside_reply(
     if !below_pty_host() {
         return expected;
     }
-    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_mux-agent")).unwrap();
-    let message = mux_agent::caller::background_message(&exe);
+    // The binary's own path as it derives it (src/main.rs `exe`): canonical, and plain on Windows.
+    let real = std::fs::canonicalize(env!("CARGO_BIN_EXE_mux-agent")).unwrap();
+    let plain =
+        mux_agent::util::plain_drive_path(real.to_str().unwrap(), mux_agent::state::root::HOST);
+    let message = mux_agent::caller::background_message(std::path::Path::new(plain));
     let out = if text {
         format!("code: 1\ncheck: background\nmessage: {message}{nl}")
     } else {

@@ -15,7 +15,8 @@ use crate::proc::Row;
 pub(crate) const PLACING: [&str; 4] = ["sidebar", "spawn", "placement", "focus"];
 
 /// Proven a background session, once the pane proof failed. `walked` is what that failed pane walk read and how it
-/// ended; with none (no walk had a pane to look for), the rows are read here as that walk reads them.
+/// ended; with none (no walk had a pane to look for), the rows are read here as that walk reads them, up to the pane
+/// the pane variables name (`before_pane`).
 /// - A Claude Code pty host in its exact form among the rows proves it.
 /// - Else the job folder Claude Code's daemon gives the session proves it, only for a walk that had the pane and read
 ///   every row to the top of the tree, each one plain, without meeting it. Any other walk proves nothing, so the pane
@@ -23,7 +24,7 @@ pub(crate) const PLACING: [&str; 4] = ["sidebar", "spawn", "placement", "focus"]
 /// - CLAUDE_CODE_CHILD_SESSION proves nothing: Claude Code sets it in every tool shell, a foreground session's too.
 pub(crate) fn proven(ctx: &Ctx, walked: Option<(Vec<Row>, End)>) -> bool {
     let Some((rows, end)) = walked else {
-        return crossed(ctx, &super::climb(ctx, None).0);
+        return crossed(ctx, &before_pane(ctx));
     };
     let job = ctx
         .env
@@ -32,19 +33,37 @@ pub(crate) fn proven(ctx: &Ctx, walked: Option<(Vec<Row>, End)>) -> bool {
     crossed(ctx, &rows) || (job && end == End::Top && rows.iter().all(plain))
 }
 
+/// The caller's row and its parents, read as the pane walk reads them, up to and including the first child of the
+/// server the pane variables name (that server's pane process): a caller in a pane is never judged by what runs above
+/// that pane. With no such server, every row up to the cap or the top of the tree.
+fn before_pane(ctx: &Ctx) -> Vec<Row> {
+    let mut rows = super::climb(ctx, None).0;
+    let server = crate::mux::endpoint(&ctx.env, crate::state::root::HOST).map(|e| e.server_pid);
+    if let Some(at) = rows.iter().position(|row| Some(row.ppid) == server) {
+        rows.truncate(at + 1);
+    }
+    rows
+}
+
 /// Whether any of `rows` is a Claude Code pty host.
 fn crossed(ctx: &Ctx, rows: &[Row]) -> bool {
     rows.iter().any(|row| pty_host(ctx, row))
 }
 
-/// A row whose command line was read and holds no `--bg-pty-host` in any position or form. A foreground command
-/// line that only holds that word is not plain either: the cost of never proving a pane through an unknown host.
+/// A row whose command line was read and holds no `--bg-pty-host` in any position or form. Read means at least one
+/// word that is not empty, whatever the OS reader answered: an empty command line (Windows answers one for a
+/// zero-length line) or one of only empty strings (Linux for a lone NUL, Windows for a line of blanks) says nothing
+/// about what runs, so it is unreadable. A foreground command line that only holds that flag is not plain either: the
+/// cost of never proving a pane through an unknown host.
 pub(crate) fn plain(row: &Row) -> bool {
-    row.argv.as_deref().is_some_and(|argv| {
-        !argv
-            .iter()
-            .any(|arg| arg == "--bg-pty-host" || arg.starts_with("--bg-pty-host="))
-    })
+    row.argv
+        .as_deref()
+        .filter(|argv| argv.iter().any(|arg| !arg.is_empty()))
+        .is_some_and(|argv| {
+            !argv
+                .iter()
+                .any(|arg| arg == "--bg-pty-host" || arg.starts_with("--bg-pty-host="))
+        })
 }
 
 /// A Claude client started exactly as Claude Code 2.1.326 starts its pty host:

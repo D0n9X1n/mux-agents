@@ -188,8 +188,14 @@ pub fn age_seconds(created_at: &str, now: SystemTime) -> Option<u64> {
 
 /// The binary's resolved path as panes run it (spec D4): on Windows without the `\\?\` canonicalize adds, so a
 /// pane's command line and the spawn header's entry check take a plain drive path; a `\\?\UNC\` path is kept.
-pub fn plain_drive_path(path: &str, _os: crate::state::root::OsKind) -> &str {
-    path
+pub fn plain_drive_path(path: &str, os: crate::state::root::OsKind) -> &str {
+    match os {
+        crate::state::root::OsKind::Windows => path
+            .strip_prefix(r"\\?\")
+            .filter(|plain| !plain.starts_with(r"UNC\"))
+            .unwrap_or(path),
+        crate::state::root::OsKind::Unix => path,
+    }
 }
 
 #[cfg(test)]
