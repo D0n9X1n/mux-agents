@@ -1660,3 +1660,20 @@ fn a_list_shows_set_delivered_and_received_and_never_met() {
     assert!(!text.to_lowercase().contains("met"), "{text}");
     assert!(!reply.contains_key("met"));
 }
+
+// A caller that reaches its core through HC_SOCKET starts a keeper that reaches the same core: the socket goes with it.
+#[test]
+fn the_keeper_reaches_the_core_its_starter_reached() {
+    let (fakes, mut ctx, _w) = goal_world();
+    ctx.env = crate::ctx::Env::from_pairs([("HC_SOCKET", "/elsewhere/h.sock")]);
+    fakes.hc_expect(&["@raw", "terminal.run"], ok(r#"{"address":"t9"}"#));
+    assert_eq!(super::verb::start_keeper(&ctx, "core-a"), "started");
+    assert_eq!(
+        fakes.raw_requests()[0]["params"]["env"]["HC_SOCKET"],
+        "/elsewhere/h.sock"
+    );
+    assert_eq!(
+        fakes.hc_calls()[0].0,
+        std::path::PathBuf::from("/elsewhere/h.sock")
+    );
+}

@@ -89,6 +89,10 @@ pub fn start_keeper(ctx: &Ctx, core_id: &str) -> &'static str {
     if let Some(idle) = ctx.env.get(crate::goals::keeper::IDLE_VAR) {
         env.push((crate::goals::keeper::IDLE_VAR, idle));
     }
+    // A caller that reaches its core through HC_SOCKET: the keeper reaches the same one.
+    if let Some(socket) = ctx.env.get("HC_SOCKET").filter(|s| !s.is_empty()) {
+        env.push(("HC_SOCKET", socket));
+    }
     let request =
         crate::goals::start::run_request(1, &ctx.exe.to_string_lossy(), core_id, &root, &env);
     let reply = ctx
