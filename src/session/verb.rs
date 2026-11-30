@@ -324,7 +324,7 @@ impl Host for Real<'_> {
     }
 
     fn socket(&self) -> String {
-        self.socket.clone()
+        canonical_socket(&self.socket)
     }
 
     fn start_core(&self, core: &str) -> Option<String> {
@@ -1005,6 +1005,25 @@ mod tests {
             real.join("tmux-501/default").to_string_lossy()
         );
         assert_eq!(canonical_socket("relative/s"), "relative/s");
+    }
+
+    // The socket the real host names, records and writes into a spec is canonical whichever way it was given (a pane's
+    // TMUX keeps a `-S` link as given on tmux), so `mark`'s canonical compare always holds for the same server.
+    #[cfg(unix)]
+    #[test]
+    fn the_real_host_names_its_socket_canonically() {
+        let d = crate::testing::TempDir::new();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("lnk")).unwrap();
+        let fakes = crate::testing::Fakes::default();
+        let ctx = fakes.ctx();
+        let host = Real {
+            ctx: &ctx,
+            bin: PathBuf::from("/x/tmux"),
+            socket: d.path().join("lnk/s").to_string_lossy().into_owned(),
+        };
+        assert_eq!(host.socket(), real.join("s").to_string_lossy());
     }
 
     // -List: every registered workspace with its folder and state, from the lookup alone; nothing is made or started.
