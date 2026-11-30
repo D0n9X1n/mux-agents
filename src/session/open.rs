@@ -20,8 +20,20 @@ pub fn standby_main(args: &[String], clock: &dyn crate::ctx::Clock) -> Option<u8
     if !is_standby(args) {
         return None;
     }
-    clock.sleep(STANDBY);
+    clock.sleep(standby_bound());
     Some(0)
+}
+
+/// `STANDBY`; a test build takes `MUX_AGENTS_STANDBY_MS` (at most `STANDBY`), as `hold` takes its own.
+fn standby_bound() -> std::time::Duration {
+    #[cfg(feature = "test-panic")]
+    if let Some(ms) = std::env::var("MUX_AGENTS_STANDBY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms).min(STANDBY);
+    }
+    STANDBY
 }
 
 /// `new-session` of `name` for its core in `folder` (its own argument, never part of a command string; a canonical

@@ -267,9 +267,9 @@ pub fn main_with(
 }
 
 /// The process entry: `mark <nonce> <spec>` in this pane, on this pane's server, under this user's state root; its
-/// program found on PATH when it names no folder, then run in place of this process with the session's environment.
+/// program found on PATH when it names no folder, then run with the session's environment: in place of this process
+/// on Unix (exec), and on Windows (no exec) as its child on this console, this process ending with its exit code.
 /// `None` for anything else.
-#[cfg(unix)]
 pub fn main(args: &[String]) -> Option<i32> {
     if args.first().map(String::as_str) != Some("mark") {
         return None;
@@ -278,7 +278,7 @@ pub fn main(args: &[String]) -> Option<i32> {
     let root = crate::state::root::root(&env, crate::state::root::HOST).ok();
     let pane = std::env::var("TMUX_PANE").ok();
     // The server's socket as the multiplexer gave it to the pane (RMUX, else TMUX), checked as the board checks it.
-    let socket = crate::mux::endpoint(&env, crate::state::root::OsKind::Unix).map(|e| e.socket);
+    let socket = crate::mux::endpoint(&env, crate::state::root::HOST).map(|e| e.socket);
     let place = match (&pane, &socket) {
         (Some(pane), Some(socket)) => Some(Place { pane, socket }),
         _ => None,
@@ -288,11 +288,12 @@ pub fn main(args: &[String]) -> Option<i32> {
         let _ = writeln!(std::io::stderr(), "mux-agent mark: no state root");
         return Some(2);
     };
+    let mut ran: Option<i32> = None;
     let (code, why) = main_with(args, &root, place, |spec| {
         let env = program_env(spec, std::env::vars_os());
         let path_var = env
             .iter()
-            .find(|(k, _)| k == "PATH")
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
             .map(|(_, v)| v.to_string_lossy().into_owned())
             .unwrap_or_default();
         let program = Path::new(&spec.argv[0]);
@@ -301,11 +302,26 @@ pub fn main(args: &[String]) -> Option<i32> {
         } else {
             crate::mux::find_on_path(&spec.argv[0], &path_var)
         };
-        match found {
-            Some(path) => crate::spawn::replace_env(&path, &spec.argv[1..], &env),
-            None => std::io::Error::new(std::io::ErrorKind::NotFound, "not on PATH"),
+        let Some(path) = found else {
+            return std::io::Error::new(std::io::ErrorKind::NotFound, "not on PATH");
+        };
+        #[cfg(unix)]
+        {
+            let _ = &mut ran;
+            crate::spawn::replace_env(&path, &spec.argv[1..], &env)
+        }
+        #[cfg(windows)]
+        match crate::spawn::attached_exact(&path, &spec.argv[1..], &env) {
+            Ok(code) => {
+                ran = Some(code);
+                std::io::Error::other("ran")
+            }
+            Err(error) => error,
         }
     })?;
+    if let Some(code) = ran {
+        return Some(code);
+    }
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{why}");
     Some(code)

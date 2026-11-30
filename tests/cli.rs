@@ -460,3 +460,33 @@ fn hold_runs_until_its_release_file() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// The session's first pane: `standby` alone waits its bound and ends by itself, printing nothing (a test build takes a
+// shorter bound).
+#[cfg(feature = "test-panic")]
+#[test]
+fn standby_waits_its_bound_and_ends_by_itself() {
+    let out = command(&["standby"])
+        .env("MUX_AGENTS_STANDBY_MS", "200")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+// `mark` is an entry on every platform, never a verb: outside its pane it refuses on stderr, exit 2, runs nothing and
+// prints no reply.
+#[test]
+fn mark_is_an_entry_on_every_platform() {
+    let n = format!("swn-{}", "a".repeat(32));
+    // Never made: the spec is refused before anything is read or written.
+    let state = std::env::temp_dir().join(format!("mux-mark-{}", std::process::id()));
+    let spec = state.join("specs").join(format!("{n}.json"));
+    let mut c = command(&["mark", &n, spec.to_str().unwrap()]);
+    c.env("MUX_AGENTS_STATE", &state);
+    let (code, out, err) = output(c);
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(out, "");
+    assert!(err.starts_with("mux-agent mark: "), "{err}");
+    assert!(!state.exists());
+}

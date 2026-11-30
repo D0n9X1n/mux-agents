@@ -80,12 +80,16 @@ fn main() -> ExitCode {
     if let Some(code) = mux_agent::board::guard_main(&args) {
         std::process::exit(code);
     }
-    // The board's takeover across the exec boundary (Unix): becomes a board again, so it returns only on failure.
-    // A pane the board started: its checked program in place of this process (Unix exec); returns only on refusal.
-    #[cfg(unix)]
+    // A session's first pane until the board replaces it: a bounded wait that ends by itself.
+    if let Some(code) = mux_agent::session::open::standby_main(&args, &SystemClock) {
+        return ExitCode::from(code);
+    }
+    // A pane the board started: its checked program (Unix: in place of this process; Windows: as its child, with its
+    // exit code); returns only on refusal on Unix.
     if let Some(code) = mux_agent::session::mark::main(&args) {
         std::process::exit(code);
     }
+    // The board's takeover across the exec boundary (Unix): becomes a board again, so it returns only on failure.
     if let Some(code) = mux_agent::board::take_main(&args) {
         std::process::exit(code);
     }
