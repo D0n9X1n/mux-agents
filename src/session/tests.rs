@@ -426,8 +426,8 @@ fn a_dangling_link_or_a_fifo_record_is_refused_never_absent() {
     }
 }
 
-// The claimed name is on disk when claim returns: the registry folder is flushed after the final name is linked
-// (and, as this claim made it, the state root it was made in, first).
+// The claimed name is on disk when claim returns: after the final name is linked, the registry folder and every
+// folder above it are flushed, from the registry folder up.
 #[test]
 fn a_claim_flushes_the_registry_folder() {
     let d = Dir(temp());
@@ -436,14 +436,19 @@ fn a_claim_flushes_the_registry_folder() {
     assert!(made.unwrap());
     assert_eq!(
         syncs,
-        [d.0.clone(), dir(&d.0)],
-        "the folder was not flushed"
+        flush_chain(&dir(&d.0)),
+        "the folders were not flushed"
     );
+    assert_eq!(syncs[0], dir(&d.0), "the registry folder first");
+    // A name already taken links nothing, so it flushes nothing.
+    let (made, syncs) =
+        crate::state::fs::record_syncs(|| claim(&d.0, &session("eng", "sw-00000002")));
+    assert!(!made.unwrap());
+    assert!(syncs.is_empty(), "{syncs:?}");
 }
 
-// A first claim flushes every folder it made into its parent, up through the first folder that already existed, so
-// the registry's own entry survives a crash once the claim returns. A failed flush leaves no folder it made, so the
-// next claim makes and flushes them again; a claim that made no folder flushes only the registry folder.
+// A first claim that makes the state root and its parents flushes each of them into its parent; a failed flush
+// removes nothing (another process may have made a folder meanwhile), and the next claim flushes the chain again.
 #[test]
 fn a_first_claim_flushes_every_folder_it_made_up_to_one_that_existed() {
     let d = Dir(temp());
@@ -451,17 +456,13 @@ fn a_first_claim_flushes_every_folder_it_made_up_to_one_that_existed() {
     let (made, syncs) =
         crate::state::fs::record_syncs(|| claim(&root, &session("eng", "sw-00000001")));
     assert!(made.unwrap());
-    for folder in [root.clone(), d.0.join("fresh"), d.0.clone(), dir(&root)] {
+    for folder in [dir(&root), root.clone(), d.0.join("fresh"), d.0.clone()] {
         assert!(
             syncs.contains(&folder),
             "{} not flushed: {syncs:?}",
             folder.display()
         );
     }
-    let (made, syncs) =
-        crate::state::fs::record_syncs(|| claim(&root, &session("ops", "sw-00000002")));
-    assert!(made.unwrap());
-    assert_eq!(syncs, [dir(&root)], "a later claim made no folder");
 
     let e = Dir(temp());
     let root = e.0.join("fresh").join("state");
@@ -472,12 +473,48 @@ fn a_first_claim_flushes_every_folder_it_made_up_to_one_that_existed() {
         failed.is_err(),
         "a claim whose folder flush failed returned"
     );
-    assert!(!e.0.join("fresh").exists(), "the folders it made are left");
+    // The folders stay: removing them could remove one another process made meanwhile.
+    assert!(e.0.join("fresh").exists(), "a failed flush removed folders");
+    // The record was linked before the failing flush; a retry of the same name finds it taken. The chain is
+    // flushed again by the next claim that links, so a second name proves it.
     let (made, syncs) =
-        crate::state::fs::record_syncs(|| claim(&root, &session("eng", "sw-00000001")));
+        crate::state::fs::record_syncs(|| claim(&root, &session("ops", "sw-00000002")));
     assert!(made.unwrap());
     assert!(
         syncs.contains(&e.0),
-        "the retry did not flush the chain: {syncs:?}"
+        "the next claim did not flush the chain: {syncs:?}"
     );
+}
+
+// A relative state root (Windows MUX_AGENTS_STATE may be one; Unix refuses it before this) has an empty parent at
+// its top: the chain is taken from the absolute path, so no empty path is ever flushed and the folder holding the
+// root is.
+#[test]
+fn the_chain_to_flush_never_holds_an_empty_path() {
+    let cwd = std::env::current_dir().unwrap();
+    let chain = flush_chain(Path::new("fresh/state/sessions"));
+    assert!(chain.iter().all(|p| p.is_absolute()), "{chain:?}");
+    assert!(
+        chain.contains(&cwd),
+        "the folder holding the root: {chain:?}"
+    );
+    assert_eq!(chain[0], cwd.join("fresh/state/sessions"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_first_claim_under_a_relative_root_registers_and_flushes_the_folder_holding_it() {
+    let d = Dir(temp());
+    let prior = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&d.0).unwrap();
+    let (made, syncs) = crate::state::fs::record_syncs(|| {
+        claim(Path::new("state"), &session("eng", "sw-00000001"))
+    });
+    std::env::set_current_dir(prior).unwrap();
+    assert!(made.unwrap(), "a relative root could not register");
+    assert!(
+        syncs.iter().any(|p| p == &d.0),
+        "the folder holding the root: {syncs:?}"
+    );
+    assert!(!syncs.iter().any(|p| p.as_os_str().is_empty()), "{syncs:?}");
 }

@@ -26,7 +26,7 @@ Each session is one file, `<state root>/sessions/<name>.json`, in a private fold
 | a record that is not readable | an error, never read as absent |
 | anything at the name that is not a regular file | unreadable, never opened: a link (dangling or not) or a FIFO is refused, never read as absent |
 | a record over 1 MiB | never written: the state reader takes no more |
-| a claim | on disk when it returns: every folder a first claim makes is flushed into its parent, up through the first that already existed (and removed again if a flush fails), and the registry folder is flushed after the name is linked |
+| a claim | on disk when it returns: after the name is linked, the registry folder and every folder above it are flushed, so every folder on the way is in its parent; a failed flush removes nothing, and the next claim flushes the chain again |
 | a record read would refuse | never written: `claim` and `update` check it by the same rules first |
 | an update of a name never claimed | refused, and no record is made |
 
