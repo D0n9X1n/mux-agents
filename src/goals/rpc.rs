@@ -82,6 +82,8 @@ pub fn read_line<S: Read + Timed>(
         match stream.read(&mut buf) {
             Ok(0) => return Err(Failed::Down),
             Ok(n) => pending.extend_from_slice(&buf[..n]),
+            // A signal interrupted the read (a handler without SA_RESTART): read again, within the same deadline.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if is_timeout(&e) => return Err(Failed::TimedOut),
             Err(_) => return Err(Failed::Down),
         }
@@ -146,18 +148,24 @@ pub fn connect(path: &std::path::Path, deadline: Instant) -> Result<Conn, Failed
             if err != Some(libc::EINPROGRESS) && err != Some(libc::EAGAIN) {
                 return Err(Failed::Down);
             }
-            // Wait for the connect to finish, at most until the deadline.
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(Failed::TimedOut)?;
-            let mut pfd = libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let ms = left.as_millis().min(i32::MAX as u128) as i32;
-            if libc::poll(&mut pfd, 1, ms) <= 0 {
-                return Err(Failed::TimedOut);
+            // Wait for the connect to finish, at most until the deadline; a poll a signal interrupted waits again.
+            loop {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(Failed::TimedOut)?;
+                let mut pfd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = left.as_millis().min(i32::MAX as u128) as i32;
+                match libc::poll(&mut pfd, 1, ms) {
+                    n if n > 0 => break,
+                    0 => return Err(Failed::TimedOut),
+                    _ if std::io::Error::last_os_error().kind()
+                        == std::io::ErrorKind::Interrupted => {}
+                    _ => return Err(Failed::Down),
+                }
             }
             let mut so: libc::c_int = 0;
             let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -438,6 +446,40 @@ mod tests {
             "neither"
         );
         assert!(response(b"nope", 3).is_err());
+    }
+
+    // A read interrupted by a signal (EINTR: a handler installed without SA_RESTART, in this process or a test beside
+    // it) is read again, never taken as the core gone.
+    #[test]
+    fn an_interrupted_read_is_read_again() {
+        struct Interrupted(Vec<std::io::Result<Vec<u8>>>);
+        impl Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.remove(0) {
+                    Ok(bytes) => {
+                        buf[..bytes.len()].copy_from_slice(&bytes);
+                        Ok(bytes.len())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        impl Timed for Interrupted {
+            fn read_within(&mut self, _: Duration) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut s = Interrupted(vec![
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(b"{\"a\":1}\n".to_vec()),
+        ]);
+        let mut pending = Vec::new();
+        let got = read_line(
+            &mut s,
+            &mut pending,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(got, Ok(b"{\"a\":1}".to_vec()));
     }
 
     #[test]

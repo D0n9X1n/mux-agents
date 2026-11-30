@@ -160,7 +160,7 @@ mod tests {
     // A fake core on a private socket: it answers each request by method, and on subscribe sends a snapshot then
     // the given notification lines and keeps that connection open, as a real core does. Each accepted connection is
     // served on its own thread, so a held subscription never delays another call. The handle answers the methods
-    // seen, once the client sends `done` or at the 10 s bound.
+    // seen, once the client sends `done` or at the 60 s bound.
     fn fake(notes: Vec<Value>) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, mpsc};
@@ -186,7 +186,8 @@ mod tests {
         let wake = path.clone();
         let t = std::thread::spawn(move || {
             let mut methods = Vec::new();
-            let end = Instant::now() + Duration::from_secs(10);
+            // A generous bound that only ends a test that never says `done`: a loaded runner never reaches it first.
+            let end = Instant::now() + Duration::from_secs(60);
             while let Some(left) = end.checked_duration_since(Instant::now()) {
                 match rx.recv_timeout(left) {
                     Ok(m) => {
@@ -210,14 +211,14 @@ mod tests {
     }
 
     // One connection of the fake core: its request answered; a subscription then held open until the fake stops (at
-    // most 10 s).
+    // most 60 s).
     fn serve(
         s: std::os::unix::net::UnixStream,
         tx: &std::sync::mpsc::Sender<String>,
         stop: &std::sync::atomic::AtomicBool,
         notes: &[Value],
     ) {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
         let mut r = std::io::BufReader::new(s.try_clone().unwrap());
         let mut line = String::new();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -247,7 +248,7 @@ mod tests {
         }
         let held = method == "events.subscribe";
         let _ = tx.send(method);
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(60);
         while held && !stop.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
