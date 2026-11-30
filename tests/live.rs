@@ -26,6 +26,119 @@ mod native;
 #[cfg(unix)]
 use support::{Dir, Mux, Server};
 
+// Spec B decision 3 (as the PM updated it): the pane guard. The board launches one command string; tmux 3.8, tmux
+// 3.2a and rmux report it as `expected_report` of that string, and the guard (that whole report AND the pane's
+// `@swarm-nonce`) is 1 only on the pane the board launched: not before the token is set, not on a foreign job whose
+// argument holds the whole ` mark <nonce> ` sequence and the same token, not after the pane was respawned with another
+// program. The binary path has a space: `mark` gets exactly its three arguments.
+#[cfg(unix)]
+#[test]
+fn the_pane_guard_matches_only_the_pane_the_board_launched() {
+    use mux_agent::session::quote;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let tools = dir.join("my tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let agent = tools.join("agent");
+        let args = dir.join("args");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > '{}'\nexec sleep 60\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+        let launched = quote::command(
+            &[
+                agent.to_str().unwrap(),
+                "mark",
+                &nonce,
+                spec.to_str().unwrap(),
+            ],
+            false,
+        )
+        .unwrap();
+        let guard = quote::guard(&launched, &nonce).unwrap();
+        server.call(&["new-window", "-d", "-n", "ours", &launched]);
+        let target = "ours";
+        let report = server.wait("the start command", || {
+            Some(server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{pane_start_command}",
+            ]))
+            .filter(|r| !r.trim().is_empty())
+        });
+        assert_eq!(
+            report.trim_end_matches('\n'),
+            quote::expected_report(&launched),
+            "{mux:?} reports the launch string another way"
+        );
+        let check = |t: &str| {
+            server
+                .call(&["display-message", "-p", "-t", t, &guard])
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            check(target),
+            "0",
+            "{mux:?}: matched before the token was set"
+        );
+        server.call(&["set-option", "-p", "-t", target, "@swarm-nonce", &nonce]);
+        assert_eq!(
+            check(target),
+            "1",
+            "{mux:?}: the board's own pane did not match"
+        );
+        // mark got exactly three arguments, the path with its space whole.
+        let got = server.wait("mark's arguments", || std::fs::read_to_string(&args).ok());
+        assert_eq!(
+            got.lines().collect::<Vec<_>>(),
+            ["3", "mark", nonce.as_str(), spec.to_str().unwrap()],
+            "{mux:?}"
+        );
+        // A foreign job whose one argument holds the whole ` mark <nonce> ` sequence, given the same token.
+        let foreign = format!(
+            "/bin/sh -c \"sleep 60\" \"/tmp/x mark {nonce} {}\"",
+            spec.display()
+        );
+        server.call(&["new-window", "-d", "-n", "foreign", &foreign]);
+        server.wait("the foreign job", || {
+            Some(server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                "foreign",
+                "#{pane_start_command}",
+            ]))
+            .filter(|r| !r.trim().is_empty())
+        });
+        server.call(&["set-option", "-p", "-t", "foreign", "@swarm-nonce", &nonce]);
+        assert_eq!(check("foreign"), "0", "{mux:?}: a foreign job matched");
+        // Respawned with another program: the token stays, the report changes, so no match.
+        server.call(&["respawn-pane", "-k", "-t", target, "/bin/sh -c 'sleep 60'"]);
+        assert_eq!(
+            check(target),
+            "0",
+            "{mux:?}: a respawned pane still matched"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
