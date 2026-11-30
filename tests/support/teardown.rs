@@ -64,11 +64,16 @@ pub trait CoreLink: Send + Sync {
     fn terminal_pids(&self) -> Result<Vec<u32>, String>;
     /// `hc server stop --json`, in the core's private environment.
     fn stop(&self) -> Result<(), String>;
+    /// `hc server start --json`, in the core's private environment: Ok only for a core it started just now (an uptime
+    /// under 10 s), never one that was there before.
+    fn start(&self) -> Result<(), String> {
+        Err("this core cannot be started again".into())
+    }
     fn endpoint(&self) -> PathBuf;
 }
 
 /// An exit handle on one pid, opened while the pid was proven: a pidfd, a kqueue NOTE_EXIT, a SYNCHRONIZE handle.
-pub trait Watch {
+pub trait Watch: Send {
     /// Whether the exit of the process it opened is seen within `within`.
     fn exited(&self, within: Duration) -> bool;
     /// SIGKILL (TerminateProcess) through the handle, only while no exit is seen; a handle opened without the right
@@ -258,9 +263,8 @@ impl Inner {
     fn named(&self) -> Result<Vec<u32>, String> {
         let mut named = Vec::new();
         for core in &self.cores {
-            let s = core
-                .status()?
-                .ok_or_else(|| format!("no core answers at {}", core.endpoint().display()))?;
+            // A core that is not running names nothing.
+            let Some(s) = core.status()? else { continue };
             named.push(s.pid);
             named.extend(s.holders);
             named.extend(core.terminal_pids()?);
@@ -286,6 +290,14 @@ impl Handle {
     }
     pub fn check(&self, check: Check) {
         lock(&self.0).checks.push(check);
+    }
+    /// A failure a fixture saw at its own teardown (a server that outlived kill-server): the folder is kept.
+    pub fn fault(&self, why: String) {
+        lock(&self.0).checks.push(Box::new(move || Err(why.clone())));
+    }
+    /// The pids the registered cores' own checked replies name now.
+    pub fn named(&self) -> Result<Vec<u32>, String> {
+        lock(&self.0).named()
     }
     /// The one proof for `link` now, the folder kept: a stop in the middle of a test.
     pub fn stop_core(&self, link: &dyn CoreLink) -> Result<(), String> {

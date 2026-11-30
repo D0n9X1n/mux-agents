@@ -151,6 +151,10 @@ impl CoreLink for FakeCore {
             Ok(())
         }
     }
+    fn start(&self) -> Result<(), String> {
+        say(&self.log, "start".into());
+        Ok(())
+    }
     fn endpoint(&self) -> PathBuf {
         PathBuf::from("/nowhere/h.sock")
     }
@@ -208,12 +212,17 @@ impl ProcOs for FakeOs {
 struct FakeHolders {
     log: Log,
     held: Arc<AtomicBool>,
+    // Held only until a core's stop: holders a stopped core takes with it.
+    until_stop: Arc<AtomicBool>,
 }
 
 impl Holders for FakeHolders {
     fn settle(&self, _: &Spellings) -> Result<(), String> {
+        let stopped = said(&self.log).iter().any(|l| l == "stop");
         say(&self.log, "holders".into());
-        if self.held.load(Ordering::SeqCst) {
+        let held = self.held.load(Ordering::SeqCst)
+            && !(self.until_stop.load(Ordering::SeqCst) && stopped);
+        if held {
             Err("pid 9 names the folder".into())
         } else {
             Ok(())
@@ -225,6 +234,7 @@ struct World {
     log: Log,
     exits: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
+    until_stop: Arc<AtomicBool>,
     starts: Arc<Mutex<HashMap<u32, VecDeque<i64>>>>,
 }
 
@@ -234,6 +244,7 @@ impl World {
             log: Arc::default(),
             exits: Arc::new(AtomicBool::new(true)),
             held: Arc::new(AtomicBool::new(false)),
+            until_stop: Arc::new(AtomicBool::new(false)),
             starts: Arc::default(),
         }
     }
@@ -247,6 +258,7 @@ impl World {
             holders: Arc::new(FakeHolders {
                 log: self.log.clone(),
                 held: self.held.clone(),
+                until_stop: self.until_stop.clone(),
             }),
         }
     }
@@ -607,4 +619,32 @@ fn a_stop_mid_test_runs_the_one_proof_and_keeps_the_folder() {
     assert!(why.contains("pid 7"), "{why}");
     core.stop_fails.store(false, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
+}
+
+// A core that is gone (killed by crash) may leave its holders running, and nothing may signal them: the release starts a
+// new core on the same private endpoint, which adopts them, and stops it through the one proof. A core gone with nothing
+// held is not started again.
+#[test]
+fn a_gone_core_whose_holders_remain_is_started_and_stopped_through_hc() {
+    let w = World::new();
+    let root = w.root();
+    let gone: Result<Option<Status>, String> = Ok(None);
+    root.handle()
+        .core(FakeCore::new(&w.log, vec![gone.clone(), status(8)]));
+    // The holders end with the adopting core's stop.
+    w.held.store(true, Ordering::SeqCst);
+    w.until_stop.store(true, Ordering::SeqCst);
+    assert_eq!(root.release(), Verdict::Gone);
+    let seen = said(&w.log);
+    let from = seen.iter().position(|l| l == "start").expect("no start");
+    assert_eq!(
+        seen[from..],
+        ["start", "status", "watch 8", "status", "stop", "exited 8", "holders"],
+        "{seen:?}"
+    );
+    let w = World::new();
+    let root = w.root();
+    root.handle().core(FakeCore::new(&w.log, vec![gone]));
+    assert_eq!(root.release(), Verdict::Gone);
+    assert!(!said(&w.log).contains(&"start".to_string()), "{:?}", said(&w.log));
 }
