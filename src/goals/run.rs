@@ -37,6 +37,9 @@ pub enum Kind {
     Deliver(Option<String>),
     /// A keep-working nudge for this idle period.
     Nudge(Period),
+    /// A clear no client can take (Copilot has no goal to clear; the agent's terminal is gone): recorded as given,
+    /// with nothing sent.
+    Settle,
 }
 
 /// What the keeper remembers between looks: hc's facts by address, and the sends in flight (one per address).
@@ -44,6 +47,16 @@ pub enum Kind {
 pub struct Keeper {
     pub facts: BTreeMap<String, Fact>,
     pub in_flight: BTreeMap<String, Kind>,
+}
+
+/// A clear settled with nothing sent.
+fn settle(address: &str) -> Send {
+    Send {
+        address: address.to_string(),
+        terminal: String::new(),
+        text: String::new(),
+        kind: Kind::Settle,
+    }
 }
 
 /// A record entry's member identity, when the record has one (`member: {team, id, gen}`).
@@ -204,7 +217,13 @@ impl Keeper {
             if self.in_flight.contains_key(address) {
                 continue;
             }
+            let last = received.get(address.as_str());
+            let cleared = !goals.agents.contains_key(address.as_str()) && goals.session.is_none();
             let Some(fact) = self.target(address, members.get(address)) else {
+                // Gone, and its goal ended: nothing can take the clear, so it is settled.
+                if cleared && owed(None, last) {
+                    out.push(settle(address));
+                }
                 continue;
             };
             // A session goal reaches only managed members, never a plain shell or another program.
@@ -218,20 +237,22 @@ impl Keeper {
                 None if is_member => goals.session.as_ref().map(|g| g.text.as_str()),
                 None => None,
             };
-            let last = received.get(address.as_str());
             let Some(client) = fact.term.client else {
                 continue;
             };
             if owed(want, last) {
                 // `message` needs only whether a goal was received before (a clear is owed only then), not its text.
                 let had = last.is_some_and(|r| r.goal.is_some()).then_some("");
-                if let Some(text) = message(client, had, want) {
-                    out.push(Send {
+                match message(client, had, want) {
+                    Some(text) => out.push(Send {
                         address: address.clone(),
                         terminal: fact.term.address.clone(),
                         text,
                         kind: Kind::Deliver(want.map(goal_hash)),
-                    });
+                    }),
+                    // A clear this client has no form for.
+                    None if want.is_none() => out.push(settle(address)),
+                    None => {}
                 }
                 continue;
             }

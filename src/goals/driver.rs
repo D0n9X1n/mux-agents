@@ -66,6 +66,8 @@ pub struct Driver {
     retry_at: BTreeMap<String, u64>,
     /// Events read while waiting between passes, for the next pass.
     pending: Vec<Value>,
+    /// The turn each address's last send went in at, for a settled clear.
+    last_turn: BTreeMap<String, u64>,
 }
 
 impl Driver {
@@ -78,6 +80,7 @@ impl Driver {
             down_since: None,
             retry_at: BTreeMap::new(),
             pending: Vec::new(),
+            last_turn: BTreeMap::new(),
         }
     }
 
@@ -146,6 +149,16 @@ impl Driver {
     }
 
     fn make(&mut self, host: &mut dyn Host, send: &Send, now: u64) {
+        if send.kind == Kind::Settle {
+            // Nothing to send: the clear is recorded as given, at the turn it last received.
+            let turn = self
+                .last_turn
+                .get(&send.address)
+                .copied()
+                .unwrap_or_default();
+            host.received(&send.address, Received { goal: None, turn });
+            return;
+        }
         self.request_id += 1;
         let nudge = matches!(send.kind, Kind::Nudge(_));
         let request = send_request(self.request_id, &send.terminal, &send.text, nudge);
@@ -168,12 +181,14 @@ impl Driver {
                     &now_want == want
                 }
                 Kind::Nudge(p) => v.nudged.get(&address) != Some(p),
+                Kind::Settle => false,
             }
         };
         let reply = host.send_checked(&mut check, &request);
         match reply.as_ref().map(sent) {
             Some(Sent::Received(turn)) => {
                 self.retry_at.remove(&send.address);
+                self.last_turn.insert(send.address.clone(), turn);
                 match &send.kind {
                     Kind::Deliver(goal) => host.received(
                         &send.address,
@@ -183,6 +198,7 @@ impl Driver {
                         },
                     ),
                     Kind::Nudge(p) => host.nudged(&send.address, *p),
+                    Kind::Settle => {}
                 }
             }
             _ => {
@@ -359,6 +375,34 @@ mod tests {
         host.now += 5_000;
         d.pass(&mut host);
         assert_eq!(host.sent.len(), 2, "one per idle period");
+    }
+
+    // A clear that cannot be given (Copilot has no goal to clear; an agent whose terminal is gone) is recorded as
+    // done without a send, so the keeper still ends once the record is empty.
+    #[test]
+    fn a_clear_no_client_can_take_is_recorded_and_the_keeper_ends() {
+        for gone in [false, true] {
+            let mut host = Script::new(with_goal("a"));
+            host.terminals[0]["foreground"]["name"] = "copilot".into();
+            let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+            d.pass(&mut host);
+            assert_eq!(host.sent.len(), 1, "the goal as a message");
+            host.view.as_mut().unwrap().goals = Goals::new(CORE);
+            if gone {
+                host.events =
+                    vec![json!({"seq": 9, "terminal": "t1", "type": "finished", "data": {}})];
+            }
+            assert_eq!(d.pass(&mut host), Next::Run);
+            assert_eq!(
+                host.sent.len(),
+                1,
+                "nothing to send for the clear (gone: {gone})"
+            );
+            assert!(
+                matches!(d.pass(&mut host), Next::End(_)),
+                "the keeper ends (gone: {gone})"
+            );
+        }
     }
 
     #[test]
