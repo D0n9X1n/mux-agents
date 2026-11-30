@@ -73,6 +73,35 @@ pub fn refusal(
     None
 }
 
+/// `mark <nonce> <spec>`: the spec read, checked, and run in place of this process by `exec` (which returns only
+/// on failure). `None` for anything else; otherwise the exit code of a refusal or a failed exec, with what to say.
+pub fn main_with(
+    args: &[String],
+    pane: Option<&str>,
+    exec: impl FnOnce(&[String]) -> std::io::Error,
+) -> Option<(i32, String)> {
+    let [verb, nonce, path] = args else {
+        return None;
+    };
+    if verb != "mark" {
+        return None;
+    }
+    let path = Path::new(path);
+    let spec = crate::state::fs::read_json(path)
+        .ok()
+        .flatten()
+        .and_then(|v| Spec::from_json(&v));
+    if let Some(why) = refusal(nonce, path, spec.as_ref(), pane) {
+        return Some((2, format!("mux-agent mark: {why}")));
+    }
+    let spec = spec.expect("checked");
+    let error = exec(&spec.argv);
+    Some((
+        127,
+        format!("mux-agent mark: {} did not start: {error}", spec.argv[0]),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +170,34 @@ mod tests {
             refusal(&n, &path, Some(&empty), Some("%3")),
             Some("the spec has no program")
         );
+    }
+
+    #[test]
+    fn main_runs_the_checked_program_or_says_why_not() {
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("mxm-{}", crate::util::hex_id().unwrap()));
+        std::fs::create_dir_all(d.join("specs")).unwrap();
+        let n = format!("swn-{}", "d".repeat(32));
+        let path = d.join("specs").join(format!("{n}.json"));
+        std::fs::write(&path, spec(&n).to_json().to_string()).unwrap();
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let p = path.to_str().unwrap();
+        let mut ran = None;
+        let out = main_with(&args(&["mark", &n, p]), Some("%3"), |argv| {
+            ran = Some(argv.to_vec());
+            std::io::Error::other("no such program")
+        });
+        assert_eq!(ran.as_deref(), Some(&spec(&n).argv[..]));
+        assert_eq!(out.map(|(c, _)| c), Some(127));
+        let refused = main_with(&args(&["mark", &n, p]), Some("%9"), |_| unreachable!());
+        assert_eq!(refused.map(|(c, _)| c), Some(2));
+        assert_eq!(main_with(&args(&["board"]), None, |_| unreachable!()), None);
+        assert_eq!(
+            main_with(&args(&["mark", &n]), None, |_| unreachable!()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
