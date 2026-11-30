@@ -15891,11 +15891,11 @@ mod tests {
     }
 
     // The tick never opens a bar itself (the reviewer's repro): another view window without one, the sidebar lock
-    // free, and a `split-window` that takes 350 ms. The walk hands that window to the worker, so the first frame is
-    // drawn within one poll interval, and the bar's split runs on a later pass.
+    // free, and a `split-window` that takes 350 ms. The walk hands that window to the worker, so a frame is drawn
+    // before the bar's split starts, and the split runs on a later pass. The test counts the frames drawn when the
+    // split starts, not wall-clock time, so a loaded machine cannot fail it.
     #[test]
     fn a_slow_split_for_another_window_never_delays_a_frame() {
-        use std::time::Instant;
         let (w, _) = keep_world(&["live", "live", "gone"], win("%1", in_place()));
         crate::agents::core_fixture::member(
             &w,
@@ -15914,34 +15914,32 @@ mod tests {
             ))
         });
         w.fakes.mux_first("#{==:#{@agent-role},sidebar}", 0, "", "");
-        let split_at = Rc::new(Cell::new(None::<Instant>));
-        let at = split_at.clone();
+        let frames = Rc::new(Cell::new(0usize));
+        let at_split = Rc::new(Cell::new(None::<usize>));
+        let (seen, at) = (frames.clone(), at_split.clone());
         w.fakes.mux_script("split-window", move |_| {
+            at.set(Some(seen.get()));
             std::thread::sleep(Duration::from_millis(350));
-            at.set(Some(Instant::now()));
             Ok(out(0, "", ""))
         });
         let caller = w.caller();
-        let start = Instant::now();
-        let mut first = None;
+        let drawn = frames.clone();
         run_watch(
             &w.ctx,
             &caller,
             Origin::Hand,
             Box::new(NoInput),
             &mut |_: &str| {
-                first.get_or_insert_with(Instant::now);
+                drawn.set(drawn.get() + 1);
                 Ok(())
             },
         );
-        let first = first.expect("a frame");
-        let late = first - start;
+        let started = at_split.get().expect("the bar's split ran");
         assert!(
-            late < Duration::from_millis(200),
-            "the first frame came after {late:?}"
+            started >= 1,
+            "a frame is drawn before the slow split starts: {started} frames"
         );
-        let split = split_at.get().expect("the bar's split ran");
-        assert!(split > first, "the split ran on a later pass");
+        assert!(frames.get() > started, "frames go on after the split");
     }
 
     // A watch never exits while its worker opens another window's bar: an open cut between its split and its mark
