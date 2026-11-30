@@ -54,14 +54,17 @@ pub fn guard_measured(windows: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A literal inside a format conditional: `#` as `##`, `,` as `#,` and `}` as `#}` (the multiplexer's own escapes).
+pub fn format_literal(text: &str) -> String {
+    crate::agents::registry::escape(text)
+}
+
 /// The guard's condition, a multiplexer format that is `1` only on the pane the board launched: its whole reported
-/// start command is exactly the report of `launched`, and its `@swarm-nonce` is `nonce` (both, never either). None
-/// when the launch string is one the board never makes (a value not quoted from the allowlist), or the token is not
-/// one. In a format, `#`, `,` and `}` are special: the allowlist and the token's form keep them out of both parts.
+/// start command is exactly the report of `launched`, and its `@swarm-nonce` is `nonce` (both, never either), each a
+/// format literal (`#`, `,` and `}` escaped). None when the token is not one.
 pub fn guard(launched: &str, nonce: &str) -> Option<String> {
-    let report = expected_report(launched);
-    let safe = |s: &str| !s.bytes().any(|b| matches!(b, b'#' | b',' | b'}' | b'{'));
-    (is_nonce(nonce) && safe(&report)).then(|| {
+    let report = format_literal(&expected_report(launched));
+    is_nonce(nonce).then(|| {
         format!(
             "#{{&&:#{{==:#{{pane_start_command}},{report}}},#{{==:#{{@swarm-nonce}},{nonce}}}}}"
         )
@@ -145,9 +148,9 @@ mod tests {
             )
         );
         assert_eq!(guard(&launched, "swn-short"), None);
-        // An allowlisted value can hold `,`, which a format reads as a separator: no guard for it.
+        // A comma in an allowlisted path is escaped as the format reads it (`#,`), never refused.
         let comma = command(&["/x/a,b", "mark", &n], false).unwrap();
-        assert_eq!(guard(&comma, &n), None);
+        assert!(guard(&comma, &n).unwrap().contains("/x/a#,b"));
     }
 
     #[test]

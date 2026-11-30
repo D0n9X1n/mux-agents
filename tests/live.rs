@@ -154,18 +154,21 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         };
         let nonce = quote::nonce().unwrap();
         let spec = |n: &str| dir.join("state").join("specs").join(format!("{n}.json"));
-        // The pane's program, as `mark` would be: takes the token and a spec path, and stays.
-        let agent = dir.join("bin").join("agent");
+        // The pane's program, as `mark` would be: takes the token and a spec path, and stays. Its folder's name holds
+        // a comma, which the guard escapes as the format reads it.
+        let tools = dir.join("tools,local");
+        std::fs::create_dir_all(&tools).unwrap();
+        let agent = tools.join("agent");
         std::fs::write(&agent, "#!/bin/sh\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         let agent = agent.to_str().unwrap().to_string();
-        let launched = quote::command(
+        let launched = panes::Launch::new(
             &[&agent, "mark", &nonce, spec("a").to_str().unwrap()],
             false,
         )
         .unwrap();
-        let next = quote::command(
+        let next = panes::Launch::new(
             &[&agent, "mark", &nonce, spec("b").to_str().unwrap()],
             false,
         )
@@ -198,7 +201,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
                 .lines()
                 .any(|l| l == pane)
         };
-        let ours = new_pane("ours", &launched);
+        let ours = new_pane("ours", launched.line());
         let foreign = new_pane(
             "foreign",
             &format!(
@@ -206,19 +209,19 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
                 spec("a").display()
             ),
         );
-        let theirs = new_pane("theirs", &launched);
+        let theirs = new_pane("theirs", launched.line());
         for pane in [&ours, &foreign, &theirs] {
             server.call(&["set-option", "-p", "-t", pane, "@swarm-nonce", &nonce]);
         }
         // The user respawned `theirs` with a program of their own: the token stays.
         server.call(&["respawn-pane", "-k", "-t", &theirs, "/bin/sh -c 'sleep 60'"]);
         let refresh = |pane: &str| {
-            let args = panes::refresh(pane, &launched, &nonce, &next).unwrap();
+            let args = panes::refresh(pane, &launched, &nonce, &next, false).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
         let kill = |pane: &str| {
-            let args = panes::kill(pane, &launched, &nonce).unwrap();
+            let args = panes::kill(pane, &launched, &nonce, false).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
@@ -245,14 +248,14 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         // The board's own pane: refreshed to the next launch, which the old guard no longer matches.
         refresh(&ours);
         server.wait("the refresh", || {
-            (start_of(&ours) == quote::expected_report(&next)).then_some(())
+            (start_of(&ours) == quote::expected_report(next.line())).then_some(())
         });
         kill(&ours);
         assert!(
             alive(&ours),
             "{mux:?}: the old guard still matched after the refresh"
         );
-        let args = panes::kill(&ours, &next, &nonce).unwrap();
+        let args = panes::kill(&ours, &next, &nonce, false).unwrap();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         server.call(&args);
         server.wait("the kill", || (!alive(&ours)).then_some(()));
@@ -289,8 +292,9 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
         .unwrap();
         std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let launched = quote::command(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
-        let other = quote::command(&["/bin/sh", "-c", "exit 4"], false).unwrap();
+        let launched =
+            panes::Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        let other = panes::Launch::new(&["/bin/sh", "-c", "exit 4"], false).unwrap();
         server.call(&["set-option", "-g", "remain-on-exit", "on"]);
         let new_pane = |command: &str| -> String {
             let pane = server
@@ -306,16 +310,29 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
                 .trim()
                 == "1"
         };
-        let retry = |pane: &str, launch: &str| {
-            let args = panes::retry(pane, launch, &nonce).unwrap();
+        let retry = |pane: &str, launch: &panes::Launch| {
+            let args = panes::retry(pane, launch, &nonce, false).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
         // The board's pane, dead after a failed start: the retry brings it back.
-        let ours = new_pane(&launched);
+        let ours = new_pane(launched.line());
         server.wait("the failed start", || dead(&ours).then_some(()));
-        std::thread::sleep(std::time::Duration::from_millis(panes::RETRY_MS));
+        // The retry runs when `Retry` says it is due: not before RETRY_MS after the launch, and once.
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
+        let mut when = panes::Retry::default();
+        when.refreshed(0);
+        assert!(
+            !when.due(ms().min(panes::RETRY_MS - 1)),
+            "{mux:?}: due before its delay"
+        );
+        while !when.due(ms()) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ms() >= panes::RETRY_MS);
         retry(&ours, &launched);
+        assert!(!when.due(ms() + panes::RETRY_MS), "{mux:?}: due twice");
         server.wait("the retried start", || (!dead(&ours)).then_some(()));
         let pid = server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]);
         // Running now (as a second marked job that took the pane would be): another retry leaves it as it is.
@@ -328,7 +345,7 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
             "{mux:?}: a running pane was respawned"
         );
         // Dead, but showing another launch: left dead.
-        let theirs = new_pane(&other);
+        let theirs = new_pane(other.line());
         server.wait("the other pane's end", || dead(&theirs).then_some(()));
         retry(&theirs, &launched);
         std::thread::sleep(std::time::Duration::from_millis(300));
