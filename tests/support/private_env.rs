@@ -39,5 +39,53 @@ pub fn fixture_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-/// Gives `cmd` a private environment under the fixture folder `dir`.
-pub fn private_env(_cmd: &mut Command, _dir: &Path) {}
+/// Variables removed by name besides every HC_*: a multiplexer endpoint, a state root and a Claude job folder.
+const REMOVED: [&str; 5] = [
+    "TMUX",
+    "TMUX_PANE",
+    "RMUX",
+    "MUX_AGENTS_STATE",
+    "CLAUDE_JOB_DIR",
+];
+
+/// Gives `cmd` a private environment under the fixture folder `dir`: every HC_* it would inherit or was given is
+/// removed by name (any case: Windows names ignore it), and so are `REMOVED`; HOME (on Windows also USERPROFILE,
+/// APPDATA and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh folders under `dir`, and HC_SESSION is a random
+/// `mt-<hex>`. Nothing else is cleared.
+pub fn private_env(cmd: &mut Command, dir: &Path) {
+    let given: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
+    for name in std::env::vars_os().map(|(k, _)| k).chain(given) {
+        let text = name.to_string_lossy();
+        if text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("HC_")) {
+            cmd.env_remove(&name);
+        }
+    }
+    for name in REMOVED {
+        cmd.env_remove(name);
+    }
+    let home = dir.join("home");
+    let run = dir.join("run");
+    for folder in [&home, &run] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    cmd.env("HOME", &home).env("XDG_RUNTIME_DIR", &run);
+    if cfg!(windows) {
+        let roaming = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        for folder in [&roaming, &local] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        cmd.env("USERPROFILE", &home)
+            .env("APPDATA", roaming)
+            .env("LOCALAPPDATA", local);
+    }
+    cmd.env(
+        "HC_SESSION",
+        format!("mt-{}", mux_agent::util::hex_id().unwrap()),
+    );
+}
