@@ -139,6 +139,129 @@ fn the_pane_guard_matches_only_the_pane_the_board_launched() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// Spec B decision 3: the guarded refresh and kill act on the board's own pane only. A foreign job with the same token
+// and the whole ` mark <nonce> ` sequence in its argument, and a pane the user respawned with another program, are
+// neither refreshed nor killed; the board's pane is refreshed (its new start command is the next launch) and killed.
+#[cfg(unix)]
+#[test]
+fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        let spec = |n: &str| dir.join("state").join("specs").join(format!("{n}.json"));
+        // The pane's program, as `mark` would be: takes the token and a spec path, and stays.
+        let agent = dir.join("bin").join("agent");
+        std::fs::write(&agent, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let agent = agent.to_str().unwrap().to_string();
+        let launched = quote::command(
+            &[&agent, "mark", &nonce, spec("a").to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+        let next = quote::command(
+            &[&agent, "mark", &nonce, spec("b").to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+        let new_pane = |name: &str, command: &str| -> String {
+            server
+                .call(&[
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "-n",
+                    name,
+                    command,
+                ])
+                .trim()
+                .to_string()
+        };
+        let start_of = |pane: &str| {
+            server
+                .call(&["display-message", "-p", "-t", pane, "#{pane_start_command}"])
+                .trim_end_matches('\n')
+                .to_string()
+        };
+        // Listed: `display-message -t` a pane that is gone falls back to the current one and succeeds.
+        let alive = |pane: &str| {
+            server
+                .call(&["list-panes", "-a", "-F", "#{pane_id}"])
+                .lines()
+                .any(|l| l == pane)
+        };
+        let ours = new_pane("ours", &launched);
+        let foreign = new_pane(
+            "foreign",
+            &format!(
+                "/bin/sh -c \"sleep 60\" \"/tmp/x mark {nonce} {}\"",
+                spec("a").display()
+            ),
+        );
+        let theirs = new_pane("theirs", &launched);
+        for pane in [&ours, &foreign, &theirs] {
+            server.call(&["set-option", "-p", "-t", pane, "@swarm-nonce", &nonce]);
+        }
+        // The user respawned `theirs` with a program of their own: the token stays.
+        server.call(&["respawn-pane", "-k", "-t", &theirs, "/bin/sh -c 'sleep 60'"]);
+        let refresh = |pane: &str| {
+            let args = panes::refresh(pane, &launched, &nonce, &next).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        let kill = |pane: &str| {
+            let args = panes::kill(pane, &launched, &nonce).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        let (foreign_before, theirs_before) = (start_of(&foreign), start_of(&theirs));
+        for pane in [&foreign, &theirs] {
+            refresh(pane);
+            kill(pane);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            alive(&foreign) && alive(&theirs),
+            "{mux:?}: another pane was killed"
+        );
+        assert_eq!(
+            start_of(&foreign),
+            foreign_before,
+            "{mux:?}: a foreign pane was refreshed"
+        );
+        assert_eq!(
+            start_of(&theirs),
+            theirs_before,
+            "{mux:?}: the user's pane was refreshed"
+        );
+        // The board's own pane: refreshed to the next launch, which the old guard no longer matches.
+        refresh(&ours);
+        server.wait("the refresh", || {
+            (start_of(&ours) == quote::expected_report(&next)).then_some(())
+        });
+        kill(&ours);
+        assert!(
+            alive(&ours),
+            "{mux:?}: the old guard still matched after the refresh"
+        );
+        let args = panes::kill(&ours, &next, &nonce).unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        server.call(&args);
+        server.wait("the kill", || (!alive(&ours)).then_some(()));
+        assert!(alive(&foreign) && alive(&theirs), "{mux:?}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
