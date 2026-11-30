@@ -49,6 +49,8 @@ pub trait Host {
     /// Records what one agent received, or the period it was nudged for, under the goals lock.
     fn received(&mut self, address: &str, got: Received);
     fn nudged(&mut self, address: &str, period: Period);
+    /// Waits `ms` (the core gave no events to wait on: it is down).
+    fn sleep_ms(&mut self, ms: u64);
 }
 
 /// How long the keeper waits for events between passes.
@@ -213,9 +215,12 @@ impl Driver {
             if let Next::End(why) = self.pass(host) {
                 return why;
             }
-            // What arrives while waiting is kept for the next pass, never dropped.
-            let waited = host.events(PASS_MS).unwrap_or_default();
-            self.pending.extend(waited);
+            // What arrives while waiting is kept for the next pass, never dropped. A core that does not answer gives
+            // nothing to wait on: the pass is waited out, so the core is asked about once a pass, never in a spin.
+            match host.events(PASS_MS) {
+                Some(waited) => self.pending.extend(waited),
+                None => host.sleep_ms(PASS_MS),
+            }
         }
     }
 }
@@ -247,6 +252,7 @@ mod tests {
         /// After a send is received, the goals are cleared from the record (so `run` ends).
         clear_after_send: bool,
         waits: u32,
+        hellos: u32,
     }
 
     impl Script {
@@ -268,6 +274,7 @@ mod tests {
                 waited: vec![],
                 clear_after_send: false,
                 waits: 0,
+                hellos: 0,
             }
         }
     }
@@ -280,12 +287,20 @@ mod tests {
             self.view.clone()
         }
         fn hello(&mut self) -> Option<String> {
+            self.hellos += 1;
+            assert!(
+                self.hellos < 1_000,
+                "the loop spins: {} hellos",
+                self.hellos
+            );
             self.hello.clone()
         }
         fn terminals(&mut self) -> Option<Vec<Value>> {
             Some(self.terminals.clone())
         }
         fn events(&mut self, wait_ms: u64) -> Option<Vec<Value>> {
+            // A core that does not answer has no events, at once (as the link answers a refused connect).
+            self.hello.as_ref()?;
             if wait_ms > 0 {
                 self.now += wait_ms;
                 self.waits += 1;
@@ -327,6 +342,9 @@ mod tests {
             if let Some(v) = &mut self.view {
                 v.nudged.insert(address.into(), period);
             }
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            self.now += ms;
         }
     }
 
@@ -403,6 +421,24 @@ mod tests {
                 "the keeper ends (gone: {gone})"
             );
         }
+    }
+
+    // With its core down, the loop still waits a pass between looks (the link answers at once), and ends after the
+    // grace, having asked the core about once a pass.
+    #[test]
+    fn a_down_core_is_asked_once_a_pass_and_the_keeper_ends_after_the_grace() {
+        let mut host = Script::new(with_goal("a"));
+        host.hello = None;
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        let started = host.now;
+        assert_eq!(d.run(&mut host), "the core is gone");
+        assert!(host.now - started >= GRACE, "ended before the grace");
+        assert!(
+            host.hellos as u64 <= GRACE / PASS_MS + 2,
+            "{} hellos",
+            host.hellos
+        );
+        assert!(host.sent.is_empty());
     }
 
     #[test]
