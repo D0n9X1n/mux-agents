@@ -498,9 +498,7 @@ impl<'a> RetryCase<'a> {
     /// The guarded refresh to the board's launch, then its failed start (the pane dead).
     fn refresh_fails(&self) {
         use mux_agent::session::panes;
-        self.run(
-            panes::refresh(&self.pane, &self.before, &self.nonce, &self.launched).unwrap(),
-        );
+        self.run(panes::refresh(&self.pane, &self.before, &self.nonce, &self.launched).unwrap());
         self.server
             .wait("the failed start", || self.dead().then_some(()));
     }
