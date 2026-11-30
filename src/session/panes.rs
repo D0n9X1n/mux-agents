@@ -112,7 +112,8 @@ fn guarded(
     extra: &str,
     action: &str,
 ) -> Result<Vec<String>, Refused> {
-    if quote::guard_measured(windows).is_err() {
+    // A Windows build refuses whatever the caller says; elsewhere `windows` names a Windows rmux.
+    if quote::guard_measured(windows || cfg!(windows)).is_err() {
         return Err(Refused::NotMeasuredOnWindows);
     }
     if !pane_id(pane) {
@@ -187,7 +188,23 @@ mod launch_tests {
         assert!(Launch::new::<&str>(&[], false).is_err());
     }
 
+    // A brace never reaches the guard's format: the allowlist refuses it in any value, so only a comma (and the `"`
+    // and `\` of the report) is ever escaped there.
+    #[test]
+    fn a_brace_in_any_value_is_refused_by_the_allowlist() {
+        for windows in [false, true] {
+            for bad in ["/opt/a}b/agent", "/opt/a{b/agent", "#{pane_id}", "}"] {
+                assert!(
+                    Launch::new(&[bad, "mark", &n()], windows).is_err(),
+                    "{bad:?} on windows={windows}"
+                );
+                assert!(Launch::new(&["/x/agent", bad], windows).is_err(), "{bad:?}");
+            }
+        }
+    }
+
     // A comma in a path is escaped in the guard, never refused: the board's pane under such a path is still its own.
+    #[cfg(not(windows))]
     #[test]
     fn a_comma_in_a_path_still_guards() {
         let l = Launch::new(&["/opt/tools,local/agent", "mark", &n()], false).unwrap();
@@ -234,11 +251,32 @@ mod launch_tests {
             kill("t:0", &l, "bad", true),
             Err(Refused::NotMeasuredOnWindows)
         );
+        #[cfg(not(windows))]
         assert!(refresh("%3", &l, &n(), &l, false).is_ok());
+    }
+
+    // A Windows build refuses every guarded command whatever its caller says: the refusal never rests on a flag.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_build_refuses_even_when_told_it_is_not_windows() {
+        let l = Launch::new(&["/x/agent", "mark", &n()], false).unwrap();
+        assert_eq!(
+            kill("%3", &l, &n(), false),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert_eq!(
+            refresh("%3", &l, &n(), &l, false),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert_eq!(
+            retry("%3", &l, &n(), false),
+            Err(Refused::NotMeasuredOnWindows)
+        );
     }
 }
 
-#[cfg(test)]
+// The commands as built where the guard is measured: never on a Windows build, which refuses them all.
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

@@ -3,7 +3,8 @@
 //! pane ownership token has a fixed form.
 
 /// Whether `value` may go into a multiplexer command string: ASCII letters, digits, `/ . _ - + : @ ,` and space, and
-/// on Windows `\`. Empty is allowed (an empty argument).
+/// on Windows `\`. Empty is allowed (an empty argument). A comma is escaped in the guard's format; braces are refused
+/// by the allowlist, so no `{` or `}` ever reaches it.
 pub fn allowed(value: &str, windows: bool) -> bool {
     value.bytes().all(|b| {
         b.is_ascii_alphanumeric()
@@ -64,7 +65,8 @@ pub fn format_literal(text: &str) -> String {
 
 /// The guard's condition, a multiplexer format that is `1` only on the pane the board launched: its whole reported
 /// start command is exactly the report of `launched`, and its `@swarm-nonce` is `nonce` (both, never either), each a
-/// format literal (`#`, `,` and `}` escaped). None when the token is not one.
+/// format literal. A comma is escaped in the guard's format; braces are refused by the allowlist, so a launch string
+/// holds none (`format_literal` escapes `}` all the same). None when the token is not one.
 pub fn guard(launched: &str, nonce: &str) -> Option<String> {
     let report = format_literal(&expected_report(launched));
     is_nonce(nonce).then(|| {

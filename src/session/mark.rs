@@ -107,8 +107,61 @@ pub fn program_env(
     out
 }
 
-/// `mark <nonce> <spec>`: the spec path checked against this state root before it is read, the spec read and
-/// checked, then run in place of this process by `exec` (which returns only on failure) with its own environment.
+#[cfg(unix)]
+const NOT_PRIVATE: &str = "the spec file is not a private file";
+
+/// The spec at `path` (the token's, under `state_root`), read only through a handle that is that very file: the
+/// `specs` folder a real folder (never a link), the file opened without following a link at its name, and the open
+/// handle (fstat, never a second lookup by name) a regular file of this user that no group or other user may write.
+/// `Ok(None)` when there is none or it is not a spec; `Err` with why when it is not a private file.
+#[cfg(unix)]
+fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static str> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match std::fs::symlink_metadata(state_root.join("specs")) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err("the specs folder is a link or not a folder"),
+        Err(_) => return Ok(None),
+    }
+    // O_NONBLOCK: a FIFO at the name opens at once, and fails the regular-file check below.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(NOT_PRIVATE),
+        Err(_) => return Ok(None),
+    };
+    let meta = file.metadata().map_err(|_| NOT_PRIVATE)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(NOT_PRIVATE);
+    }
+    let max = crate::state::fs::STATE_MAX;
+    let mut bytes = Vec::new();
+    if file.take(max + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes)
+        .ok()
+        .and_then(|v| Spec::from_json(&v)))
+}
+
+/// shortcut: Windows has no `mark` entry yet (`main` is Unix only), so its spec is read by name, with no link or
+/// owner check; the Windows entry needs its own private read before it is wired.
+#[cfg(not(unix))]
+fn read_spec(_state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static str> {
+    Ok(crate::state::fs::read_json(path)
+        .ok()
+        .flatten()
+        .and_then(|v| Spec::from_json(&v)))
+}
+
+/// `mark <nonce> <spec>`: the spec path checked against this state root before it is read, the spec read through
+/// a private handle (`read_spec`) and checked, then run in place of this process by `exec` (which returns only on
+/// failure) with its own environment.
 /// `None` for anything else; otherwise the exit code of a refusal or a failed exec, with what to say.
 pub fn main_with(
     args: &[String],
@@ -127,10 +180,10 @@ pub fn main_with(
     if quote::spec_path(state_root, nonce).as_deref() != Some(path) {
         return Some((2, "mux-agent mark: the spec file is not the token's".into()));
     }
-    let spec = crate::state::fs::read_json(path)
-        .ok()
-        .flatten()
-        .and_then(|v| Spec::from_json(&v));
+    let spec = match read_spec(state_root, path) {
+        Ok(spec) => spec,
+        Err(why) => return Some((2, format!("mux-agent mark: {why}"))),
+    };
     if let Some(why) = refusal(nonce, path, state_root, spec.as_ref(), place) {
         return Some((2, format!("mux-agent mark: {why}")));
     }
@@ -363,6 +416,11 @@ mod tests {
         let n = format!("swn-{}", "d".repeat(32));
         let path = root.join("specs").join(format!("{n}.json"));
         std::fs::write(&path, spec(&n).to_json().to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let p = path.to_str().unwrap();
         let mut ran = None;
@@ -392,5 +450,110 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// The spec is read only through a handle that is the token's own file: never through a link at its name or at the
+// specs folder, never a file another user owns or anyone else may write. Each is refused before any exec.
+#[cfg(all(test, unix))]
+mod open_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    const SOCKET: &str = "/tmp/tmux-501/srv";
+
+    struct Root(PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn root() -> Root {
+        let r = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("mxo-{}", crate::util::hex_id().unwrap()));
+        std::fs::create_dir_all(r.join("specs")).unwrap();
+        Root(r)
+    }
+
+    fn n() -> String {
+        format!("swn-{}", "9".repeat(32))
+    }
+
+    fn write_spec(file: &Path) {
+        let spec = Spec {
+            nonce: n(),
+            pane: "%3".into(),
+            socket: SOCKET.into(),
+            core: None,
+            argv: vec!["/bin/true".into()],
+        };
+        std::fs::write(file, spec.to_json().to_string()).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn run(root: &Path) -> Option<(i32, String)> {
+        let path = quote::spec_path(root, &n()).unwrap();
+        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let here = Some(Place {
+            pane: "%3",
+            socket: SOCKET,
+        });
+        main_with(&args, root, here, |_| {
+            panic!("exec ran a spec that was refused")
+        })
+    }
+
+    #[test]
+    fn a_spec_that_is_a_link_is_refused() {
+        let r = root();
+        let elsewhere = r.0.join("elsewhere.json");
+        write_spec(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, quote::spec_path(&r.0, &n()).unwrap()).unwrap();
+        let (code, why) = run(&r.0).unwrap();
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("not a private file"), "{why}");
+    }
+
+    #[test]
+    fn a_specs_folder_that_is_a_link_is_refused() {
+        let r = root();
+        let real = r.0.join("real-specs");
+        std::fs::create_dir_all(&real).unwrap();
+        write_spec(&real.join(format!("{}.json", n())));
+        std::fs::remove_dir_all(r.0.join("specs")).unwrap();
+        std::os::unix::fs::symlink(&real, r.0.join("specs")).unwrap();
+        let (code, why) = run(&r.0).unwrap();
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("specs folder"), "{why}");
+    }
+
+    #[test]
+    fn a_spec_others_may_write_is_refused() {
+        let r = root();
+        let path = quote::spec_path(&r.0, &n()).unwrap();
+        write_spec(&path);
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (code, why) = run(&r.0).unwrap();
+            assert_eq!(code, 2, "{mode:o}: {why}");
+            assert!(why.contains("not a private file"), "{mode:o}: {why}");
+        }
+        // The same file, private again: run.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let path_s = path.to_str().unwrap().to_string();
+        let mut ran = false;
+        let here = Some(Place {
+            pane: "%3",
+            socket: SOCKET,
+        });
+        let out = main_with(&["mark".into(), n(), path_s], &r.0, here, |_| {
+            ran = true;
+            std::io::Error::other("not run")
+        });
+        assert!(ran, "{out:?}");
     }
 }

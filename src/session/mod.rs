@@ -201,21 +201,33 @@ pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
     }
 }
 
+/// `session` as its record, only when `read` would take it back as it is: the same rules, refused with the same
+/// error, so nothing is written that a later read refuses.
+fn record(session: &Session) -> Res<Value> {
+    record_name(&session.name)?;
+    let v = session.to_json();
+    if Session::from_json(&v).as_ref() != Some(session) {
+        return Err(unreadable(&session.name));
+    }
+    Ok(v)
+}
+
 /// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
 /// makes it.
 pub fn claim(root: &Path, session: &Session) -> Res<bool> {
-    record_name(&session.name)?;
+    let v = record(session)?;
     private_registry(root, true)?;
-    fs::claim_json(&path(root, &session.name), &session.to_json())
+    fs::claim_json(&path(root, &session.name), &v)
 }
 
-/// Replaces a registered record (the caller holds the session's op lock).
+/// Replaces the registered record of `session.name` (the caller holds the session's op lock); refused when that
+/// name has no record, so an update never registers a session.
 pub fn update(root: &Path, session: &Session) -> Res<()> {
-    record_name(&session.name)?;
-    if private_registry(root, false)?.is_none() {
+    let v = record(session)?;
+    if read(root, &session.name)?.is_none() {
         return Err(Refusal::internal("that session is not registered"));
     }
-    fs::write_json_durable(&path(root, &session.name), &session.to_json())
+    fs::write_json_durable(&path(root, &session.name), &v)
 }
 
 /// Every registered session, by name. One record that is not readable is an error: a pick that skipped it could

@@ -360,7 +360,8 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
 
 // Spec B decision 1: `open`'s multiplexer side. The session is made and marked in one sequence with its core; then
 // every HC_* is scrubbed from the global environment (a server copies the starting client's) and from the
-// session's, except the session's own HC_SESSION. A window opened in it afterwards sees only that core.
+// session's, HC_SESSION included, and the same sequence sets the session's own core again. A value with a CR is no
+// core: it is replaced too. The session's environment, and a window opened in it afterwards, hold only that core.
 #[cfg(unix)]
 #[test]
 fn open_makes_a_marked_session_and_leaves_only_its_core() {
@@ -389,6 +390,22 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
             "1",
             "{mux:?}"
         );
+        assert_eq!(
+            server
+                .call(&["show-options", "-wv", "-t", "=eng:", "remain-on-exit"])
+                .trim(),
+            "off",
+            "{mux:?}: the first window keeps its panes"
+        );
+        // The session's own HC_SESSION, its value the core and a CR: a parsed value would pass as the core.
+        server.call(&[
+            "set-environment",
+            "-t",
+            "=eng:",
+            "HC_SESSION",
+            "sw-0123abcd\r",
+        ]);
+        server.call(&["set-environment", "-t", "=eng:", "HC_SCOPE", "x"]);
         for session in [None, Some("eng")] {
             let mut list = vec!["show-environment"];
             let target;
@@ -399,14 +416,26 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
                 }
                 None => list.push("-g"),
             }
-            let vars = open::hc_vars(server.call(&list).as_bytes(), false);
-            let scrub = open::scrub(&vars, session.map(|s| (s, "sw-0123abcd")), false);
+            let vars = open::hc_vars(&server.call_os(&os(&list)), false);
+            let scrub = open::scrub(&vars, session.map(|s| (s, "sw-0123abcd")), false).unwrap();
             if !scrub.is_empty() {
                 server.call_os(&scrub);
             }
         }
-        let global = open::hc_vars(server.call(&["show-environment", "-g"]).as_bytes(), false);
+        let global = open::hc_vars(&server.call_os(&os(&["show-environment", "-g"])), false);
         assert!(global.is_empty(), "{mux:?}: global HC_* left: {global:?}");
+        // Read raw, split at newlines only: a CR left in the value would show.
+        let session = server.call_os(&os(&["show-environment", "-t", "=eng:"]));
+        let hc: Vec<&[u8]> = session
+            .split(|&b| b == b'\n')
+            .filter(|l| l.starts_with(b"HC_") || l.starts_with(b"-HC_"))
+            .collect();
+        assert_eq!(
+            hc,
+            [&b"HC_SESSION=sw-0123abcd"[..]],
+            "{mux:?}: the session's HC_* after the scrub: {:?}",
+            String::from_utf8_lossy(&session)
+        );
         let env = dir.join("window-env");
         server.call(&[
             "new-window",
@@ -420,15 +449,22 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
                 .ok()
                 .filter(|t| t.contains("PATH="))
         });
-        let hc: Vec<&str> = seen.lines().filter(|l| l.starts_with("HC_")).collect();
+        let hc: Vec<&str> = seen.split('\n').filter(|l| l.starts_with("HC_")).collect();
         assert_eq!(hc, ["HC_SESSION=sw-0123abcd"], "{mux:?}");
         ran += 1;
     }
     assert!(ran > 0, "no multiplexer was installed");
 }
 
-// Spec B decision 1: `open` finds its session by exact name and mark. `=<name>` never matches a longer name by
-// prefix; a session of that name the user made (no `@swarm-session`) is refused; ours is found.
+#[cfg(unix)]
+fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
+    args.iter().map(std::ffi::OsString::from).collect()
+}
+
+// Spec B decision 1: `open` finds its session by its exact name in one listing of the server's sessions, never by
+// a target: on tmux 3.2a and 3.8 `has-session -t =<name>` also resolves an attached client's name (`=ttys001`,
+// measured). Neither a longer name nor a client's answers for a name; a session of that name the user made (no
+// `@swarm-session`) is refused; ours is found.
 #[cfg(unix)]
 #[test]
 fn open_finds_only_its_own_marked_session_by_exact_name() {
@@ -439,27 +475,30 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
         let Some(server) = Server::start(mux, &dir) else {
             continue;
         };
-        // The production builders: exact-name lookup and the mark read.
-        let look = |name: &str| {
-            let has: Vec<String> = open::has_session(name)
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            let exists = server
-                .try_call(&has.iter().map(String::as_str).collect::<Vec<_>>())
-                .status
-                .success();
-            let marked = exists.then(|| {
-                String::from_utf8(server.call_os(&open::mark_of(name)))
-                    .unwrap()
-                    .trim()
-                    .to_string()
-            });
-            open::found(exists, marked.as_deref(), true)
-        };
+        // The production builders: one listing, the exact-name find.
+        let look =
+            |name: &str| open::found(open::find(&server.call_os(&open::sessions()), name), true);
         // A longer name never answers for a shorter one.
         server.call(&["new-session", "-d", "-s", "engx", "sh"]);
-        assert_eq!(look("eng"), Found::Create, "{mux:?}: =eng matched engx");
+        assert_eq!(look("eng"), Found::Create, "{mux:?}: eng matched engx");
+        // A client attached to engx: its name (and its tty's) is no session.
+        let client = TtyClient::attach(&server, "=engx");
+        let name = server.wait("the client", || {
+            let c = server.call(&["list-clients", "-F", "#{client_name}"]);
+            c.lines()
+                .next()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+        });
+        let short = name.rsplit('/').next().unwrap().to_string();
+        for n in [name.as_str(), short.as_str()] {
+            assert_eq!(
+                open::find(&server.call_os(&open::sessions()), n),
+                (false, false),
+                "{mux:?}: client {n} found as a session"
+            );
+        }
+        drop(client);
         // The user's own session of that name: refused.
         server.call(&["new-session", "-d", "-s", "eng", "sh"]);
         assert!(matches!(look("eng"), Found::Refused(_)), "{mux:?}");
@@ -468,13 +507,100 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
         let create = open::create("eng", "sw-0123abcd", &first);
         server.call_os(&create);
         assert_eq!(look("eng"), Found::Ours, "{mux:?}");
+        assert_eq!(
+            look("engx"),
+            Found::Refused("a session of that name is not one of ours")
+        );
         ran += 1;
     }
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+/// A real client attached to `target` on a pty of its own (so it has a client name, `/dev/ttys<n>`); killed on drop.
+#[cfg(unix)]
+struct TtyClient {
+    child: support::bounded::Watched,
+    _master: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl TtyClient {
+    fn attach(server: &Server, target: &str) -> TtyClient {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `ptsname` returned for it,
+        // read before any other call (no other thread of this binary calls `ptsname` meanwhile).
+        let (master, slave) = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(
+                master >= 0,
+                "posix_openpt: {}",
+                std::io::Error::last_os_error()
+            );
+            let master = OwnedFd::from_raw_fd(master);
+            let fd = master.as_raw_fd();
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            assert_eq!(libc::grantpt(fd), 0, "grantpt");
+            assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null(), "ptsname");
+            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            assert!(
+                slave >= 0,
+                "open slave: {}",
+                std::io::Error::last_os_error()
+            );
+            (master, OwnedFd::from_raw_fd(slave))
+        };
+        let size = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `size` is valid for the call.
+        let set = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+        assert_eq!(set, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+        let mut attach = Command::new(server.binary());
+        attach
+            .arg("-S")
+            .arg(server.socket())
+            .args(["attach", "-t", target])
+            .env_clear()
+            .env("TERM", "xterm-256color")
+            .env("HOME", server.dir().join("home"))
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: the hook only calls setsid and ioctl, both async-signal-safe: the pty becomes the client's
+        // controlling terminal.
+        unsafe {
+            attach.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = support::bounded::spawn(&mut attach, support::bounded::HELD).unwrap();
+        TtyClient {
+            child,
+            _master: master,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TtyClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 // Spec B decision 3: `mux-agent mark <token> <spec>` runs the spec's program only in the pane the spec names; in any
-// other pane it refuses and runs nothing.
+// other pane it refuses and runs nothing. The program it runs gets only its spec's core of every HC_*.
 #[cfg(unix)]
 #[test]
 fn mark_runs_its_spec_only_in_its_own_pane() {
@@ -543,6 +669,51 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
             1,
             "{mux:?}: a spec ran in a pane it was not written for"
         );
+        // The program's environment is its spec's: the pane's HC_* (the server's own core, and another core's left
+        // in the global environment) all dropped, and only the spec's core given.
+        for (k, v) in [
+            ("HC_SOCKET", "/elsewhere/h.sock"),
+            ("HC_TERMINAL_ID", "t9"),
+            ("HC_SESSION", "other"),
+        ] {
+            server.call(&["set-environment", "-g", k, v]);
+        }
+        let env = dir.join("program-env");
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", "sh"])
+            .trim()
+            .to_string();
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&state, &nonce).unwrap();
+        let program = mark::Spec {
+            nonce: nonce.clone(),
+            pane: pane.clone(),
+            socket: server.socket().to_string_lossy().into_owned(),
+            core: Some("sw-0123abcd".into()),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "env > '{}.tmp'; mv '{0}.tmp' '{0}'; sleep 30",
+                    env.display()
+                ),
+            ],
+        };
+        std::fs::write(&spec, program.to_json().to_string()).unwrap();
+        let line = quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+        let inherited = server.call(&["show-environment", "-g"]);
+        assert!(
+            inherited.contains("HC_TERMINAL_ID=t9"),
+            "{mux:?}: {inherited}"
+        );
+        server.call(&["respawn-pane", "-k", "-t", &pane, &line]);
+        let seen = server.wait("the program's environment", || {
+            std::fs::read_to_string(&env)
+                .ok()
+                .filter(|t| t.contains("PATH="))
+        });
+        let hc: Vec<&str> = seen.split('\n').filter(|l| l.starts_with("HC_")).collect();
+        assert_eq!(hc, ["HC_SESSION=sw-0123abcd"], "{mux:?}: {seen}");
         ran += 1;
     }
     assert!(ran > 0, "no multiplexer was installed");

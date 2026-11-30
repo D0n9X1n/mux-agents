@@ -335,3 +335,46 @@ fn register_refuses_a_core_id_another_session_has() {
     assert!(stale.is_err(), "a core that was already running");
     assert_eq!(read(&d.0, "ops").unwrap(), None);
 }
+
+// A record read would refuse is never written: claim and update check it with read's own rules, and refuse it with
+// read's error, before anything reaches the folder.
+#[test]
+fn claim_and_update_write_only_what_read_accepts() {
+    let d = Dir(temp());
+    let mut no_core = session("eng", "sw-0123abcd");
+    no_core.core = None;
+    let refused = claim(&d.0, &no_core).unwrap_err();
+    assert_eq!(refused, unreadable("eng"));
+    assert!(
+        !path(&d.0, "eng").exists(),
+        "claim wrote a record read refuses"
+    );
+    let mut default = session("default", "sw-0123abcd");
+    assert!(claim(&d.0, &default).is_err(), "default with a core");
+    default.core = None;
+    default.hc_socket = Some("/x/h.sock".into());
+    assert!(claim(&d.0, &default).unwrap());
+    // update: the same rules, and the record on disk is left as it was.
+    let good = session("eng", "sw-0123abcd");
+    assert!(claim(&d.0, &good).unwrap());
+    let mut with_socket = good.clone();
+    with_socket.hc_socket = Some("/x/h.sock".into());
+    assert_eq!(update(&d.0, &with_socket).unwrap_err(), unreadable("eng"));
+    assert_eq!(update(&d.0, &no_core).unwrap_err(), unreadable("eng"));
+    let mut bad_core = good.clone();
+    bad_core.core = Some("not-ours".into());
+    assert!(update(&d.0, &bad_core).is_err());
+    assert_eq!(read(&d.0, "eng").unwrap(), Some(good));
+}
+
+// update replaces only the record of a session already registered under that name; a name never claimed is
+// refused and no record is made for it.
+#[test]
+fn update_replaces_only_a_registered_record() {
+    let d = Dir(temp());
+    assert!(claim(&d.0, &session("eng", "sw-00000001")).unwrap());
+    let refused = update(&d.0, &session("ops", "sw-00000002"));
+    assert!(refused.is_err(), "updated a session never claimed");
+    assert!(!path(&d.0, "ops").exists(), "update made a record");
+    assert_eq!(read(&d.0, "ops").unwrap(), None);
+}

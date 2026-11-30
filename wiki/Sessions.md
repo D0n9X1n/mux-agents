@@ -18,6 +18,8 @@ Each session is one file, `<state root>/sessions/<name>.json`, in a private fold
 | refused names | `default`, and the Windows device names (`con`, `nul`, `com1` … `lpt9`) |
 | two at once | of two `new` of one name, exactly one makes the record |
 | a record that is not readable | an error, never read as absent |
+| a record read would refuse | never written: `claim` and `update` check it by the same rules first |
+| an update of a name never claimed | refused, and no record is made |
 
 ## Its core
 
@@ -27,17 +29,19 @@ Every hc call made for a session drops every inherited `HC_*` variable (by its b
 
 ## Its multiplexer session
 
-`open` (planned) will make the multiplexer session `=<name>` in one command sequence: made with `HC_SESSION` set to its core, marked `@swarm-session`, kept when nothing is attached, its panes not kept after they end. Its first program is a `mark` launch, so the program gets its environment from its spec, never from the server. Then every `HC_*` is removed from the server's global environment and from the session's: by its bytes, in any case on Windows. Only the session's own `HC_SESSION` is kept, and only while its value is the registered core: a server copies the environment of the client that started it.
+`open` (planned) will make the multiplexer session `=<name>` in one command sequence: made with `HC_SESSION` set to its core, marked `@swarm-session`, kept when nothing is attached. `remain-on-exit off` is a window option, so it covers only the session's first window; every window the board makes must set it too, and slice 4, which makes them, pins that with its own test. Its first program is a `mark` launch, so the program gets its environment from its spec, never from the server.
 
-`open` will find a session only by its exact name (`=<name>`) and its mark. A session of that name you made yourself is refused, and so is one alive on another multiplexer server.
+Then every `HC_*` is removed from the server's global environment and from the session's, `HC_SESSION` included: by its bytes, in any case on Windows. In the session, the same command sequence then sets `HC_SESSION` to the registered core, so nothing is kept by comparing a value (a value with a CR, or one cut at a newline, never passes as the core): a server copies the environment of the client that started it. A variable name with any byte outside `A-Z`, `a-z`, `0-9` and `_` (the multiplexer reads `HC_SCOPE;` as the end of a command) refuses the whole scrub, and none of it runs.
+
+`open` will find a session only in one listing of the server's sessions, by its exact name and its mark: never through a target, since `has-session -t =<name>` also resolves an attached client's name (`=ttys001`) on tmux 3.2a and 3.8. A longer name never answers for a shorter one. A session of that name you made yourself is refused, and so is one alive on another multiplexer server.
 
 ## Panes the board starts
 
-Every pane the board starts runs one command string, `"<mux-agent>" "mark" "<token>" "<spec file>"`. Each value is checked first: only ASCII letters, digits, `/ . _ - + : @ ,` and space (and `\` on Windows) may appear, and each value is its own double-quoted argument. The token is `swn-` and 32 hex, and the spec file is `<state>/specs/<token>.json`, so no other spec path holds it. `mark` runs the spec's program only in the pane and on the multiplexer server the spec names (its socket, from `RMUX` or `TMUX`), and only from the spec under its own state root, checked before it is read. The program gets the pane's environment without any `HC_*`, plus the session's `HC_SESSION` when the spec names a core.
+Every pane the board starts runs one command string, `"<mux-agent>" "mark" "<token>" "<spec file>"`. Each value is checked first: only ASCII letters, digits, `/ . _ - + : @ ,` and space (and `\` on Windows) may appear, and each value is its own double-quoted argument. A comma is escaped in the guard's format; braces are refused by the allowlist. The token is `swn-` and 32 hex, and the spec file is `<state>/specs/<token>.json`, so no other spec path holds it. `mark` runs the spec's program only in the pane and on the multiplexer server the spec names (its socket, from `RMUX` or `TMUX`), and only from the spec under its own state root, checked before it is read. The spec is read only through a handle that is that file: the `specs` folder must be a real folder, not a link; the file is opened without following a link at its name; and the open file must be a regular file you own that neither your group nor other users may write. Anything else is refused and nothing runs. The program gets the pane's environment without any `HC_*`, plus the session's `HC_SESSION` when the spec names a core.
 
 The board refreshes, kills or retries a pane only through `if-shell -F` with a guard that holds two things:
 
 - the pane's whole `#{pane_start_command}` is exactly what the multiplexer reports for the board's launch string (tmux 3.8, tmux 3.2a and rmux wrap it in `"` and write each `"` in it as `\"`; measured), and
 - the pane's `@swarm-nonce` is its token.
 
-There is no pattern match and no fallback. A foreign program whose argument holds ` mark <token> `, or a pane you respawned with another program, is never touched. The one retry, 300 ms after a refresh, runs only when the guard holds and the pane has no process (`#{pane_dead}`). A window or a session is never a target. On Windows rmux every guarded command is refused, by name ("guarded pane commands are not measured on Windows rmux yet"), until its report is measured there.
+There is no pattern match and no fallback. A foreign program whose argument holds ` mark <token> `, or a pane you respawned with another program, is never touched. The one retry, 300 ms after a refresh, runs only when the guard holds and the pane has no process (`#{pane_dead}`). A window or a session is never a target. On Windows rmux, and in any Windows build whatever its caller says, every guarded command is refused, by name ("guarded pane commands are not measured on Windows rmux yet"), until its report is measured there.
