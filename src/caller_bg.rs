@@ -79,9 +79,19 @@ pub(crate) fn refusal(ctx: &Ctx) -> Refusal {
     }
 }
 
-/// `text` as one PowerShell single-quoted string.
+/// `text` as one PowerShell single-quoted string. PowerShell ends such a string at any of five marks, ' and the
+/// typographic ‘ ’ ‚ ‛, so each one inside is doubled.
 pub(crate) fn powershell_quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    const MARKS: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+    let mut out = String::from("'");
+    for ch in text.chars() {
+        out.push(ch);
+        if MARKS.contains(&ch) {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The cause, the command for a shell pane of the viewer's window quoted as that shell reads it (POSIX single

@@ -230,12 +230,12 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&line);
     let (code, reply, _) = run(sh, "sidebar-startup", &body());
-    // Run from a Claude Code background session, the same verb refuses `background`: right there too.
-    let check = match reply["check"] == "background" && pty_host::below_pty_host() {
-        true => json!("endpoint"),
-        false => reply["check"].clone(),
+    // Run from a Claude Code background session, the same verb refuses `background`: right there too, compared as is.
+    let want = match pty_host::below_pty_host() {
+        true => json!("background"),
+        false => json!("endpoint"),
     };
-    assert_eq!((code, &check), (Some(1), &json!("endpoint")), "{reply}");
+    assert_eq!((code, &reply["check"]), (Some(1), &want), "{reply}");
     // As Copilot runs it: quiet, and success whatever happens.
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&cmd);

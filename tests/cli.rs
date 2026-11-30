@@ -4,7 +4,6 @@ use std::process::Command;
 
 #[path = "support/pty_host.rs"]
 mod pty_host;
-use pty_host::below_pty_host;
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -33,15 +32,10 @@ fn mux_agent(args: &[&str]) -> (i32, String, String) {
     output(command(args))
 }
 
-// `got`, or `expected` in its place when `got` is the `background` refusal (JSON or -Text) and this process itself runs
-// under a pty host: for a test that is not about a background session, that answer is right too.
-fn outside(expected: (i32, String, String), got: (i32, String, String)) -> (i32, String, String) {
-    let background =
-        got.1.contains(r#""check":"background""#) || got.1.contains("check: background");
-    if got != expected && got.0 == 1 && background && below_pty_host() {
-        return expected;
-    }
-    got
+// What `verb` outside any pane replies from this process: `expected`, or, when this process itself runs under a real
+// pty host, the binary's exact `background` refusal. The actual reply is compared with it, never replaced.
+fn outside(expected: (i32, String, String), verb: &str) -> (i32, String, String) {
+    pty_host::outside_reply(expected, verb, false, NL)
 }
 
 fn output(mut command: Command) -> (i32, String, String) {
@@ -107,12 +101,12 @@ fn verb_and_flags_match_without_case() {
         String::new(),
     );
     assert_eq!(
-        outside(text.clone(), mux_agent(&["LIST", "-all", "-TEXT"])),
-        text
+        mux_agent(&["LIST", "-all", "-TEXT"]),
+        pty_host::outside_reply(text, "list", true, NL)
     );
     assert_eq!(
-        outside(endpoint("list"), mux_agent(&["List", "-ALL"])),
-        endpoint("list")
+        mux_agent(&["List", "-ALL"]),
+        outside(endpoint("list"), "list")
     );
     // No task: the verb's own usage refusal, so the verb is named.
     let spawn_usage = format!(
@@ -124,11 +118,8 @@ fn verb_and_flags_match_without_case() {
     );
     // A value flag takes the next token whatever it looks like, so this -Text is the task.
     assert_eq!(
-        outside(
-            endpoint("spawn"),
-            mux_agent(&["spawn", "-Client", "claude", "-Task", "-Text"])
-        ),
-        endpoint("spawn")
+        mux_agent(&["spawn", "-Client", "claude", "-Task", "-Text"]),
+        outside(endpoint("spawn"), "spawn")
     );
 }
 
@@ -206,17 +197,14 @@ fn positional_bounds() {
     assert_eq!(mux_agent(&["focus"]), verb_usage("focus", FOCUS));
     assert_eq!(mux_agent(&["focus", "a", "b"]), verb_usage("focus", FOCUS));
     assert_eq!(
-        outside(endpoint("focus"), mux_agent(&["focus", "a"])),
-        endpoint("focus")
+        mux_agent(&["focus", "a"]),
+        outside(endpoint("focus"), "focus")
     );
     assert_eq!(mux_agent(&["list", "x"]), verb_usage("list", LIST));
+    assert_eq!(mux_agent(&["read"]), outside(endpoint("read"), "read"));
     assert_eq!(
-        outside(endpoint("read"), mux_agent(&["read"])),
-        endpoint("read")
-    );
-    assert_eq!(
-        outside(endpoint("read"), mux_agent(&["read", "a", "-Lines", "5"])),
-        endpoint("read")
+        mux_agent(&["read", "a", "-Lines", "5"]),
+        outside(endpoint("read"), "read")
     );
     assert_eq!(mux_agent(&["read", "a", "b"]), verb_usage("read", READ));
     assert_eq!(
@@ -227,13 +215,10 @@ fn positional_bounds() {
 
 #[test]
 fn list_outside_mux_refuses_endpoint_1() {
+    assert_eq!(mux_agent(&["list"]), outside(endpoint("list"), "list"));
     assert_eq!(
-        outside(endpoint("list"), mux_agent(&["list"])),
-        endpoint("list")
-    );
-    assert_eq!(
-        outside(endpoint("list"), mux_agent(&["list", "-All"])),
-        endpoint("list")
+        mux_agent(&["list", "-All"]),
+        outside(endpoint("list"), "list")
     );
 }
 
@@ -263,16 +248,22 @@ fn the_outside_pane_fixture_ignores_a_leaked_job_dir() {
 // is; none, the short or option-value forms, or a table that ends at an unreadable row do not.
 #[test]
 fn the_pty_host_check_finds_an_exact_host_above_the_process() {
+    // Each row's executable is its command line's first word, which the product's recognizer reads.
     let row = |pid: u32, ppid: u32, argv: &[&str]| mux_agent::proc::Row {
         pid,
         ppid,
         start: Some(i64::from(pid)),
-        path: None,
+        path: Some(argv[0].to_string()),
         argv: Some(argv.iter().map(|a| a.to_string()).collect()),
         image: None,
     };
+    let claude = if cfg!(windows) {
+        "C:/opt/claude.exe"
+    } else {
+        "/opt/claude"
+    };
     let exact = [
-        "/opt/claude",
+        claude,
         "--bg-pty-host",
         "/s.sock",
         "100",
@@ -334,10 +325,9 @@ fn endpoint_refusal_names_the_mux() {
     ] {
         let mut call = command(&["list"]);
         call.envs(vars.iter().copied());
-        let expected = endpoint_in("list", mux);
         assert_eq!(
-            outside(expected.clone(), output(call)),
-            expected,
+            output(call),
+            outside(endpoint_in("list", mux), "list"),
             "{vars:?}"
         );
     }

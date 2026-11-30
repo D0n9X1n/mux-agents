@@ -551,20 +551,26 @@ fn dispatch(def: &VerbDef, request: &Request, ctx: &Ctx) -> Res<Map<String, Valu
     // Non-mux herdr terminals stand down; committed mux workers use their member identity.
     let mut prechecked = None;
     if crate::caller::hc::applies(ctx) {
+        // A placing verb in a background session names it before any hc proof can refuse it another way.
+        crate::caller::background_first(ctx, def.name)?;
         // A member's `spawn -Role` refuses a role it cannot use from local files, before the hc calls that prove it;
         // the snapshot it read goes to spawn, which never reads the role file again.
         if def.name == "spawn" {
             prechecked = crate::agents::spawn::role_precheck(ctx, request)?;
         }
-        let caller = crate::caller::hc::resolve(ctx)
-            .map_err(|refusal| crate::caller::instead_of_herdr(ctx, def.name, refusal))?;
+        let caller = crate::caller::hc::resolve(ctx)?;
         if caller.candidate.is_some() && !crate::agents::tree::candidate_verb(def.name, request) {
             return Err(crate::agents::tree::tagged());
         }
         views_required(def.name, &caller)?;
     }
-    // Every public verb refuses a sandboxed caller before any multiplexer call (MuxAgents.ps1:94).
-    crate::sandbox::assert_unsandboxed(ctx)?;
+    // Every public verb refuses a sandboxed caller before any multiplexer call (MuxAgents.ps1:94); a placing verb in
+    // a background session is refused with the background step in its place.
+    crate::sandbox::assert_unsandboxed(ctx).map_err(|sandboxed| {
+        crate::caller::background_first(ctx, def.name)
+            .err()
+            .unwrap_or(sandboxed)
+    })?;
     let data = match prechecked {
         Some(role) => crate::agents::spawn::spawn_with(ctx, request, Some(role))?,
         None => (def.handler)(ctx, request)?,
@@ -1536,7 +1542,14 @@ mod tests {
                 );
                 assert_eq!((code, out.as_str()), (2, want.as_str()), "{}", def.name);
                 assert!(w.fakes.mux_calls().is_empty(), "{}", def.name);
-                assert_eq!(w.fakes.events(), ["sandbox"], "{}", def.name);
+                // A placing verb then asks whether this is a background session: process rows only.
+                let events: Vec<String> = w
+                    .fakes
+                    .events()
+                    .into_iter()
+                    .filter(|e| !e.starts_with("row "))
+                    .collect();
+                assert_eq!(events, ["sandbox"], "{}", def.name);
             }
         }
     }

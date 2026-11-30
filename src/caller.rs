@@ -404,14 +404,6 @@ pub(crate) fn background_first(ctx: &Ctx, verb: &str) -> Res<()> {
     }
 }
 
-/// A failed hc terminal proof (`herdr`) of a placing verb, or `background` in its place (`background_first`).
-pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refusal {
-    match refusal.check == "herdr" {
-        true => background_first(ctx, verb).err().unwrap_or(refusal),
-        false => refusal,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
