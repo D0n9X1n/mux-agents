@@ -23,6 +23,7 @@
 
 pub mod bounded;
 pub mod private_core;
+pub mod teardown;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

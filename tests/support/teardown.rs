@@ -695,7 +695,12 @@ impl HcCore {
         )
         .map(PathBuf::from)
         .expect("the private environment names the core's endpoint");
-        let inside = |k: &str| get(k).is_some_and(|v| Path::new(&v).starts_with(root));
+        // Both sides resolved: a fixture may name its folder by the literal `/tmp/...` while the root is `/private/tmp`.
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let root_real = real(root).expect("the root exists");
+        let inside = |k: &str| {
+            get(k).is_some_and(|v| real(Path::new(&v)).is_some_and(|v| v.starts_with(&root_real)))
+        };
         assert!(
             inside("HOME") || inside("USERPROFILE"),
             "a core's HOME is not inside {}",
@@ -704,8 +709,9 @@ impl HcCore {
         if cfg!(windows) {
             assert!(session.is_some(), "a Windows core needs its own HC_SESSION");
         } else {
+            let run = get("XDG_RUNTIME_DIR").unwrap_or_default();
             assert!(
-                inside("XDG_RUNTIME_DIR") && endpoint.starts_with(root),
+                inside("XDG_RUNTIME_DIR") && !run.is_empty() && endpoint.starts_with(&run),
                 "a core's endpoint {} is not inside {}",
                 endpoint.display(),
                 root.display()

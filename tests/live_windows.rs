@@ -10,6 +10,8 @@
 
 #[path = "support/private_core.rs"]
 mod private_core;
+#[path = "support/teardown.rs"]
+mod teardown;
 
 // outcome-2 call 14: every child this harness starts is bounded.
 #[path = "support/bounded.rs"]

@@ -1,8 +1,15 @@
+//! A private hc core per fixture, inside a teardown root (`super::teardown`): a private HOME, XDG folders and TMPDIR,
+//! a random `HC_SESSION` (`mt-<hex>`) and no `HC_SOCKET`, so hc finds the core by the private XDG_RUNTIME_DIR alone
+//! (`<dir>/run/herdr-core/<session>.sock`; on Windows the session's pipe). Its start counts only with an uptime under
+//! 10 s; then the core is registered on its root, whose release stops it through the one proof. Its hard kill is the
+//! root's `crash`.
 #![allow(dead_code)]
+use super::teardown;
 use serde_json::Value;
 use std::{
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -12,8 +19,9 @@ pub struct PrivateCore {
     bin: PathBuf,
     dir: PathBuf,
     pub env: Vec<(&'static str, OsString)>,
-    owned: bool,
-    started: bool,
+    root: teardown::Handle,
+    // The core's link, once a start proved it this fixture's own: registered on the root.
+    link: Option<std::sync::Arc<teardown::HcCore>>,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -43,12 +51,13 @@ impl PrivateCore {
             .binary()
             .to_path_buf()
     }
+    /// A core in `dir`, which must be inside a live teardown root (a panic otherwise).
     pub fn new(bin: PathBuf, dir: &Path, path: &OsStr) -> Self {
-        let session = format!(
-            "mux-test-{}-{}",
-            std::process::id(),
-            mux_agent::util::hex_id().unwrap()
-        );
+        let root = teardown::Handle::of(dir).unwrap_or_else(|| {
+            panic!("a private core runs only inside a teardown root: {}", dir.display())
+        });
+        // Short: a holder's socket, `<dir>/run/herdr-core/<session>.holder.<id>.sock`, must fit a Unix socket path.
+        let session = format!("mt-{}", mux_agent::util::hex_id().unwrap());
         let mut env: Vec<_> = [
             "USER",
             "USERNAME",
@@ -95,15 +104,9 @@ impl PrivateCore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let socket = if cfg!(windows) {
-            OsString::from(format!(r"\\.\pipe\{session}"))
-        } else {
-            dir.join("h.sock").into_os_string()
-        };
         env.extend([
             ("PATH", path.to_owned()),
             ("HC_SESSION", session.into()),
-            ("HC_SOCKET", socket),
             ("MUX_IT_DIR", dir.as_os_str().to_owned()),
             ("MUX_IT_ENTRY", env!("CARGO_BIN_EXE_mux-agent").into()),
         ]);
@@ -111,9 +114,12 @@ impl PrivateCore {
             bin,
             dir: dir.into(),
             env,
-            owned: false,
-            started: false,
+            root,
+            link: None,
         }
+    }
+    fn os_env(&self) -> Vec<(OsString, OsString)> {
+        self.env.iter().map(|(k, v)| (OsString::from(k), v.clone())).collect()
     }
     pub fn apply(&self, c: &mut Command) {
         c.env_clear().envs(self.env.iter().cloned());
@@ -124,9 +130,8 @@ impl PrivateCore {
         c.args(args).current_dir(&self.dir);
         c
     }
-    /// 6b ambiguity 14: the core killed outright (SIGKILL; Windows `taskkill /F`, never `/T`), then started again. The
-    /// pid comes from `server status --json` (r6b call 2). The terminals it ran survive (hc's `hold`) and the restarted
-    /// core adopts them as live: a core kill alone loses no member (r6b-calls "how a live test produces a Lost member").
+    /// 6b ambiguity 14: the core killed outright (the root's `crash`), then started again. The terminals it ran survive
+    /// (hc's `hold`) and the restarted core adopts them as live: a core kill alone loses no member.
     pub fn kill_hard(&mut self) {
         self.kill_hard_with(&[]);
     }
@@ -164,35 +169,20 @@ impl PrivateCore {
         panic!("client {client} has no {core} ancestor (its hold)");
     }
 
-    /// `kill_hard`, killing each of `terminals` (from `terminal_of`) while the core is down, so the restarted core finds
-    /// those members' terminals gone: a Lost member (r6b-calls). Only a pid whose start is unchanged is signalled; one
-    /// that is gone by the time the signal lands (its holder ended it) is already what the kill wanted. Each client is
-    /// gone from the process table before the core starts again: a killed client still listed, its argv naming its
-    /// conversation, is what `up` would name as that conversation's holder.
+    /// `kill_hard`, killing each of `terminals` (from `terminal_of`) with the core, in one `crash`: every pid is one the
+    /// core's own checked status or terminal list names, opened by handle before any signal. The restarted core finds
+    /// those members' terminals gone: a Lost member. Each client is gone from the process table before the core starts
+    /// again: a killed client still listed, its argv naming its conversation, is what `up` would name as its holder.
     pub fn kill_hard_with(&mut self, terminals: &[(u32, Option<i64>)]) {
-        let status =
-            run(self.command(&["server", "status", "--json"]), &self.dir).expect("core status");
-        let pid = status["pid"]
-            .as_u64()
-            .expect("hc server status --json names the core pid") as u32;
-        assert!(kill_pid(pid), "kill of the core {pid} failed");
-        // Signalled only when the pid opens with its recorded start: never a reused pid, nor one whose start cannot
-        // be read.
-        let same = |pid: u32, start| mux_agent::proc::host().open(pid).map(|o| o.start) == start;
-        for (pid, start) in kill_order(terminals) {
-            if start.is_some() && same(pid, start) && !kill_pid(pid) {
-                // A failed kill is waited out on the process table, not on whether the pid opens: a held handle keeps a
-                // process that already exited openable.
-                let end = Instant::now() + Duration::from_secs(5);
-                while listed(pid, start) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                assert!(
-                    !listed(pid, start),
-                    "kill of {pid} failed and it still runs"
-                );
-            }
-        }
+        let link = self.link.clone().expect("kill_hard of a core this fixture never started");
+        let core = teardown::CoreLink::status(link.as_ref())
+            .expect("core status")
+            .expect("a running core")
+            .pid;
+        let pids: Vec<u32> = std::iter::once(core)
+            .chain(kill_order(terminals).into_iter().map(|(pid, _)| pid))
+            .collect();
+        self.root.crash(&pids).unwrap_or_else(|e| panic!("crash of {pids:?}: {e}"));
         let clients: Vec<(u32, Option<i64>)> = terminals
             .chunks(2)
             .map(|pair| pair[0])
@@ -201,105 +191,49 @@ impl PrivateCore {
         wait_gone(&clients, Duration::from_secs(30));
         let end = Instant::now() + Duration::from_secs(30);
         loop {
-            match run(self.command(&["server", "start", "--json"]), &self.dir) {
-                Ok(_) => break,
+            match teardown::CoreLink::start(link.as_ref()) {
+                Ok(()) => break,
                 Err(e) if Instant::now() < end => {
-                    eprintln!("core restart: {e}");
+                    let _ = writeln!(io::stderr(), "core restart: {e}");
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 Err(e) => panic!("the private core did not start again: {e}"),
             }
         }
-        self.owned = true;
-        self.started = true;
     }
+    /// Starts the core: proven this fixture's own (an uptime under 10 s, its endpoint inside the root) before it is
+    /// registered on the root; a panic otherwise, and nothing is stopped.
     pub fn start(&mut self) {
-        self.owned = true;
-        self.started = true;
-        run(self.command(&["server", "start", "--json"]), &self.dir).expect("private core start");
-    }
-    pub fn stop(&mut self) -> bool {
-        if !self.owned {
-            return true;
+        let link = std::sync::Arc::new(teardown::HcCore::new(
+            self.bin.clone(),
+            &self.os_env(),
+            &self.root.path(),
+        ));
+        teardown::CoreLink::start(link.as_ref()).expect("private core start");
+        if self.link.is_none() {
+            self.root.core(link.clone());
+            self.link = Some(link);
         }
-        match run(self.command(&["server", "stop", "--json"]), &self.dir) {
-            Ok(_) => {
-                self.owned = false;
-                true
-            }
+    }
+    /// Stops the core through the one proof; the folder stays for the root's release. False, with a note, when the
+    /// proof failed: the core is kept running and the root keeps its folder.
+    pub fn stop(&mut self) -> bool {
+        let Some(link) = &self.link else {
+            return true;
+        };
+        match self.root.stop_core(link.as_ref()) {
+            Ok(()) => true,
             Err(e) => {
-                let _ = fs::write(self.dir.join("core-stop-failed"), e.to_string());
-                eprintln!("private core retained: {e}");
+                let _ = writeln!(io::stderr(), "private core retained: {e}");
                 false
             }
         }
     }
 }
-impl PrivateCore {
-    /// The holder-socket prefixes of this fixture's core: its socket as given and, on Unix, under the dir's real path
-    /// (macOS `/tmp` is `/private/tmp`).
-    fn holder_marks(&self) -> Vec<String> {
-        let socket = self.env.iter().find(|(k, _)| *k == "HC_SOCKET");
-        let socket = socket.map(|(_, v)| PathBuf::from(v)).unwrap_or_default();
-        let mut marks = vec![holder_mark(&socket.to_string_lossy())];
-        if let (Ok(real), Some(name)) = (fs::canonicalize(&self.dir), socket.file_name()) {
-            let real = holder_mark(&real.join(name).to_string_lossy());
-            if !marks.contains(&real) {
-                marks.push(real);
-            }
-        }
-        marks
-    }
-
-    /// Ends what this fixture's core left running. `server stop` reaches only a core that answers: a holder whose
-    /// core was killed keeps its kept shells, and any hc call after the stop (a member's launcher, a client still
-    /// reporting) starts a new core on this socket. Each round stops such a core again, then kills every holder of
-    /// this fixture's socket and its descendants, checked by pid and start, and waits for them to go. A process
-    /// still running after the rounds is returned, so a failed kill is reported rather than leaked.
-    fn sweep(&mut self) -> Vec<(u32, Option<i64>)> {
-        let host = mux_agent::proc::host();
-        let marks = self.holder_marks();
-        let mut left = Vec::new();
-        for _ in 0..3 {
-            if self.started {
-                let _ = run(self.command(&["server", "stop", "--json"]), &self.dir);
-            }
-            let Ok(table) = host.table() else {
-                return left;
-            };
-            left = leftovers(&table, &marks);
-            if left.is_empty() {
-                return left;
-            }
-            for &(pid, start) in &left {
-                if let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
-                    host.kill(opened);
-                }
-            }
-            let gone =
-                |&(pid, start): &(u32, Option<i64>)| host.open(pid).map(|o| o.start) != start;
-            let end = Instant::now() + Duration::from_secs(10);
-            while !left.iter().all(gone) && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            left.retain(|p| !gone(p));
-        }
-        left
-    }
-}
 impl Drop for PrivateCore {
     fn drop(&mut self) {
+        // The root's release proves the stop again and decides the folder; a failure here is its to report.
         let _ = self.stop();
-        let left = self.sweep();
-        if !left.is_empty() {
-            let message = format!("private core processes still running: {left:?}");
-            let _ = fs::write(self.dir.join("core-stop-failed"), &message);
-            if std::thread::panicking() {
-                eprintln!("{message}");
-            } else {
-                panic!("{message}");
-            }
-        }
     }
 }
 pub fn run(mut c: Command, dir: &Path) -> io::Result<Value> {
@@ -389,82 +323,4 @@ pub fn wait_gone(processes: &[(u32, Option<i64>)], limit: Duration) {
         left.is_empty(),
         "killed processes still listed after {limit:?}: {left:?}"
     );
-}
-
-/// SIGKILL (Windows `taskkill /F /PID`, never `/T`) of one pid this test owns, bounded to 30 s; whether it succeeded.
-pub fn kill_pid(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: a plain signal to a pid this test read from its own private core; no memory is shared.
-        let r = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        if r != 0 {
-            eprintln!("kill -9 {pid}: {}", io::Error::last_os_error());
-        }
-        r == 0
-    }
-    #[cfg(windows)]
-    {
-        let mut child = super::bounded::start(
-            Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        )
-        .expect("taskkill");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let done = loop {
-            if let Some(s) = child.try_wait().expect("taskkill wait") {
-                break s;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("taskkill /F /PID {pid} did not finish");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if !done.success() {
-            eprintln!("taskkill /F /PID {pid}: {done:?}");
-        }
-        done.success()
-    }
-}
-
-/// The prefix of every holder socket of the core at `socket`: the core names each holder's socket after its own,
-/// `<socket stem>.holder.<id>.sock` (`<dir>/h.holder.<id>.sock` beside `<dir>/h.sock`; on Windows
-/// `\\.\pipe\<session>.holder.<id>.sock`). The stem ends in this fixture's unique dir or session, so no other
-/// fixture's holder, and no core of the developer's own session, carries it.
-pub fn holder_mark(socket: &str) -> String {
-    format!("{}.holder.", socket.strip_suffix(".sock").unwrap_or(socket))
-}
-
-/// The processes this fixture's core left running, from one process table: each holder whose argv names a socket
-/// starting with one of `marks`, and every descendant of one. Each comes with its start, so a pid reused before the
-/// kill is never signalled. A row without a start is never chosen (it could not be checked again before the signal),
-/// nor is a child that started before its parent: its parent link names an earlier process that had the pid.
-pub fn leftovers(table: &[mux_agent::proc::Row], marks: &[String]) -> Vec<(u32, Option<i64>)> {
-    let holder = |r: &mux_agent::proc::Row| {
-        r.argv
-            .iter()
-            .flatten()
-            .any(|a| marks.iter().any(|m| a.starts_with(m.as_str())))
-    };
-    let mut found: Vec<(u32, Option<i64>)> = table
-        .iter()
-        .filter(|r| r.start.is_some() && holder(r))
-        .map(|r| (r.pid, r.start))
-        .collect();
-    let mut at = 0;
-    while at < found.len() {
-        let (parent, born) = found[at];
-        for r in table.iter().filter(|r| r.ppid == parent) {
-            let child = (r.pid, r.start);
-            if r.start.is_some() && r.start >= born && !found.contains(&child) {
-                found.push(child);
-            }
-        }
-        at += 1;
-    }
-    found
 }
