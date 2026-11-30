@@ -11,6 +11,7 @@
 - [Teams and Lifecycle](Teams-and-Lifecycle)
 - [Side Bar](Side-Bar)
 - [Board](Board)
+- [Sessions](Sessions)
 - [Messaging and Notebook](Messaging-and-Notebook)
 
 **How mux-agents works**
@@ -41,6 +42,7 @@
 - [团队与生命周期](Teams-and-Lifecycle-zh-CN)
 - [侧边栏](Side-Bar-zh-CN)
 - [面板](Board-zh-CN)
+- [会话](Sessions-zh-CN)
 - [消息与笔记本](Messaging-and-Notebook-zh-CN)
 
 **mux-agents 如何工作**
