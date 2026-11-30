@@ -23,12 +23,22 @@ pub struct Goal {
     pub set_ms: u64,
 }
 
-/// The goals of one hc core: the session goal, and agent goals by terminal address.
+/// The goals of one hc core: the session goal, agent goals by terminal address, and what the goal keeper gave each
+/// agent (by terminal address).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Goals {
     pub core_id: String,
     pub session: Option<Goal>,
     pub agents: BTreeMap<String, Goal>,
+    pub delivery: BTreeMap<String, Delivery>,
+}
+
+/// What the keeper gave one agent: the change it last received (`lastReceived`), and the idle period it was last
+/// nudged for (`lastNudged`). Written by the keeper only, under the goals lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Delivery {
+    pub received: Option<keeper_spec::Received>,
+    pub nudged: Option<nudge::Period>,
 }
 
 /// What one change did, for the reply and for delivery: the goal an agent had before and has now.
@@ -142,7 +152,7 @@ impl Goals {
 
     pub fn to_json(&self) -> Value {
         let goal = |g: &Goal| json!({"text": g.text, "setMs": g.set_ms});
-        json!({
+        let mut v = json!({
             "coreId": self.core_id,
             "session": self.session.as_ref().map(goal),
             "agents": self
@@ -150,7 +160,17 @@ impl Goals {
                 .iter()
                 .map(|(a, g)| (a.clone(), goal(g)))
                 .collect::<serde_json::Map<_, _>>(),
-        })
+        });
+        // Only once the keeper has given something: a record of goals alone stays as an earlier version wrote it.
+        if !self.delivery.is_empty() {
+            v["delivery"] = self
+                .delivery
+                .iter()
+                .map(|(a, d)| (a.clone(), d.to_json()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+        v
     }
 
     /// A record as written, or None when it is not one: no core id, a goal that is not one, or a goal or address the
@@ -181,11 +201,69 @@ impl Goals {
                 agents.insert(a.clone(), goal(g)?);
             }
         }
+        let mut delivery = BTreeMap::new();
+        if let Some(map) = v.get("delivery") {
+            for (a, d) in map.as_object()? {
+                check_address(a).ok()?;
+                delivery.insert(a.clone(), Delivery::from_json(d)?);
+            }
+        }
         Some(Goals {
             core_id,
             session,
             agents,
+            delivery,
         })
+    }
+}
+
+impl Delivery {
+    fn to_json(&self) -> Value {
+        let mut v = json!({});
+        if let Some(r) = &self.received {
+            v["lastReceived"] = json!({"goal": r.goal, "turn": r.turn});
+        }
+        if let Some(p) = &self.nudged {
+            v["lastNudged"] = json!({"turn": p.turn, "idleSinceMs": p.idle_since_ms});
+        }
+        v
+    }
+
+    /// One entry as written, or None: only `lastReceived` (a goal hash or null, and a turn) and `lastNudged` (a turn
+    /// and an idle start), each complete.
+    fn from_json(v: &Value) -> Option<Delivery> {
+        let map = v.as_object()?;
+        if map.keys().any(|k| k != "lastReceived" && k != "lastNudged") {
+            return None;
+        }
+        let received = match map.get("lastReceived") {
+            None => None,
+            Some(r) => {
+                let goal = match r.get("goal")? {
+                    Value::Null => None,
+                    Value::String(h)
+                        if h.len() == 32
+                            && h.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                    {
+                        Some(h.clone())
+                    }
+                    _ => return None,
+                };
+                Some(keeper_spec::Received {
+                    goal,
+                    turn: r.get("turn")?.as_u64()?,
+                })
+            }
+        };
+        let nudged = match map.get("lastNudged") {
+            None => None,
+            Some(p) => Some(nudge::Period {
+                turn: p.get("turn")?.as_u64()?,
+                idle_since_ms: p.get("idleSinceMs")?.as_u64()?,
+            }),
+        };
+        Some(Delivery { received, nudged })
     }
 }
 

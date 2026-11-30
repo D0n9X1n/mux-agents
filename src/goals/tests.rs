@@ -1385,3 +1385,42 @@ fn a_list_on_a_stopped_core_refuses_and_starts_nothing() {
     assert_eq!(why.check, "hc");
     assert_eq!(fakes.hc_calls().len(), 1, "no endpoint: nothing is asked");
 }
+
+// The record keeps, per address, what the agent last received (the goal's hash, or a clear, and its turn) and the
+// idle period it was last nudged for; they round-trip, and a malformed one refuses the whole record.
+#[test]
+fn the_record_keeps_what_each_agent_received_and_was_nudged_for() {
+    use crate::goals::keeper_spec::{Received, goal_hash};
+    let mut g = Goals::new("core-a");
+    g.set(Some("t1"), "ship it", 1).unwrap();
+    g.delivery.entry("t1".into()).or_default().received = Some(Received {
+        goal: Some(goal_hash("ship it")),
+        turn: 4,
+    });
+    g.delivery.entry("t2".into()).or_default().received = Some(Received {
+        goal: None,
+        turn: 2,
+    });
+    g.delivery.entry("t1".into()).or_default().nudged = Some(crate::goals::nudge::Period {
+        turn: 5,
+        idle_since_ms: 900,
+    });
+    let v = g.to_json();
+    assert_eq!(v["delivery"]["t1"]["lastReceived"]["turn"], 4);
+    assert_eq!(v["delivery"]["t2"]["lastReceived"]["goal"], Value::Null);
+    assert_eq!(v["delivery"]["t1"]["lastNudged"]["idleSinceMs"], 900);
+    assert_eq!(Goals::from_json(&v), Some(g.clone()));
+    // No delivery yet: the record is written as before, with no delivery field.
+    assert!(Goals::new("core-a").to_json().get("delivery").is_none());
+    for bad in [
+        json!({"t1": {"lastReceived": {"goal": "not a hash", "turn": 1}}}),
+        json!({"t1": {"lastReceived": {"goal": null}}}),
+        json!({"t1": {"lastNudged": {"turn": 1}}}),
+        json!({"-x": {}}),
+        json!({"t1": {"other": 1}}),
+    ] {
+        let mut v = g.to_json();
+        v["delivery"] = bad.clone();
+        assert_eq!(Goals::from_json(&v), None, "{bad}");
+    }
+}
