@@ -3,6 +3,9 @@
 //! private core are in live_board.rs.
 #![cfg(unix)]
 
+#[path = "support/hc_path.rs"]
+mod hc_path;
+
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
@@ -168,7 +171,12 @@ impl Board {
         };
         command
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", {
+                // Only the fake hc: never one in /usr/bin or /bin.
+                let path = format!("{}:/usr/bin:/bin", bin.display());
+                hc_path::assert_private(&path, &dir);
+                path
+            })
             .env("HOME", dir.join("home"))
             .env("TERM", "xterm-256color")
             .env("MUX_AGENTS_STATE", dir.join("state"))
