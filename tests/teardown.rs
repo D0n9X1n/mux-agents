@@ -12,7 +12,7 @@ fn fake_root(hex: impl FnOnce() -> String) -> std::io::Result<Root> {
 }
 
 fn base() -> PathBuf {
-    std::env::temp_dir()
+    teardown::temp_base()
 }
 
 #[test]

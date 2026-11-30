@@ -3,14 +3,18 @@
 //! private core are in live_board.rs.
 #![cfg(unix)]
 
+#[path = "support/bounded.rs"]
+mod bounded;
 #[path = "support/hc_path.rs"]
 mod hc_path;
+#[path = "support/teardown.rs"]
+mod teardown;
 
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,7 +93,11 @@ struct Board {
     dir: PathBuf,
     master: std::fs::File,
     out: Arc<Mutex<Vec<u8>>>,
-    child: Child,
+    // The board, this test's own child: None once reaped, so it is never signalled after.
+    child: Option<bounded::Spawned>,
+    exited: Option<ExitStatus>,
+    // Declared last: released once the board is gone.
+    _root: teardown::Root,
 }
 
 impl Board {
@@ -113,11 +121,8 @@ impl Board {
         extra: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
         shell: Option<&str>,
     ) -> Board {
-        let dir = std::env::temp_dir().join(format!(
-            "mxb-{}-{}",
-            std::process::id(),
-            mux_agent::util::hex_id().unwrap()
-        ));
+        let root = teardown::Root::make("mxb-");
+        let dir = root.path().to_path_buf();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -188,11 +193,8 @@ impl Board {
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // A refusal leaves nothing behind: the folder goes before the panic goes on.
-        if let Err(refused) = std::panic::catch_unwind(|| hc_path::assert_private(&path, &dir)) {
-            let _ = std::fs::remove_dir_all(&dir);
-            std::panic::resume_unwind(refused);
-        }
+        // A refusal leaves nothing behind: the root is released as the panic goes on.
+        hc_path::assert_private(&path, &dir);
         // SAFETY: async-signal-safe calls only: a new session whose controlling terminal is the pty.
         unsafe {
             command.pre_exec(|| {
@@ -201,7 +203,7 @@ impl Board {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
+        let child = bounded::start(&mut command).unwrap();
         // `command` holds the slave copies until dropped: the reader sees the end once the board is gone.
         drop(command);
         let out = Arc::new(Mutex::new(Vec::new()));
@@ -221,7 +223,9 @@ impl Board {
             dir,
             master,
             out,
-            child,
+            child: Some(child),
+            exited: None,
+            _root: root,
         };
         board.wait_for("the first frame", |b| {
             b.screen().contains("alpha") || b.screen().contains("feed down")
@@ -292,8 +296,20 @@ impl Board {
         t
     }
 
+    // The board's exit once it has ended (reaped then, and kept); None while it runs.
+    fn exit(&mut self) -> Option<ExitStatus> {
+        if let Some(child) = self.child.take() {
+            match child.try_wait() {
+                Ok(bounded::Waited::Exited(s)) => self.exited = Some(s),
+                Ok(bounded::Waited::Running(c)) => self.child = Some(c),
+                Err((_, e)) => panic!("the board's wait: {e}"),
+            }
+        }
+        self.exited
+    }
+
     fn running(&mut self) -> bool {
-        self.child.try_wait().unwrap().is_none()
+        self.exit().is_none()
     }
 
     // `q` ends it, with its reply.
@@ -301,7 +317,7 @@ impl Board {
         self.type_(b"q");
         let end = Instant::now() + Duration::from_secs(10);
         let status = loop {
-            if let Some(s) = self.child.try_wait().unwrap() {
+            if let Some(s) = self.exit() {
                 break s;
             }
             if Instant::now() >= end {
@@ -333,9 +349,9 @@ fn row(frame: &str, name: &str) -> String {
 
 impl Drop for Board {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(child) = self.child.take() {
+            let _ = child.end();
+        }
     }
 }
 
@@ -437,8 +453,8 @@ fn an_attach_killed_in_raw_mode_leaves_the_terminal_as_it_was() {
 // that reaches another hc first, is refused before the board starts, and that hc never runs.
 #[test]
 fn an_extra_path_that_reaches_another_hc_is_refused() {
-    let other = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
-    std::fs::create_dir(&other).expect("a fresh folder of this test's own");
+    let other_root = teardown::Root::make("mxh-");
+    let other = other_root.path().to_path_buf();
     let ran = other.join("ran");
     let hc = other.join("hc");
     std::fs::write(&hc, format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display())).unwrap();
@@ -455,7 +471,7 @@ fn an_extra_path_that_reaches_another_hc_is_refused() {
             .unwrap_or_default()
     });
     let reached = ran.exists();
-    let _ = std::fs::remove_dir_all(&other);
+    drop(other_root);
     assert!(!reached, "the board ran an hc outside its private folder");
     assert!(
         message

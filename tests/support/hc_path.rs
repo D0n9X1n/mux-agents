@@ -42,9 +42,9 @@ pub fn assert_private(path: &str, private: &Path) {
 #[cfg(unix)]
 #[test]
 fn an_hc_outside_the_private_folder_is_refused() {
-    // A fresh folder of this test's own: made here (refused if it exists), so the removal below never takes another's.
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
-    std::fs::create_dir(&base).expect("a fresh folder of this test's own");
+    // A fresh folder of this test's own, made by the one maker (refused if it exists) and released by it.
+    let root = crate::teardown::Root::make("mxh-");
+    let base = root.path().to_path_buf();
     let (private, outside) = (base.join("private"), base.join("outside"));
     for d in [&private, &outside] {
         std::fs::create_dir(d).unwrap();
@@ -57,25 +57,11 @@ fn an_hc_outside_the_private_folder_is_refused() {
     assert_private(&ok, &private);
     let bad = format!("{}:{}", outside.display(), private.display());
     let refused = std::panic::catch_unwind(|| assert_private(&bad, &private));
-    let _ = std::fs::remove_dir_all(&base);
+    drop(root);
     assert!(
         refused.is_err(),
         "an hc before the private one was let through"
     );
-}
-
-// A folder named as the refusal test once named its own (by this process's pid, which an earlier process may have
-// had) is not that test's: it is left as it was.
-#[cfg(unix)]
-#[test]
-fn the_refusal_test_removes_only_the_folder_it_made() {
-    let theirs = std::env::temp_dir().join(format!("mxh-{}", std::process::id()));
-    std::fs::create_dir(&theirs).expect("a fresh folder named by this pid");
-    std::fs::write(theirs.join("kept"), "").unwrap();
-    an_hc_outside_the_private_folder_is_refused();
-    let kept = theirs.join("kept").exists();
-    let _ = std::fs::remove_dir_all(&theirs);
-    assert!(kept, "the refusal test removed a folder it did not make");
 }
 
 // A relative PATH entry is skipped, as the board's own resolver skips it: an hc it reaches from the test's cwd is not
@@ -83,8 +69,8 @@ fn the_refusal_test_removes_only_the_folder_it_made() {
 #[cfg(unix)]
 #[test]
 fn a_relative_path_entry_does_not_count() {
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
-    std::fs::create_dir(&base).expect("a fresh folder of this test's own");
+    let root = crate::teardown::Root::make("mxh-");
+    let base = root.path().to_path_buf();
     let (private, outside) = (base.join("private"), base.join("outside"));
     for d in [&private, &outside] {
         std::fs::create_dir(d).unwrap();
@@ -106,7 +92,7 @@ fn a_relative_path_entry_does_not_count() {
         assert_private(&path, &private);
         resolved(&path)
     });
-    let _ = std::fs::remove_dir_all(&base);
+    drop(root);
     assert_eq!(
         found.expect("a relative entry was counted"),
         [private.join("hc")]
@@ -120,8 +106,8 @@ fn a_relative_path_entry_does_not_count() {
 #[cfg(unix)]
 #[test]
 fn only_the_hc_the_board_runs_is_checked() {
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
-    std::fs::create_dir(&base).expect("a fresh folder of this test's own");
+    let root = crate::teardown::Root::make("mxh-");
+    let base = root.path().to_path_buf();
     let (private, outside) = (base.join("private"), base.join("outside"));
     let exe = |d: &Path, name: &str| {
         std::fs::create_dir_all(d).unwrap();
@@ -145,7 +131,7 @@ fn only_the_hc_the_board_runs_is_checked() {
         outside.join("bin").display()
     );
     let refused = std::panic::catch_unwind(|| assert_private(&second, &private));
-    let _ = std::fs::remove_dir_all(&base);
+    drop(root);
     assert_eq!(
         passed.expect("a herdr-core the board never runs was refused"),
         [private.join("bin/hc")]
