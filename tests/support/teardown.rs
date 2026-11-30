@@ -289,8 +289,7 @@ impl Handle {
     }
     /// The one proof for `link` now, the folder kept: a stop in the middle of a test.
     pub fn stop_core(&self, link: &dyn CoreLink) -> Result<(), String> {
-        let _ = link;
-        Ok(())
+        lock(&self.0).stop(link)
     }
     /// Fault injection, tests only: SIGKILL (TerminateProcess) of each of `pids`, every one named by a registered core's
     /// own checked status or terminal list. Each is opened by handle and its start checked before any signal, the
