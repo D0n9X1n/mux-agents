@@ -75,7 +75,7 @@ A bad verb, flag or value refuses `usage` with that verb's usage line:
 ```text
 usage: mux-agent spawn -Client <claude|copilot> [-Task <text>] [-TaskFile <path>] [-BriefFile <path>] [-Name <name>] [-Model <model>] [-Split <value>] [-Tab] [-NoFork] [-Context <fork|brief>] [-Effort <low|medium|high>] [-Role <name>] [-Text]
 usage: mux-agent placement [tab|h|v] [-Text]
-usage: mux-agent goal <address> [--] <text> | goal -Clear <address> | goal -Session [--] <text> | goal -Clear -Session | goal -List [-Text]
+usage: mux-agent goal <address> [--] <text> | goal -Clear <address> | goal -Session [--] <text> | goal -Clear -Session | goal -Clear -All | goal -List [-Text]
 usage: mux-agent list [-All] [-Text]
 usage: mux-agent focus (<name> | -Next | -Prev) [-Text]
 usage: mux-agent send <name|parent|leader|children|team|%pane> (-Body <text> | -BodyFile <path>) [-Re <id>] [-Id <id>] [-Text]

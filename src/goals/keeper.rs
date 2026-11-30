@@ -159,7 +159,8 @@ fn hello_with(
             Err(_) => return None,
         }
     };
-    stream.set_write_timeout(left()).ok()?;
+    // No time left gives up: `set_write_timeout(None)` would turn the timeout off, not end it.
+    stream.set_write_timeout(Some(left()?)).ok()?;
     stream
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
         .ok()?;
@@ -382,6 +383,32 @@ mod tests {
         drop(queued);
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A connect that finishes only as the deadline passes: no time is left to write in, so hello gives up and writes
+    // nothing (a write timeout of None would turn the timeout off and block on a stalled core).
+    #[cfg(unix)]
+    #[test]
+    fn hello_connected_after_its_deadline_writes_nothing() {
+        use std::io::Read;
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut ours = Some(ours);
+        let got = hello_with(
+            std::path::Path::new("unused.sock"),
+            std::time::Duration::from_millis(20),
+            &mut |_, _| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(ours.take().unwrap())
+            },
+        );
+        assert_eq!(got, None);
+        let mut written = Vec::new();
+        theirs.read_to_end(&mut written).unwrap();
+        assert!(
+            written.is_empty(),
+            "hello wrote after its deadline: {:?}",
+            String::from_utf8_lossy(&written)
+        );
     }
 
     // A connect that would block (a full accept queue, as Linux answers a non-blocking connect) is tried again until

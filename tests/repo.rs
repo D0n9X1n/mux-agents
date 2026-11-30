@@ -4609,7 +4609,8 @@ fn mailbox_writers_never_reread_the_owner() {
 }
 
 /// Each `#` followed by digits in `text` that reads as an issue or pull-request number: not part of a word, a path, a
-/// format (`{#`), a color or another `#`, and not followed by a letter, a digit or `#`.
+/// format (`{#`), a color or another `#`, and not followed by a letter, a digit or `#`. Then each `issue <n>` (any
+/// case of its first letter) as a whole word.
 fn issue_refs(text: &str) -> Vec<String> {
     let b = text.as_bytes();
     let mut found = Vec::new();
@@ -4635,6 +4636,25 @@ fn issue_refs(text: &str) -> Vec<String> {
         }
         found.push(text[i..i + 1 + digits].to_string());
     }
+    // An issue named in words: `issue 12`, `Issue 7`, a whole word followed by a number.
+    for (i, word) in text.match_indices("ssue ") {
+        let start = i - 1;
+        if i == 0 || !matches!(b[start], b'i' | b'I') {
+            continue;
+        }
+        if start > 0 && b[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let at = i + word.len();
+        let digits = b[at..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0
+            || b.get(at + digits)
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        found.push(text[start..at + digits].to_string());
+    }
     found
 }
 
@@ -4649,6 +4669,12 @@ fn issue_refs_finds_issue_numbers_only() {
         ["#36213", "#136236", "#238"],
         "another project's issue, glued to its name"
     );
+    assert_eq!(
+        issue_refs("as issue 12 said, and Issue 7"),
+        ["issue 12", "Issue 7"],
+        "an issue named in words"
+    );
+    assert!(issue_refs("tissue 3, issues, issue x").is_empty());
     for none in [
         "#1111111111111111",
         "#1e1e1e",

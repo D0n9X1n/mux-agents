@@ -87,7 +87,7 @@ pub static VERBS: &[VerbDef] = &[
     VerbDef {
         name: "goal",
         values: &[],
-        switches: &["Session", "Clear", "List"],
+        switches: &["Session", "Clear", "List", "All"],
         min: 0,
         max: 2,
         usage: crate::goals::USAGE,
@@ -394,8 +394,13 @@ pub fn parse(args: &[String]) -> Res<(&'static VerbDef, Request)> {
             }
             request.text = true;
         } else if def.name == "goal" && token == "--" {
-            // After `--`, every token is an address or a goal text, a text that starts with `-` included.
-            request.positional.extend(tokens.by_ref().cloned());
+            // After `--`, every token is an address or a goal text, a text that starts with `-` included. `--` ends
+            // the switches, so with nothing after it the call is a usage error, never the form without it.
+            let rest: Vec<String> = tokens.by_ref().cloned().collect();
+            if rest.is_empty() {
+                return refuse(2, "usage", def.usage);
+            }
+            request.positional.extend(rest);
         } else if def.name == "up" && token == "--" {
             request.rest = tokens.by_ref().cloned().collect(); // `up` only: every later token is the client's, byte for byte
         } else if token.starts_with('-') {
@@ -1202,6 +1207,14 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(parsed.positional, ["t1", "- finish the parser"]);
+        // `--` ends the switches; with nothing after it, it is a usage error, never a clear.
+        for tokens in [
+            &["goal", "-Clear", "-Session", "--"][..],
+            &["goal", "-Clear", "-All", "--"],
+            &["goal", "t1", "ship", "--"],
+        ] {
+            assert_eq!(usage_of(tokens), (2, "usage"), "{tokens:?}");
+        }
     }
 
     // `goal`: every switch said twice, `-Text` included and in any case, is the usage refusal; the record is never
@@ -1216,6 +1229,8 @@ mod tests {
             &["goal", "-Session", "-Session", "ship"],
             &["goal", "-Clear", "-Clear", "t1"],
             &["goal", "-List", "-List"],
+            &["goal", "-Clear", "-All", "-All"],
+            &["goal", "-Clear", "-all", "-ALL"],
         ] {
             assert_eq!(usage_of(tokens), (2, "usage"), "{tokens:?}");
             let w = World::human("");

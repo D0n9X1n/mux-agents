@@ -10,30 +10,34 @@ use crate::ctx::Ctx;
 use crate::error::{Res, refuse};
 use crate::goals::{Change, Goal};
 
-/// One `goal` call, parsed: exactly one of the five forms.
+/// One `goal` call, parsed: exactly one of the six forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Form {
     /// `goal <address> <text>` (`Some`), or `goal -Session <text>` (`None`).
     Set(Option<String>, String),
-    /// `goal -Clear <address>` (`Some`), or `goal -Clear -Session` (`None`).
+    /// `goal -Clear <address>` (`Some`), or `goal -Clear -Session` (`None`: the session goal only).
     Clear(Option<String>),
     /// `goal -List`.
     List,
+    /// `goal -Clear -All`: the session goal and every agent goal, only when asked for exactly.
+    ClearAll,
 }
 
 /// The form of `request`, or the usage refusal for anything else (a session set with no text never clears).
 pub fn form(request: &Request) -> Result<Form, &'static str> {
-    let (session, clear, list) = (
+    let (session, clear, list, all) = (
         request.switch("Session"),
         request.switch("Clear"),
         request.switch("List"),
+        request.switch("All"),
     );
-    match (session, clear, list, request.positional.as_slice()) {
-        (false, false, false, [a, text]) => Ok(Form::Set(Some(a.clone()), text.clone())),
-        (true, false, false, [text]) => Ok(Form::Set(None, text.clone())),
-        (false, true, false, [a]) => Ok(Form::Clear(Some(a.clone()))),
-        (true, true, false, []) => Ok(Form::Clear(None)),
-        (false, false, true, []) => Ok(Form::List),
+    match (session, clear, list, all, request.positional.as_slice()) {
+        (false, false, false, false, [a, text]) => Ok(Form::Set(Some(a.clone()), text.clone())),
+        (true, false, false, false, [text]) => Ok(Form::Set(None, text.clone())),
+        (false, true, false, false, [a]) => Ok(Form::Clear(Some(a.clone()))),
+        (true, true, false, false, []) => Ok(Form::Clear(None)),
+        (false, true, false, true, []) => Ok(Form::ClearAll),
+        (false, false, true, false, []) => Ok(Form::List),
         _ => Err(crate::goals::USAGE),
     }
 }
@@ -84,7 +88,10 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             return refuse(2, "authority", why);
         }
     }
-    let core_id = crate::hc::connect(ctx)?.core_id()?;
+    // The core id as the record and its file name it, so the reply names the same core.
+    let core_id =
+        crate::agents::team_state::canonical_core_id(&crate::hc::connect(ctx)?.core_id()?)
+            .map_err(crate::error::Refusal::internal)?;
     let mut reply = Map::new();
     reply.insert("coreId".into(), core_id.clone().into());
     let now = now_ms(ctx);
@@ -112,6 +119,9 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         })?,
         Form::Clear(address) => crate::agents::team_state::goals(ctx, &core_id, |g| {
             g.clear_checked(address.as_deref())
+        })?,
+        Form::ClearAll => crate::agents::team_state::goals(ctx, &core_id, |g| {
+            Ok::<_, &'static str>(g.clear_all())
         })?,
     };
     let changes = match changes {

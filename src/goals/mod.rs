@@ -79,7 +79,7 @@ impl Goals {
         })
     }
 
-    /// Ends `address`'s goal (`None`: the session goal and every agent goal).
+    /// Ends `address`'s goal (`None`: the session goal only; every agent goal stays).
     pub fn clear(&mut self, address: Option<&str>) -> Vec<Change> {
         let ended = |address: Option<String>, g: Goal| Change {
             address,
@@ -93,21 +93,28 @@ impl Goals {
                 .map(|g| ended(Some(a.to_string()), g))
                 .into_iter()
                 .collect(),
-            None => {
-                let mut out: Vec<Change> = self
-                    .session
-                    .take()
-                    .map(|g| ended(None, g))
-                    .into_iter()
-                    .collect();
-                out.extend(
-                    std::mem::take(&mut self.agents)
-                        .into_iter()
-                        .map(|(a, g)| ended(Some(a), g)),
-                );
-                out
-            }
+            None => self
+                .session
+                .take()
+                .map(|g| ended(None, g))
+                .into_iter()
+                .collect(),
         }
+    }
+
+    /// Ends every goal: the session goal and each agent goal (`goal -Clear -All`).
+    pub fn clear_all(&mut self) -> Vec<Change> {
+        let mut out = self.clear(None);
+        out.extend(
+            std::mem::take(&mut self.agents)
+                .into_iter()
+                .map(|(a, g)| Change {
+                    address: Some(a),
+                    before: Some(g.text),
+                    after: None,
+                }),
+        );
+        out
     }
 
     /// `clear`, with the address checked as `set` checks it: a blank or flag-like address is refused.
@@ -176,8 +183,53 @@ impl Goals {
     }
 }
 
+/// Whether the JSON text `text` (already parsed once, so valid) has an object holding one key twice, after its escapes
+/// are read (`t1` and `t\u0031` are one key). serde_json keeps only the last of them, so a record read through it
+/// cannot tell which goal stands: such a record is refused whole. A small streaming scan of the raw text.
+pub fn duplicate_key(text: &[u8]) -> bool {
+    // Per open container: the keys seen (objects only) and whether the next string is a key.
+    let mut open: Vec<Option<(std::collections::HashSet<String>, bool)>> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < text.len() && text[i] != b'"' {
+                    i += if text[i] == b'\\' { 2 } else { 1 };
+                }
+                if let Some(Some((keys, expect_key))) = open.last_mut()
+                    && *expect_key
+                {
+                    *expect_key = false;
+                    let raw = text.get(start..=i).unwrap_or_default();
+                    let Ok(key) = serde_json::from_slice::<String>(raw) else {
+                        return true;
+                    };
+                    if !keys.insert(key) {
+                        return true;
+                    }
+                }
+            }
+            b'{' => open.push(Some((Default::default(), true))),
+            b'[' => open.push(None),
+            b'}' | b']' => {
+                open.pop();
+            }
+            b',' => {
+                if let Some(Some((_, expect_key))) = open.last_mut() {
+                    *expect_key = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The `goal` verb's usage line.
-pub const USAGE: &str = "usage: mux-agent goal <address> [--] <text> | goal -Clear <address> | goal -Session [--] <text> | goal -Clear -Session | goal -List [-Text]";
+pub const USAGE: &str = "usage: mux-agent goal <address> [--] <text> | goal -Clear <address> | goal -Session [--] <text> | goal -Clear -Session | goal -Clear -All | goal -List [-Text]";
 
 /// The words Claude Code's `/goal` takes as a clear (measured, 2.1.326).
 pub const CLEAR_WORDS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "cancel"];

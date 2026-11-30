@@ -82,15 +82,15 @@ pub fn goals<T, E: From<&'static str>>(
     })
 }
 
-/// The goals record of hc core `core_id` as it is, under the record's lock (`read_goals`): nothing is written or
-/// flushed, so a list never reports a flush failure. For `goal -List`.
+/// The goals record of hc core `core_id` as it is (`read_goals`), for `goal -List` and every other read: nothing is
+/// written, flushed, created or locked, so a list never reports a flush failure and never makes a folder or a lock
+/// file. It reads lock-free: every write replaces the record whole by a rename (`write_json_durable`), so a reader
+/// sees the record before or after a change, never a part of one.
 pub fn goals_read(ctx: &Ctx, core_id: &str) -> Res<crate::goals::Goals> {
     let core_id = canonical_core_id(core_id).map_err(Refusal::internal)?;
     let dir = ctx.state_root.join("goals");
     let path = dir.join(format!("{core_id}.json"));
-    goals_lock(ctx, &dir, &core_id, || {
-        read_goals(ctx, &dir, &path, &core_id).map(|(g, _)| g)
-    })
+    read_goals(ctx, &dir, &path, &core_id).map(|(g, _)| g)
 }
 
 /// The record's lock. Unix: the per-user lock of the core id. Windows: a lock file in the goals folder itself
@@ -114,35 +114,85 @@ fn goals_lock<T>(ctx: &Ctx, dir: &Path, core_id: &str, f: impl FnOnce() -> Res<T
     }
 }
 
-/// The record as stored, and whether a file is there. The goals folder, when there, gets the write's own privacy
-/// check, the state root's too (Unix: owned by the user at 0700, no link; Windows: no junction or link and a private
-/// ACL), else the read is refused and nothing is read: no record someone else may have put there is ever listed. No
-/// folder: a new empty record, nothing read. The file is read as a regular file only (a FIFO or a link is refused
-/// unopened), and every goal in it must pass the verb's own rules (`Goals::from_json`), else the whole record is
-/// refused.
+/// The record as stored, and whether a file is there. Only a definite "not found" is no record: any other failure to
+/// look up the goals folder or the file refuses, with the path and the OS error. The goals folder, when there, gets the
+/// write's own privacy check, the state root's too (Unix: owned by the user at 0700, no link; Windows: no junction or
+/// link and a private ACL), else the read is refused and nothing is read: no record someone else may have put there is
+/// ever listed. No folder: a new empty record, nothing read or made. The file is read as a regular file only (a FIFO
+/// or a link is refused unopened), at most `GOALS_MAX` bytes (a larger one is refused, so the cap holds on every read,
+/// and so on every write, an identical retry included). It must hold each key once (`goals::duplicate_key`) and every
+/// goal in it must pass the verb's own rules (`Goals::from_json`), else the whole record is refused.
 fn read_goals(
     ctx: &Ctx,
     dir: &Path,
     path: &Path,
     core_id: &str,
 ) -> Res<(crate::goals::Goals, bool)> {
-    if std::fs::symlink_metadata(dir).is_err() {
-        return Ok((crate::goals::Goals::new(core_id), false));
+    let lookup = |at: &Path, e: std::io::Error| Refusal {
+        code: 1,
+        check: "state",
+        message: format!(
+            "the goals record cannot be looked up at {}: {e}",
+            at.display()
+        ),
+        reason: None,
+        leftover: None,
+        details: Default::default(),
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((crate::goals::Goals::new(core_id), false));
+        }
+        Err(e) => return Err(lookup(dir, e)),
     }
     #[cfg(unix)]
     crate::state::private_unix::private_dirs(&ctx.state_root, &[dir])?;
     #[cfg(windows)]
     crate::state::private_windows::private_dirs(&[&ctx.state_root, dir])?;
-    match evidence::read(path) {
-        evidence::Evidence::Absent => Ok((crate::goals::Goals::new(core_id), false)),
-        evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
-            .filter(|g| g.core_id == core_id)
-            .map(|g| (g, true))
-            .ok_or_else(|| refused_record(path)),
-        evidence::Evidence::Unreadable => {
-            Err(Refusal::internal("the goals record is not readable"))
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(Refusal::internal("the goals record is not readable")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((crate::goals::Goals::new(core_id), false));
         }
+        Err(e) => return Err(lookup(path, e)),
     }
+    let text = read_capped_record(path).map_err(|e| lookup(path, e))?;
+    let Some(text) = text else {
+        return Err(Refusal {
+            code: 1,
+            check: "state",
+            message: format!(
+                "the goals record {} is larger than {GOALS_MAX} bytes: remove goals from it, or the file, then set the goal again",
+                path.display()
+            ),
+            reason: None,
+            leftover: None,
+            details: Default::default(),
+        });
+    };
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+    let v: Value = serde_json::from_slice(text)
+        .map_err(|_| Refusal::internal("the goals record is not readable"))?;
+    if crate::goals::duplicate_key(text) {
+        return Err(refused_record(path));
+    }
+    crate::goals::Goals::from_json(&v)
+        .filter(|g| g.core_id == core_id)
+        .map(|g| (g, true))
+        .ok_or_else(|| refused_record(path))
+}
+
+/// The record's bytes, or None when it is larger than `GOALS_MAX` (read at most one byte past it). On Windows the
+/// file is opened sharing delete (std's default), so a read never blocks a write's replace.
+fn read_capped_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(GOALS_MAX as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= GOALS_MAX).then_some(bytes))
 }
 
 /// The refusal of a record this version will not read (a goal the verb refuses, or another core's record): it names
@@ -163,9 +213,12 @@ fn refused_record(path: &Path) -> Refusal {
 
 /// Flushes the goals folder, the state root, and every folder above it (`sync_ancestor`, skipped only where this user
 /// cannot add an entry), so each folder a goal write made, now or in a call whose flush failed, is in its parent.
+/// The paths are made absolute first: a relative root (`MUX_AGENTS_STATE` may be one on Windows) has the current folder
+/// above it, which a lexical walk of the relative path never reaches.
 fn flush_goals_path(dir: &Path, root: &Path) -> std::io::Result<()> {
-    crate::state::fs::sync_dir(dir)?;
-    crate::state::fs::sync_dir(root)?;
+    let (dir, root) = (std::path::absolute(dir)?, std::path::absolute(root)?);
+    crate::state::fs::sync_dir(&dir)?;
+    crate::state::fs::sync_dir(&root)?;
     for d in root
         .ancestors()
         .skip(1)
@@ -697,6 +750,23 @@ mod tests {
     use super::*;
     use crate::agents::fixture::{ID, World};
     use std::cell::Cell;
+
+    // A relative state root (MUX_AGENTS_STATE may be one on Windows): the goals flush walks its absolute path, so the
+    // current folder, which holds the root's first component, is flushed into its parent too. Unit tests run in the
+    // package folder, where `src/agents` is.
+    #[test]
+    fn a_relative_state_root_flushes_the_folder_holding_it() {
+        let here = std::env::current_dir().unwrap();
+        let (got, syncs) = crate::state::fs::record_syncs(|| {
+            flush_goals_path(Path::new("src/agents"), Path::new("src"))
+        });
+        got.unwrap();
+        assert!(
+            syncs.contains(&here),
+            "{} was not flushed: {syncs:?}",
+            here.display()
+        );
+    }
 
     pub(super) fn world() -> (World, Scope) {
         let w = World::human("");

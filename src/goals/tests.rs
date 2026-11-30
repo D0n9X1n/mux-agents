@@ -62,16 +62,25 @@ fn an_agent_goal_wins_over_the_session_goal() {
     );
 }
 
+// Clearing the session ends the session goal only: every agent goal stays.
 #[test]
-fn clearing_the_session_clears_every_goal() {
+fn clearing_the_session_leaves_every_agent_goal() {
     let mut g = Goals::new("core-a");
     g.set(None, "all", 1).unwrap();
     g.set(Some("t1"), "one", 2).unwrap();
     g.set(Some("t2"), "two", 3).unwrap();
     let cleared = g.clear(None);
-    assert_eq!(cleared.len(), 3);
-    assert!(g.is_empty());
-    assert_eq!(g.effective("t1"), None);
+    assert_eq!(
+        cleared,
+        [Change {
+            address: None,
+            before: Some("all".into()),
+            after: None
+        }]
+    );
+    assert_eq!(g.session, None);
+    assert_eq!(g.agents.len(), 2, "a session clear ended agent goals");
+    assert_eq!(g.effective("t3"), None);
 }
 
 #[test]
@@ -115,13 +124,14 @@ fn the_goal_verb_is_registered_with_its_forms() {
         .iter()
         .find(|d| d.name == "goal")
         .expect("goal is a verb");
-    for switch in ["Session", "Clear", "List"] {
+    for switch in ["Session", "Clear", "List", "All"] {
         assert!(def.switches.contains(&switch), "-{switch}");
     }
     assert!(
         def.usage.contains("-Session")
             && def.usage.contains("-Clear")
             && def.usage.contains("-List")
+            && def.usage.contains("goal -Clear -All")
     );
 }
 
@@ -307,8 +317,15 @@ fn only_the_goal_forms_parse() {
     );
     assert_eq!(r(&["t1"], &["Clear"]), Ok(Form::Clear(Some("t1".into()))));
     assert_eq!(r(&[], &["Clear", "Session"]), Ok(Form::Clear(None)));
+    assert_eq!(r(&[], &["Clear", "All"]), Ok(Form::ClearAll));
     assert_eq!(r(&[], &["List"]), Ok(Form::List));
     for (pos, sw) in [
+        (&[][..], &["All"][..]),
+        (&[], &["Clear", "All", "Session"]),
+        (&["t1"], &["Clear", "All"]),
+        (&[], &["List", "All"]),
+        (&["x"], &["Session", "All"]),
+        (&["t1", "x"], &["All"]),
         (&[][..], &["Session"][..]),
         (&["t1"], &[]),
         (&[], &[]),
@@ -459,7 +476,7 @@ fn the_record_never_grows_past_what_it_can_read() {
     assert_eq!(kept.agents.len(), at, "a refused change was written");
     // A clear still works on a full record.
     let cleared =
-        crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clear(None)))
+        crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clear_all()))
             .unwrap()
             .unwrap();
     assert_eq!(cleared.len(), at);
@@ -733,8 +750,7 @@ fn a_refused_record_names_its_file_and_how_to_recover() {
     )
     .unwrap();
     let why = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     let text = why.message.clone();
     assert!(text.contains(&path.display().to_string()), "{text}");
     assert!(
@@ -851,4 +867,376 @@ fn listing_only_reads() {
     assert_eq!(reply.unwrap()["agents"]["t1"]["text"], "one");
     assert!(syncs.is_empty(), "a list flushed {syncs:?}");
     fakes.hc_done().unwrap();
+}
+
+// `-Clear -Session` ends the session goal and leaves every agent goal; only `-Clear -All`, asked for exactly, ends
+// them all.
+#[test]
+fn a_session_clear_leaves_agent_goals_and_only_clear_all_ends_them() {
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        g.set(None, "all", 1)?;
+        g.set(Some("t1"), "one", 2)
+    })
+    .unwrap()
+    .unwrap();
+    let kept = || crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
+    for _ in 0..2 {
+        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+        fakes.hc_expect(
+            &["server", "status", "--json"],
+            ok(r#"{"core":{"id":"core-a"}}"#),
+        );
+    }
+    super::verb::goal(&ctx, &request(&[], &["Clear", "Session"])).unwrap();
+    let after = kept();
+    assert_eq!(after.session, None);
+    assert_eq!(
+        after.agents.get("t1").map(|g| g.text.as_str()),
+        Some("one"),
+        "-Clear -Session ended an agent goal"
+    );
+    let reply = super::verb::goal(&ctx, &request(&[], &["Clear", "All"])).unwrap();
+    assert_eq!(reply["changes"].as_array().map(Vec::len), Some(1));
+    assert!(kept().is_empty(), "-Clear -All left a goal");
+    fakes.hc_done().unwrap();
+}
+
+// `goal -Clear -Session --`: `--` ends the switches and nothing follows it, so it is a usage error, refused before
+// hc is asked anything; the record stays byte for byte.
+#[test]
+fn a_session_clear_ending_in_a_double_dash_is_a_usage_error() {
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        g.set(None, "all", 1)?;
+        g.set(Some("t1"), "one", 2)
+    })
+    .unwrap()
+    .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let before = std::fs::read(&path).unwrap();
+    for tokens in [
+        &["goal", "-Clear", "-Session", "--"][..],
+        &["goal", "-Clear", "-All", "--"],
+        &["goal", "-List", "--"],
+    ] {
+        let argv: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+        let (code, out) = crate::cli::run(&argv, || Ok(&ctx));
+        assert_eq!(code, 2, "{tokens:?}: {out}");
+        assert!(out.contains(r#""check":"usage""#), "{tokens:?}: {out}");
+    }
+    assert!(fakes.hc_calls().is_empty(), "a usage error reached hc");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the record changed");
+}
+
+// A record holding one address twice is refused whole, as a record with an invalid entry is: the JSON reader would
+// keep only the last, so which goal stands is unknown. It is never listed, never written back, never changed.
+#[test]
+fn a_duplicate_address_refuses_the_whole_record() {
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "two", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    for raw in [
+        r#"{"coreId":"core-a","session":null,"agents":{"t1":{"text":"first","setMs":1},"t1":{"text":"second","setMs":2}}}"#,
+        // The same address, one spelled with an escape.
+        r#"{"coreId":"core-a","agents":{"t1":{"text":"first","setMs":1},"t\u0031":{"text":"second","setMs":2}}}"#,
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        let listed = crate::agents::team_state::goals_read(&ctx, "core-a");
+        let why = listed.err().unwrap_or_else(|| panic!("{raw} was listed"));
+        assert!(
+            why.message.contains(&path.display().to_string())
+                && why.message.contains("or the file"),
+            "{}",
+            why.message
+        );
+        let changed =
+            crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "other", 2));
+        assert!(changed.is_err(), "{raw} was written back");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw.as_bytes(),
+            "{raw} changed"
+        );
+    }
+}
+
+// Every file and folder under `root`, sorted.
+fn tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                todo.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+// `-List` makes nothing and takes no lock, on every OS: with no goals folder it answers no goals and leaves the state
+// tree as it was; with a record there, it reads it lock-free (a write replaces it whole) and adds no lock file.
+#[test]
+fn listing_makes_nothing_and_takes_no_lock() {
+    let (fakes, ctx, _w) = goal_world();
+    let list = || {
+        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+        fakes.hc_expect(
+            &["server", "status", "--json"],
+            ok(r#"{"core":{"id":"core-a"}}"#),
+        );
+        super::verb::goal(&ctx, &request(&[], &["List"])).unwrap()
+    };
+    let before = tree(&ctx.state_root);
+    let reply = list();
+    assert_eq!(reply["agents"], json!({}));
+    assert_eq!(
+        tree(&ctx.state_root),
+        before,
+        "a list on a fresh state made something"
+    );
+    assert!(fakes.locks().is_empty(), "a list took {:?}", fakes.locks());
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    let (before, locks) = (tree(&ctx.state_root), fakes.locks());
+    assert_eq!(list()["agents"]["t1"]["text"], "one");
+    assert_eq!(tree(&ctx.state_root), before, "a list made something");
+    assert_eq!(fakes.locks(), locks, "a list took a lock");
+    fakes.hc_done().unwrap();
+}
+
+// A goals folder that cannot be looked up (the state root has lost its search permission) refuses a list with the
+// path and the OS error: only a definite "not found" is no goals.
+#[cfg(unix)]
+#[test]
+fn a_goals_folder_that_cannot_be_looked_up_refuses_a_list() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root searches any folder
+    }
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    std::fs::set_permissions(&ctx.state_root, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let got = crate::agents::team_state::goals_read(&ctx, "core-a");
+    std::fs::set_permissions(&ctx.state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let why = got
+        .map(|g| g.agents.len())
+        .expect_err("a folder that could not be looked up listed as no goals");
+    let dir = ctx.state_root.join("goals");
+    assert!(
+        why.message.contains(&dir.display().to_string()),
+        "{}",
+        why.message
+    );
+    assert!(why.message.contains("os error"), "{}", why.message);
+}
+
+// The reply names the core as the record and its file do: hc's `Core-A` is `core-a`.
+#[test]
+fn the_reply_names_the_canonical_core_id() {
+    let (fakes, ctx, _w) = goal_world();
+    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+    fakes.hc_expect(
+        &["server", "status", "--json"],
+        ok(r#"{"core":{"id":"Core-A"}}"#),
+    );
+    let reply = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
+    assert_eq!(reply["coreId"], "core-a");
+    fakes.hc_done().unwrap();
+}
+
+// The goals that fill a record to within one goal of the cap, and the length of a last goal `z` that lands the record
+// exactly on it.
+fn near_the_cap() -> (Goals, usize) {
+    let max = crate::agents::team_state::GOALS_MAX;
+    let size = |g: &Goals| g.to_json().to_string().len();
+    let filler = "x".repeat(2000);
+    let mut full = Goals::new("core-a");
+    for i in 0.. {
+        let mut next = full.clone();
+        next.set(Some(&format!("f{i:03}")), &filler, 1).unwrap();
+        if size(&next) > max - 100 {
+            break;
+        }
+        full = next;
+    }
+    let mut probe = full.clone();
+    probe.set(Some("z"), "y", 7).unwrap();
+    let fits = max - size(&probe) + 1;
+    (full, fits)
+}
+
+// The cap holds on every read and every write: a record of 524,289 bytes on disk is refused on a list, naming its
+// file, and an identical retry of the goal that made it is refused too; the file stays as it was.
+#[test]
+fn a_record_over_the_cap_on_disk_is_refused_on_read_and_on_a_retry() {
+    let (_fakes, ctx, _w) = goal_world();
+    let max = crate::agents::team_state::GOALS_MAX;
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("a"), "a goal", 1))
+        .unwrap()
+        .unwrap();
+    let (full, fits) = near_the_cap();
+    let text = "y".repeat(fits + 1);
+    let mut over = full.clone();
+    over.set(Some("z"), &text, 7).unwrap();
+    let bytes = over.to_json().to_string().into_bytes();
+    assert_eq!(bytes.len(), max + 1);
+    std::fs::write(&path, &bytes).unwrap();
+    let why = crate::agents::team_state::goals_read(&ctx, "core-a")
+        .map(|g| g.agents.len())
+        .expect_err("a record over the cap was listed");
+    assert!(
+        why.message.contains(&path.display().to_string()),
+        "{}",
+        why.message
+    );
+    let retry = crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("z"), &text, 7));
+    assert!(
+        !matches!(retry, Ok(Ok(_))),
+        "an identical retry over the cap was reported recorded"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the record changed");
+}
+
+// Windows: a state root that also lets another user read it (an allow ACE for Everyone beside the user's own),
+// with a private goals folder below it, refuses a list: the record is read only where it is private.
+#[cfg(windows)]
+#[test]
+fn a_state_root_others_may_read_refuses_a_list_on_windows() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::agents::team_state::goals_read(&ctx, "core-a")
+            .unwrap()
+            .agents
+            .len(),
+        1
+    );
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let sid = crate::state::private_windows::user_sid().unwrap();
+    // The user's own full control, and read for Everyone on the root only (not inherited: goals/ stays private).
+    let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;WD)");
+    let sddl = wide(sddl.as_ref());
+    let name = wide(ctx.state_root.as_os_str());
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc descriptor, freed below.
+    let made = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(made, 0);
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: `sd` is a live descriptor; the out pointers are valid; `dacl` points into `sd`.
+    let got = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    assert!(got != 0 && present != 0);
+    // SAFETY: `name` is NUL-terminated and `dacl` lives in `sd`, which is freed only after the call.
+    let set = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: `sd` came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    assert_eq!(set, 0);
+    let got = crate::agents::team_state::goals_read(&ctx, "core-a");
+    assert_eq!(
+        got.map(|g| g.agents.len()).map_err(|e| e.check),
+        Err("state"),
+        "a state root others may read was listed"
+    );
+}
+
+// A read takes no lock, so it races writes: every write replaces the record whole by a rename, and a read sees the
+// record before or after it, never a part of one. One thread rewrites the record, through the real write path,
+// between a small record and a large one (about 200 KB); this thread lists it meanwhile. Every read must be one of the
+// two, none may fail. Bounded: 150 writes or 2 s, whichever comes first.
+#[test]
+fn a_read_racing_a_write_sees_the_old_record_or_the_new_one() {
+    let (_fakes, ctx, _w) = goal_world();
+    let mut small = Goals::new("core-a");
+    small.set(Some("t1"), "one", 1).unwrap();
+    let mut large = Goals::new("core-a");
+    let filler = "x".repeat(2000);
+    for i in 0..100 {
+        large.set(Some(&format!("f{i:03}")), &filler, 2).unwrap();
+    }
+    assert!(large.to_json().to_string().len() > 100 * small.to_json().to_string().len());
+    crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        *g = small.clone();
+        Ok::<_, &str>(())
+    })
+    .unwrap()
+    .unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (root, records, stop) = (
+        ctx.state_root.clone(),
+        [small.clone(), large.clone()],
+        done.clone(),
+    );
+    let writer = std::thread::spawn(move || {
+        let fakes = crate::testing::Fakes::default();
+        let mut ctx = fakes.ctx();
+        ctx.state_root = root;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut writes = 0;
+        while writes < 150 && std::time::Instant::now() < until {
+            let next = records[(writes + 1) % 2].clone();
+            crate::agents::team_state::goals(&ctx, "core-a", |g| {
+                *g = next;
+                Ok::<_, &str>(())
+            })
+            .unwrap()
+            .unwrap();
+            writes += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        writes
+    });
+    let mut reads = 0;
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        let got = crate::agents::team_state::goals_read(&ctx, "core-a")
+            .unwrap_or_else(|e| panic!("read {reads} failed during a write: {}", e.message));
+        assert!(
+            got == small || got == large,
+            "read {reads} was neither record: {} agent goals",
+            got.agents.len()
+        );
+        reads += 1;
+    }
+    let writes = writer.join().unwrap();
+    assert!(writes > 1 && reads > 0, "{writes} writes, {reads} reads");
 }
