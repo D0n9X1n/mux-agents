@@ -1358,13 +1358,15 @@ fn a_list_asks_its_core_by_a_raw_hello_and_runs_no_hc_command() {
     let calls = fakes.hc_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].1, ["@raw", "hello"], "{calls:?}");
-    assert_eq!(
-        calls[0].0,
+    // The core's own endpoint: the named pipe of its session on Windows, else its socket under XDG_RUNTIME_DIR.
+    let own = if cfg!(windows) {
+        std::path::PathBuf::from(r"\\.\pipe\default")
+    } else {
         std::path::Path::new("/run/u")
             .join("herdr-core")
-            .join("default.sock"),
-        "the core's own socket"
-    );
+            .join("default.sock")
+    };
+    assert_eq!(calls[0].0, own, "the core's own endpoint");
     assert_eq!(
         fakes.raw_requests(),
         [json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {}})],
@@ -1390,10 +1392,28 @@ fn a_list_on_a_stopped_core_refuses_and_starts_nothing() {
     assert_eq!(why.check, "hc");
     assert!(why.message.contains("not running"), "{}", why.message);
     assert_eq!(fakes.hc_calls().len(), 1);
+    // An empty environment: on Unix there is no endpoint, so nothing is asked; on Windows the session's default pipe
+    // is the endpoint, so the one hello is asked there, and refused the same way.
     ctx.env = crate::ctx::Env::default();
+    if cfg!(windows) {
+        fakes.hc_expect(
+            &["@raw", "hello"],
+            Ok(crate::spawn::Out {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        );
+    }
     let why = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap_err();
     assert_eq!(why.check, "hc");
-    assert_eq!(fakes.hc_calls().len(), 1, "no endpoint: nothing is asked");
+    let asked = if cfg!(windows) { 2 } else { 1 };
+    assert_eq!(
+        fakes.hc_calls().len(),
+        asked,
+        "no endpoint on Unix: nothing is asked"
+    );
+    fakes.hc_done().unwrap();
 }
 
 // The record keeps, per address, what the agent last received (the goal's hash, or a clear, and its turn) and the

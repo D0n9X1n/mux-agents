@@ -44,8 +44,7 @@ impl Core {
         }
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
-        let hc = mux_agent::mux::find_on_path("hc", &path).expect("live tests require hc on PATH");
+        let hc = installed_hc(&std::env::var("PATH").unwrap_or_default());
         // A random core session name (not a folder).
         let session = format!("goal-live-{}", mux_agent::util::hex_id().unwrap());
         let p = |s: &str| dir.join(s).into_os_string();
@@ -336,6 +335,29 @@ fn lock_root() -> Option<PathBuf> {
     let home = unsafe { CStr::from_ptr(pwd.pw_dir) };
     let home = std::fs::canonicalize(std::ffi::OsStr::from_bytes(home.to_bytes())).ok()?;
     Some(home.join(".local/state/mux-agents/locks"))
+}
+
+/// The hc binary `path` names, as the product finds it; a run without one fails loudly, never skips.
+fn installed_hc(path: &str) -> PathBuf {
+    mux_agent::hc::INSTALL_NAMES
+        .iter()
+        .find_map(|name| mux_agent::mux::find_on_path(name, path))
+        .expect("live tests require hc (or herdr-core) on PATH")
+}
+
+// CI installs the binary as `herdr-core` only (its bundle has no `hc`): the fixture finds it under either install name,
+// in the product's order.
+#[test]
+fn the_fixture_finds_hc_under_either_install_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = PathBuf::from("/tmp").join(format!("mxk-{}", mux_agent::util::hex_id().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let only = dir.join("herdr-core");
+    std::fs::write(&only, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&only, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = std::panic::catch_unwind(|| installed_hc(&dir.to_string_lossy()));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found.ok(), Some(only));
 }
 
 fn canonical(id: &str) -> String {
