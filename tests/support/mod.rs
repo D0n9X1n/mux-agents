@@ -686,7 +686,7 @@ impl Server {
         let refused = teardown::reach(&self.socket) == teardown::Reach::Refused;
         if !left.is_empty() || !refused {
             let why = format!(
-                "{:?} server on {} (kill-server: {}) is still there: processes {left:?}, socket refused {refused}; \
+                "{:?} server on {} (its stop: {}) is still there: processes {left:?}, socket refused {refused}; \
                  nothing was signalled",
                 self.mux,
                 self.socket.display(),

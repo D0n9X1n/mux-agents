@@ -393,13 +393,13 @@ fn a_failed_check_keeps_the_folder() {
     let seen = up.clone();
     root.handle().check(Box::new(move || {
         if seen.load(Ordering::SeqCst) {
-            Err("tmux -S /x/s survived kill-server".into())
+            Err("tmux -S /x/s survived its stop".into())
         } else {
             Ok(())
         }
     }));
     let why = kept(&root.release());
-    assert!(why.contains("survived kill-server"), "{why}");
+    assert!(why.contains("survived its stop"), "{why}");
     assert!(root.path().is_dir());
     up.store(false, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);

@@ -10603,7 +10603,7 @@ struct StopFails(std::sync::Arc<support::teardown::HcCore>);
 #[cfg(unix)]
 impl support::teardown::CoreLink for StopFails {
     fn status(&self) -> Result<Option<support::teardown::Status>, String> {
-        self.0.status()
+        support::teardown::CoreLink::status(self.0.as_ref())
     }
     fn terminal_pids(&self) -> Result<Vec<u32>, String> {
         self.0.terminal_pids()
@@ -10633,7 +10633,7 @@ fn check_private_core_stop_failure(unwinding: bool) {
         let pid = server.pid();
         let mut core = server.core.take().expect("the private core");
         let link = core.link().expect("a started core");
-        let core_pid = link.status().unwrap().expect("the core answers").pid;
+        let core_pid = CoreLink::status(link.as_ref()).unwrap().expect("the core answers").pid;
         dir.root().core(std::sync::Arc::new(StopFails(link)));
         let result = catch_unwind(AssertUnwindSafe(|| {
             if unwinding {
