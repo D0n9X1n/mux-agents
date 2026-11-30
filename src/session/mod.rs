@@ -108,6 +108,16 @@ impl Session {
         if core.as_deref().is_some_and(|c| !is_core_name(c)) {
             return None;
         }
+        // A named session has its own core and no socket of the user's; `default` has no core of ours.
+        let hc_socket = text("hcSocket")?;
+        let fits = if name == DEFAULT {
+            core.is_none()
+        } else {
+            core.is_some() && hc_socket.is_none()
+        };
+        if !fits {
+            return None;
+        }
         Some(Session {
             name,
             core,
@@ -118,7 +128,7 @@ impl Session {
             mux_session: text("muxSession")?,
             ui_pane: text("uiPane")?,
             ui_pid: pid("uiPid")?,
-            hc_socket: text("hcSocket")?,
+            hc_socket,
         })
     }
 }
@@ -148,7 +158,40 @@ fn unreadable(name: &str) -> Refusal {
 
 /// The record of `name`, if registered. A record that is not one, or names another session, is an error, never
 /// read as absent.
+/// The registry folder, checked private and never a link, made when `create`; refused otherwise.
+fn private_registry(root: &Path, create: bool) -> Res<Option<PathBuf>> {
+    let sessions = dir(root);
+    match std::fs::symlink_metadata(&sessions) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(Refusal::internal(
+                "the session registry folder is not a folder",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    crate::state::private_unix::private_dirs(root, &[&sessions])?;
+    #[cfg(windows)]
+    crate::state::private_windows::private_dirs(&[&sessions])?;
+    Ok(Some(sessions))
+}
+
+/// A name the registry may hold a record of: a session's name, or `default`.
+fn record_name(name: &str) -> Res<()> {
+    if name == DEFAULT || check_name(name).is_ok() {
+        return Ok(());
+    }
+    Err(Refusal::internal("not a session name"))
+}
+
 pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
+    record_name(name)?;
+    if private_registry(root, false)?.is_none() {
+        return Ok(None);
+    }
     let Some(v) = fs::read_json(&path(root, name))? else {
         return Ok(None);
     };
@@ -161,22 +204,26 @@ pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
 /// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
 /// makes it.
 pub fn claim(root: &Path, session: &Session) -> Res<bool> {
-    let sessions = dir(root);
-    #[cfg(unix)]
-    crate::state::private_unix::private_dirs(root, &[&sessions])?;
-    #[cfg(windows)]
-    crate::state::private_windows::private_dirs(&[&sessions])?;
+    record_name(&session.name)?;
+    private_registry(root, true)?;
     fs::claim_json(&path(root, &session.name), &session.to_json())
 }
 
 /// Replaces a registered record (the caller holds the session's op lock).
 pub fn update(root: &Path, session: &Session) -> Res<()> {
+    record_name(&session.name)?;
+    if private_registry(root, false)?.is_none() {
+        return Err(Refusal::internal("that session is not registered"));
+    }
     fs::write_json_durable(&path(root, &session.name), &session.to_json())
 }
 
 /// Every registered session, by name. One record that is not readable is an error: a pick that skipped it could
 /// reuse its core.
 pub fn list(root: &Path) -> Res<Vec<Session>> {
+    if private_registry(root, false)?.is_none() {
+        return Ok(Vec::new());
+    }
     let entries = match std::fs::read_dir(dir(root)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -218,8 +265,9 @@ pub fn pick_core(
 }
 
 /// `new`'s registration (the plan's R1), under the registry lock: the name checked and free, a core name no
-/// registration uses and `free` accepts, then `start` (which starts that core and returns its checked id, or why
-/// not), then the record claimed. A start that fails registers nothing; a core it started is never stopped here.
+/// registration uses and `free` accepts, then `start` (which starts that core and returns its `server status`
+/// output), checked here, under the lock, to be a fresh core no registration has; then the record claimed. A start
+/// that fails, or a core that is not fresh, registers nothing; a core it started is never stopped here.
 pub fn register(
     ctx: &crate::ctx::Ctx,
     name: &str,
@@ -241,9 +289,13 @@ pub fn register(
         let Some(core) = pick_core(&registered, candidates, free) else {
             return crate::error::refuse(1, "session", "no free core name");
         };
-        let core_id = match start(&core, &registered) {
-            Ok(id) => id,
+        let status = match start(&core, &registered) {
+            Ok(status) => status,
             Err(why) => return crate::error::refuse(1, "session", &why),
+        };
+        let core_id = match hcenv::check_fresh(Some(&status), &registered) {
+            Ok(id) => id,
+            Err(why) => return crate::error::refuse(1, "session", why),
         };
         let session = Session {
             name: name.to_string(),

@@ -208,7 +208,7 @@ fn register_runs_under_the_registry_lock_and_claims_once() {
         |_| true,
         |core, _| {
             assert!(is_core_name(core));
-            Ok("id-1".into())
+            Ok(r#"{"core":{"id":"id-1"},"uptime_ms":5,"live":0,"finished":0}"#.into())
         },
     )
     .unwrap();
@@ -250,8 +250,88 @@ fn register_runs_under_the_registry_lock_and_claims_once() {
                     .collect::<Vec<_>>(),
                 ["eng"]
             );
-            Ok("id-2".into())
+            Ok(r#"{"core":{"id":"id-2"},"uptime_ms":5,"live":0,"finished":0}"#.into())
         },
     )
     .unwrap();
+}
+
+// A named session always has its own core and never a recorded socket; `default` never has a core.
+#[test]
+fn a_record_names_its_core_by_what_it_is() {
+    let mut named = session("eng", "sw-0123abcd").to_json();
+    named["core"] = Value::Null;
+    assert_eq!(
+        Session::from_json(&named),
+        None,
+        "a named session with no core"
+    );
+    let mut with_socket = session("eng", "sw-0123abcd").to_json();
+    with_socket["hcSocket"] = "/x/h.sock".into();
+    assert_eq!(
+        Session::from_json(&with_socket),
+        None,
+        "a named session with a socket"
+    );
+    let mut default = session("default", "sw-0123abcd").to_json();
+    assert_eq!(Session::from_json(&default), None, "default with a core");
+    default["core"] = Value::Null;
+    assert!(Session::from_json(&default).is_some());
+}
+
+// Every registry read and write checks the folder is private and the name is a session's: never a link, never a
+// name that leaves the folder.
+#[cfg(unix)]
+#[test]
+fn every_registry_access_checks_its_folder_and_name() {
+    let d = Dir(temp());
+    claim(&d.0, &session("eng", "sw-00000001")).unwrap();
+    assert!(read(&d.0, "../x").is_err(), "a name that leaves the folder");
+    assert!(update(&d.0, &session("../x", "sw-00000001")).is_err());
+    // A sessions folder that is a link to one elsewhere: refused on read, list and update.
+    let other = Dir(temp());
+    let elsewhere = other.0.join("real");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_dir_all(dir(&d.0)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir(&d.0)).unwrap();
+    assert!(read(&d.0, "eng").is_err(), "read through a link");
+    assert!(list(&d.0).is_err(), "list through a link");
+    assert!(
+        update(&d.0, &session("eng", "sw-00000001")).is_err(),
+        "update through a link"
+    );
+}
+
+// The core `start` reports must still be fresh under the lock: an id another session has is refused there.
+#[test]
+fn register_refuses_a_core_id_another_session_has() {
+    let d = Dir(temp());
+    let fakes = crate::testing::Fakes::default();
+    let mut ctx = fakes.ctx();
+    ctx.state_root = d.0.clone();
+    register(
+        &ctx,
+        "eng",
+        1,
+        |_| true,
+        |_, _| Ok(r#"{"core":{"id":"id-1"},"uptime_ms":5,"live":0,"finished":0}"#.into()),
+    )
+    .unwrap();
+    let again = register(
+        &ctx,
+        "ops",
+        2,
+        |_| true,
+        |_, _| Ok(r#"{"core":{"id":"id-1"},"uptime_ms":5,"live":0,"finished":0}"#.into()),
+    );
+    assert!(again.is_err(), "a second record for one core");
+    let stale = register(
+        &ctx,
+        "web",
+        3,
+        |_| true,
+        |_, _| Ok(r#"{"core":{"id":"id-9"},"uptime_ms":60000,"live":0,"finished":0}"#.into()),
+    );
+    assert!(stale.is_err(), "a core that was already running");
+    assert_eq!(read(&d.0, "ops").unwrap(), None);
 }
