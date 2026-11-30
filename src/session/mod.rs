@@ -377,19 +377,46 @@ pub fn register_for(
     let root = ctx.state_root.clone();
     crate::agents::lock(ctx, &registry_lock(&root), || {
         let registered = list(&root)?;
+        register_locked(ctx, name, folder, now_ms, &registered, free, start)
+    })
+}
+
+/// `register_for`'s body, for a caller that already holds the registry lock and read `registered` under it (`open`
+/// plans and registers under one hold). The name and folder are checked again here.
+pub fn register_locked(
+    ctx: &crate::ctx::Ctx,
+    name: &str,
+    folder: Option<&Path>,
+    now_ms: u64,
+    registered: &[Session],
+    free: impl Fn(&str) -> bool,
+    start: impl FnOnce(&str, &[Session]) -> Result<String, String>,
+) -> Res<Session> {
+    if let Err(why) = check_name(name) {
+        return crate::error::refuse(2, "usage", why);
+    }
+    if folder.is_some_and(|f| !is_folder(f)) {
+        return crate::error::refuse(
+            2,
+            "usage",
+            "the workspace folder is not a canonical absolute path",
+        );
+    }
+    let root = ctx.state_root.clone();
+    {
         if registered.iter().any(|s| s.name == name) {
             return crate::error::refuse(2, "session", "that session already exists");
         }
         let candidates =
             std::iter::repeat_with(|| crate::util::hex_id().unwrap_or_default()).take(16);
-        let Some(core) = pick_core(&registered, candidates, free) else {
+        let Some(core) = pick_core(registered, candidates, free) else {
             return crate::error::refuse(1, "session", "no free core name");
         };
-        let status = match start(&core, &registered) {
+        let status = match start(&core, registered) {
             Ok(status) => status,
             Err(why) => return crate::error::refuse(1, "session", &why),
         };
-        let core_id = match hcenv::check_fresh(Some(&status), &registered) {
+        let core_id = match hcenv::check_fresh(Some(&status), registered) {
             Ok(id) => id,
             Err(why) => return crate::error::refuse(1, "session", why),
         };
@@ -405,7 +432,7 @@ pub fn register_for(
             return crate::error::refuse(2, "session", "that session already exists");
         }
         Ok(session)
-    })
+    }
 }
 
 #[cfg(test)]

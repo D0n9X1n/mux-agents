@@ -101,46 +101,61 @@ pub fn open_with(
         return refuse(1, "session", why);
     }
     let root = ctx.state_root.clone();
-    let registered = registry::list(&root)?;
-    let known: Vec<Known<'_>> = registered
-        .iter()
-        .map(|s| Known {
-            name: &s.name,
-            folder: s.folder.as_deref(),
-        })
-        .collect();
-    let plan = match workspace::plan(name, folder, &known) {
-        Ok(plan) => plan,
-        Err(why) => return refuse(2, "usage", why),
-    };
-    let (name, notice, made) = match plan {
-        Plan::Open(n) => (n, None, None),
-        Plan::OpenElsewhere(n, f) => {
-            let notice = workspace::elsewhere(&n, &f);
-            (n, Some(notice), None)
+    // The plan and a new registration under one hold of the registry lock: a workspace another open registered just
+    // before is seen, reused for the same folder, and never claimed twice.
+    let (name, notice, made) = crate::agents::lock(ctx, &registry::registry_lock(&root), || {
+        let registered = registry::list(&root)?;
+        let known: Vec<Known<'_>> = registered
+            .iter()
+            .map(|s| Known {
+                name: &s.name,
+                folder: s.folder.as_deref(),
+            })
+            .collect();
+        let plan = match workspace::plan(name, folder, &known) {
+            Ok(plan) => plan,
+            Err(why) => return refuse(2, "usage", why),
+        };
+        match plan {
+            Plan::Open(n) => Ok((n, None, None)),
+            Plan::OpenElsewhere(n, f) => {
+                let notice = workspace::elsewhere(&n, &f);
+                Ok((n, Some(notice), None))
+            }
+            Plan::Make(n) => {
+                let session = registry::register_locked(
+                    ctx,
+                    &n,
+                    Some(folder),
+                    now_ms(ctx),
+                    &registered,
+                    |core| host.core_free(core),
+                    |core, _| {
+                        host.start_core(core)
+                            .ok_or_else(|| "the new core did not start".to_string())
+                    },
+                )?;
+                Ok((n, None, Some(session)))
+            }
         }
-        Plan::Make(n) => {
-            let session = registry::register_for(
-                ctx,
-                &n,
-                Some(folder),
-                now_ms(ctx),
-                |core| host.core_free(core),
-                |core, _| {
-                    host.start_core(core)
-                        .ok_or_else(|| "the new core did not start".to_string())
-                },
-            )?;
-            (n, None, Some(session))
-        }
-    };
+    })?;
     crate::agents::lock(ctx, &registry::op_lock(&root, &name), || {
+        // The record as it is now, read under the op lock: another opener may have made this session meanwhile.
+        let Some(now) = registry::read(&root, &name)? else {
+            return refuse(1, "session", "that session is not registered");
+        };
         let session = match &made {
-            Some(s) => s.clone(),
+            // Made by this call: still this call's core, or another open registered the name again.
+            Some(s) if now.core == s.core && now.core_id == s.core_id => now,
+            Some(_) => {
+                return refuse(
+                    1,
+                    "session",
+                    "another open registered this session meanwhile",
+                );
+            }
             None => {
-                let Some(s) = registry::read(&root, &name)? else {
-                    return refuse(1, "session", "that session is not registered");
-                };
+                let s = now;
                 // The registered core, started if it is not running, must still be the one registered.
                 let status = host.start_core(s.core.as_deref().unwrap_or_default());
                 if let Err(why) = hcenv::check_core(&s, status.as_deref(), &registry::list(&root)?)
@@ -1167,6 +1182,71 @@ mod tests {
         assert!(why.message.contains("cannot be located"), "{why:?}");
         assert!(host.started.borrow().is_empty());
         assert!(crate::session::list(&w.ctx.state_root).unwrap().is_empty());
+    }
+
+    /// A competitor's record of `name` for `folder`, claimed the moment the registry lock is taken: what a second first
+    /// open that won the lock just before this one leaves.
+    fn competitor_at_registry_lock(w: &World, name: &'static str, folder: PathBuf) {
+        let root = w.ctx.state_root.clone();
+        let key = format!("+{}", crate::session::registry_lock(&root));
+        w.fakes.lock_probe(move |event| {
+            if event == key {
+                let s = Session {
+                    name: name.into(),
+                    core: Some("sw-0000000a".into()),
+                    core_id: "id-sw-0000000a".into(),
+                    created_ms: 1,
+                    folder: Some(folder.clone()),
+                    ..Session::default()
+                };
+                let _ = crate::session::claim(&root, &s);
+            }
+            String::new()
+        });
+    }
+
+    // Item 15: the plan is made under the registry lock, so it sees a workspace another open registered just before:
+    // the same folder reuses it, another folder of the same name takes the next free name. Never a refused claim.
+    #[test]
+    fn two_first_opens_plan_under_the_registry_lock() {
+        let w = world();
+        competitor_at_registry_lock(&w, "app", w.at("x/app"));
+        let host = Fake::default();
+        made(&host);
+        let r = open(&w, &host, None, "x/app", false).unwrap();
+        assert_eq!(r.name, "app");
+        assert_eq!(crate::session::list(&w.ctx.state_root).unwrap().len(), 1);
+        let w = world();
+        competitor_at_registry_lock(&w, "app", w.at("y/app"));
+        let host = Fake::default();
+        made(&host);
+        assert_eq!(open(&w, &host, None, "x/app", false).unwrap().name, "app-2");
+    }
+
+    // Item 16: the creator reads the record again under the op lock: another opener that made the session on another
+    // server in between holds it, and this one refuses instead of making a second.
+    #[test]
+    fn the_record_is_read_again_under_the_op_lock() {
+        let w = world();
+        let root = w.ctx.state_root.clone();
+        let key = format!("+{}", crate::session::op_lock(&root, "app"));
+        w.fakes.lock_probe(move |event| {
+            if event == key
+                && let Ok(Some(mut s)) = crate::session::read(&root, "app")
+            {
+                s.mux_socket = Some("/elsewhere/s".into());
+                crate::session::update(&root, &s).unwrap();
+            }
+            String::new()
+        });
+        let host = Fake::default();
+        made(&host);
+        let why = open(&w, &host, None, "x/app", false).unwrap_err();
+        assert!(
+            why.message.contains("another multiplexer server"),
+            "{why:?}"
+        );
+        assert!(!host.called("new-session"));
     }
 
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
