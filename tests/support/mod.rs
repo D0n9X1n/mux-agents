@@ -12,7 +12,7 @@
 //!   names it: then the test fails instead.
 //! - Core stop is attempted before mux/lock cleanup; failure keeps only the fixture folder for evidence and is
 //!   reported after mux cleanup.
-//!   Every later mux call is `<mux> -S <socket> -N …`. Dropping the server (or `kill`) writes `<dir>/quit`, runs
+//!   Every later mux call is `<mux> -S <socket> -N …`. Dropping the server (or `end`) writes `<dir>/quit`, runs
 //!   `kill-server` on its own socket, and waits for its socket to refuse a connect and for every descendant to go. It
 //!   signals nothing: a server or descendant still there is a fault on the root, which keeps the folder and fails the
 //!   test naming it. Then it removes the lock files whose keys name this server
@@ -657,7 +657,7 @@ impl Server {
     /// Ends the fake clients, every process the server started and the server, and this server's lock files. Sends no
     /// signal: `kill-server` on its own socket, then a wait for the socket to refuse and every descendant to go. What
     /// is left is a fault on the root, naming the socket and the pids. Idempotent.
-    pub fn kill(&mut self) {
+    pub fn end(&mut self) {
         if self.killed {
             return;
         }
@@ -857,7 +857,7 @@ pub fn start_of(pid: u32) -> Option<i64> {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.kill();
+        self.end();
     }
 }
 

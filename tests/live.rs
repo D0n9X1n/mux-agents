@@ -1073,7 +1073,7 @@ fn harness_starts_private_server_and_runs_shell() {
 
         // kill leaves no server process.
         let pid = server.pid();
-        server.kill();
+        server.end();
         assert!(!support::alive(pid), "{mux:?}");
         eprintln!("harness ok on {mux:?}");
         ran += 1;
@@ -9986,7 +9986,7 @@ hc {}:
             }
             self.torn_down = true;
             self.client = None;
-            self.live.server.kill();
+            self.live.server.end();
             let state = self.live.state();
             if let Some(locks) = support::lock_root() {
                 let mut keys = vec![mux_agent::session::registry_lock(&state)];
@@ -10576,7 +10576,7 @@ fn private_core_unix() {
             !env.lines().any(|l| l.starts_with("HC_SOCKET=")),
             "{mux:?}: a pane has HC_SOCKET"
         );
-        s.kill();
+        s.end();
         assert_eq!(
             support::private_core::run(probe, d.path()).unwrap()["stopped"],
             false
@@ -10640,13 +10640,13 @@ fn check_private_core_stop_failure(unwinding: bool) {
                 struct KillOnUnwind<'a>(&'a mut Server);
                 impl Drop for KillOnUnwind<'_> {
                     fn drop(&mut self) {
-                        self.0.kill();
+                        self.0.end();
                     }
                 }
                 let _guard = KillOnUnwind(&mut server);
                 panic!("fixture failure");
             }
-            server.kill();
+            server.end();
         }));
         let mux_gone = !support::alive(pid);
         let client_gone = !support::alive(client);
