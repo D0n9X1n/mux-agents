@@ -30,13 +30,10 @@ fn exe() -> Res<PathBuf> {
     let real = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|_| Refusal::internal("the binary path is unreadable"))?;
-    #[cfg(windows)]
-    if let Some(plain) = real.to_str().and_then(|r| r.strip_prefix(r"\\?\"))
-        && !plain.starts_with(r"UNC\")
-    {
-        return Ok(PathBuf::from(plain));
-    }
-    Ok(real)
+    Ok(match real.to_str() {
+        Some(text) => PathBuf::from(mux_agent::util::plain_drive_path(text, HOST)),
+        None => real,
+    })
 }
 
 // The providers, built before the arguments are parsed, as the reference entry did. The multiplexer connects on

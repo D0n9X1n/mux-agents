@@ -5,6 +5,8 @@ use crate::error::{Refusal, Res};
 use crate::parse::Client;
 use crate::proc::Row;
 
+#[path = "caller_bg.rs"]
+mod bg;
 #[path = "caller_hc.rs"]
 pub(crate) mod hc;
 
@@ -175,41 +177,29 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
         };
         return Ok(c);
     }
-    let not_inside = || endpoint_refusal(&crate::mux::not_inside(crate::mux::env_kind(&ctx.env)));
-    let endpoint =
-        crate::mux::endpoint(&ctx.env, crate::state::root::HOST).ok_or_else(not_inside)?;
-    let pane = ctx.env.get("TMUX_PANE").unwrap_or("");
-    if !pane_id(pane) {
-        return Err(not_inside());
-    }
-    // rmux 0.10.0 answers a probe of a gone pane with exit 0 and empty fields, so the row itself is validated.
-    // A typed refusal from connecting or a timeout keeps its own message.
-    let out = crate::mux::native(ctx, &["display-message", "-p", "-t", pane, PROBE], true)?;
-    let probe = (out.code == 0)
-        .then(|| probe_row(&out.stdout))
-        .flatten()
-        .ok_or_else(|| {
-            let name = crate::mux::in_use(ctx);
-            endpoint_refusal(&format!("{name} endpoint did not answer"))
-        })?;
-    // Compared as numbers: the endpoint's pid is already a number, and leading zeros name the same process.
-    let name = crate::mux::in_use(ctx);
-    if probe.server_pid.parse::<u32>().ok() != Some(endpoint.server_pid) {
-        return Err(endpoint_refusal(&format!("{name} server changed")));
-    }
-    // A restarted server can reuse the socket and pid, so the key includes its exact start.
-    let server_start = ctx
-        .os
-        .open(endpoint.server_pid)
-        .map(|opened| opened.start)
-        .ok_or_else(|| endpoint_refusal(&format!("{name} server start is unreadable")))?;
+    // Unproven below a pane, a Claude Code background session is named as one: its pane variables, if any, are
+    // stale or not its own.
+    let Proof {
+        endpoint,
+        pane,
+        window,
+        session,
+        tag,
+        server_start,
+        chain,
+    } = pane_proof(ctx).map_err(|failed| {
+        let (refusal, walked) = *failed;
+        if bg::proven(ctx, walked) {
+            bg::refusal(ctx)
+        } else {
+            refusal
+        }
+    })?;
     let server_key = crate::util::sha256_hex(format!(
         "{}|{}|{server_start}",
         endpoint.socket, endpoint.server_pid
     ))[..16]
         .to_string();
-
-    let chain = walk(ctx, probe.pane_pid)?;
     // The nearest row above the caller that is a client is the agent; only shells may run in between (for a
     // human, up to and including the pane).
     let found = chain
@@ -252,18 +242,91 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
         client: found.map(|(_, client)| client),
         agent,
         chain,
-        pane: pane.to_string(),
-        window: probe.window.to_string(),
-        session: probe.session.to_string(),
+        presentation: Some((pane.clone(), window.clone())),
+        pane,
+        window,
+        session,
         server_pid: endpoint.server_pid,
         server_start,
         socket: endpoint.socket,
         server_key,
-        agent_tag: probe.tag.to_string(),
+        agent_tag: tag,
         member: None,
         candidate: None,
-        presentation: Some((pane.to_string(), probe.window.to_string())),
         anchor: None,
+    })
+}
+
+/// What proves a caller below its pane: its endpoint, the probe's answer, the server's start and the walk.
+struct Proof {
+    endpoint: crate::mux::Endpoint,
+    pane: String,
+    window: String,
+    session: String,
+    tag: String,
+    server_start: i64,
+    chain: Vec<Row>,
+}
+
+/// Refuses 1 `endpoint` for an unusable endpoint, pane or probe and 1 `caller` when the caller is not below its pane;
+/// a walk that ran and failed gives back the rows it read and how it ended, so nothing reads them again.
+fn pane_proof(ctx: &Ctx) -> Result<Proof, Unproven> {
+    let unwalked = |refusal| Box::new((refusal, None));
+    let not_inside = || endpoint_refusal(&crate::mux::not_inside(crate::mux::env_kind(&ctx.env)));
+    let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST)
+        .ok_or_else(not_inside)
+        .map_err(unwalked)?;
+    let pane = ctx.env.get("TMUX_PANE").unwrap_or("");
+    if !pane_id(pane) {
+        return Err(unwalked(not_inside()));
+    }
+    // rmux 0.10.0 answers a probe of a gone pane with exit 0 and empty fields, so the row itself is validated.
+    // A typed refusal from connecting or a timeout keeps its own message.
+    let out = crate::mux::native(ctx, &["display-message", "-p", "-t", pane, PROBE], true)
+        .map_err(unwalked)?;
+    let probe = (out.code == 0)
+        .then(|| probe_row(&out.stdout))
+        .flatten()
+        .ok_or_else(|| {
+            let name = crate::mux::in_use(ctx);
+            unwalked(endpoint_refusal(&format!("{name} endpoint did not answer")))
+        })?;
+    // Compared as numbers: the endpoint's pid is already a number, and leading zeros name the same process.
+    let name = crate::mux::in_use(ctx);
+    if probe.server_pid.parse::<u32>().ok() != Some(endpoint.server_pid) {
+        return Err(unwalked(endpoint_refusal(&format!(
+            "{name} server changed"
+        ))));
+    }
+    // A restarted server can reuse the socket and pid, so the key includes its exact start.
+    let server_start = ctx
+        .os
+        .open(endpoint.server_pid)
+        .map(|opened| opened.start)
+        .ok_or_else(|| {
+            unwalked(endpoint_refusal(&format!(
+                "{name} server start is unreadable"
+            )))
+        })?;
+    let (chain, end) = climb(ctx, Some(probe.pane_pid));
+    // A pane proof needs every row up to the pane read whole, none of them a pty host in any form: a daemon started
+    // from that pane's shell has the pane above it too. A row that is not plain ends as a walk that is lost.
+    let end = match end == End::Pane && !chain.iter().all(bg::plain) {
+        true => End::Lost,
+        false => end,
+    };
+    if end != End::Pane {
+        let refusal = caller_refusal(1, &format!("caller is not below its {name} pane"));
+        return Err(Box::new((refusal, Some((chain, end)))));
+    }
+    Ok(Proof {
+        pane: pane.to_string(),
+        window: probe.window.to_string(),
+        session: probe.session.to_string(),
+        tag: probe.tag.to_string(),
+        endpoint,
+        server_start,
+        chain,
     })
 }
 
@@ -271,13 +334,41 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
 /// after its child is a reused pid and ends the walk, as does a missing row or one without a start (it cannot be
 /// ordered); a cycle ends at the cap.
 fn walk(ctx: &Ctx, pane_pid: u32) -> Res<Vec<Row>> {
+    let (chain, end) = climb(ctx, Some(pane_pid));
+    if end == End::Pane {
+        return Ok(chain);
+    }
+    let name = crate::mux::in_use(ctx);
+    Err(caller_refusal(
+        1,
+        &format!("caller is not below its {name} pane"),
+    ))
+}
+
+/// A failed pane proof: its refusal, and the rows a walk that ran read with how it ended (none when no walk ran).
+type Unproven = Box<(Refusal, Option<(Vec<Row>, End)>)>;
+
+/// How a climb ended: at the pane, at the top of the process tree (a row with no parent, every row up to it read and
+/// ordered), or lost (a row missing, unreadable or started after its child, or the cap reached).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Pane,
+    Top,
+    Lost,
+}
+
+/// `walk`'s rows and how they ended; with no pane, every row it can order, up to the cap.
+fn climb(ctx: &Ctx, pane_pid: Option<u32>) -> (Vec<Row>, End) {
     let mut chain = Vec::new();
     let mut next = ctx.os.row(ctx.pid).filter(|row| row.start.is_some());
     while let Some(row) = next {
         let (pid, ppid, start) = (row.pid, row.ppid, row.start);
         chain.push(row);
-        if pid == pane_pid {
-            return Ok(chain);
+        if Some(pid) == pane_pid {
+            return (chain, End::Pane);
+        }
+        if ppid == 0 {
+            return (chain, End::Top);
         }
         if chain.len() > MAX_PARENTS {
             break;
@@ -288,11 +379,29 @@ fn walk(ctx: &Ctx, pane_pid: u32) -> Res<Vec<Row>> {
             .row(ppid)
             .filter(|parent| parent.start.is_some() && parent.start <= start);
     }
-    let name = crate::mux::in_use(ctx);
-    Err(caller_refusal(
-        1,
-        &format!("caller is not below its {name} pane"),
-    ))
+    (chain, End::Lost)
+}
+
+/// The text of the `background` refusal for the binary at `exe`: the tests that run the entry from a Claude Code
+/// background session expect it.
+pub fn background_message(exe: &std::path::Path) -> String {
+    bg::message(exe)
+}
+
+/// Whether `argv` is in the exact form Claude Code starts its pty host with; the entry tests use it to tell whether they
+/// themselves run under one.
+pub fn pty_host_argv(argv: &[String]) -> bool {
+    bg::pty_host_form(argv)
+}
+
+/// For `sidebar`, `spawn`, `placement` and `focus`: 1 `background` when the caller's own rows, read from the process
+/// table alone, reach a Claude Code pty host before the pane its variables name. The entry asks before an hc terminal proof and in place of a sandbox
+/// refusal, so a stale HC_TERMINAL_ID or a leaked SANDBOX_RUNTIME never hides the step.
+pub(crate) fn background_first(ctx: &Ctx, verb: &str) -> Res<()> {
+    match bg::PLACING.contains(&verb) && bg::proven(ctx, None) {
+        true => Err(bg::refusal(ctx)),
+        false => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -756,6 +865,462 @@ mod tests {
         assert_eq!(
             outcome(run(&unreadable)),
             "1 caller agent start is unreadable"
+        );
+    }
+
+    const DAEMON: u32 = 154;
+    const PTY_HOST: u32 = 155;
+    const BG_CLAUDE: u32 = 160;
+
+    // As Claude Code 2.1.326 runs a background session: caller 4242 > shell 170 > `claude --session-id` 160 >
+    // `claude --bg-pty-host <sock> <cols> <rows> -- claude ...` 155 > `claude daemon run` 154 > launchd. The tmux
+    // server 900 and its pane 100 (the person's viewer) are listed too, but the caller is not below them.
+    fn background() -> Fakes {
+        background_with(host(PTY_ARGV), true)
+    }
+
+    // The pty host's command line exactly as Claude Code 2.1.326 starts it (read from a running daemon's child).
+    const PTY_ARGV: &[&str] = &[
+        "/opt/claude/claude",
+        "--bg-pty-host",
+        "/tmp/cc-daemon/pty/a.sock",
+        "100",
+        "48",
+        "--",
+        "/opt/claude/claude",
+        "--session-id",
+        "95a04bfa-29dc-4709-b58a-39a904ebcdd5",
+    ];
+
+    fn host(args: &[&str]) -> Option<Vec<String>> {
+        Some(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    // `background` with the pty host's command line as given, and a Claude client only when `claude`.
+    fn background_with(argv: Option<Vec<String>>, claude: bool) -> Fakes {
+        let fakes = Fakes::default();
+        fakes.process(testing::row(SERVER, 1, SERVER_START));
+        fakes.process(testing::row(PANE, SERVER, 1000));
+        fakes.process(testing::row(DAEMON, 1, 500));
+        fakes.process(Row {
+            argv,
+            ..testing::row(PTY_HOST, DAEMON, 600)
+        });
+        fakes.process(testing::row(BG_CLAUDE, PTY_HOST, 700));
+        fakes.process(testing::row(SHELL, BG_CLAUDE, 1700));
+        fakes.process(testing::row(CALLER, SHELL, 2000));
+        fakes.shell(PANE);
+        fakes.shell(SHELL);
+        if claude {
+            fakes.client(PTY_HOST, Client::Claude);
+        }
+        fakes.client(BG_CLAUDE, Client::Claude);
+        fakes.mux_rule("display-message", 0, "900|100|$3|@1|\n", "");
+        fakes
+    }
+
+    fn resolve_in(fakes: &Fakes, pairs: &[(&str, &str)]) -> Res<Caller> {
+        let mut ctx = fakes.ctx();
+        ctx.env = Env::from_pairs(pairs.iter().map(|(k, v)| (*k, v.to_string())));
+        resolve(&ctx)
+    }
+
+    // The exact text: the viewer's own window first, with the command as that window's shell reads it, then the next
+    // step from a chat, the message's last words.
+    fn background_text() -> String {
+        let step = if cfg!(windows) {
+            "run & '/bin/mux-agent' sidebar from a PowerShell pane there"
+        } else {
+            "run '/bin/mux-agent' sidebar from a shell pane there"
+        };
+        format!(
+            "1 background this Claude Code session runs in the background under its daemon, not in a tmux or rmux \
+             pane, so mux-agents cannot place anything here. For the side bar in the window where you view this \
+             session, {step}, or run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane"
+        )
+    }
+
+    #[test]
+    fn background_session_refuses_background() {
+        // No endpoint at all (the session's own environment), a TMUX set by hand to the viewer's live pane, or a stale
+        // TMUX naming a server that is gone: never the bare endpoint or caller message, and never a pane.
+        let tmux = format!("{},{SERVER},0", socket());
+        let stale = format!("{},31337,0", socket());
+        for pairs in [
+            vec![],
+            vec![("TMUX", tmux.as_str()), ("TMUX_PANE", "%1")],
+            vec![("TMUX", stale.as_str()), ("TMUX_PANE", "%1")],
+        ] {
+            let fakes = background();
+            if pairs.iter().any(|(_, v)| *v == stale) {
+                fakes.mux_first("display-message", 1, "", "no server running");
+            }
+            assert_eq!(
+                outcome(resolve_in(&fakes, &pairs)),
+                background_text(),
+                "{pairs:?}"
+            );
+        }
+        // No endpoint: the multiplexer is never called.
+        let fakes = background();
+        resolve_in(&fakes, &[]).unwrap_err();
+        assert!(fakes.mux_calls().is_empty());
+    }
+
+    // caller 4242 > shell 170 > claude 150 > launchd 1, the top of the tree: every row read, no pane on the way.
+    fn read_to_the_top() -> Fakes {
+        let fakes = Fakes::default();
+        fakes.process(testing::row(1, 0, 1));
+        fakes.process(testing::row(CLAUDE, 1, 1500));
+        fakes.process(testing::row(SHELL, CLAUDE, 1700));
+        fakes.process(testing::row(CALLER, SHELL, 2000));
+        fakes.shell(SHELL);
+        fakes.client(CLAUDE, Client::Claude);
+        fakes
+    }
+
+    #[test]
+    fn background_job_env_refuses_background() {
+        // The job folder Claude Code's daemon gives a background session names it where a walk had the pane its
+        // variables name and, read whole to the top of the tree, never met it.
+        let job = [("CLAUDE_JOB_DIR", "/jobs/95a04bfa")];
+        let elsewhere = read_to_the_top();
+        elsewhere.process(testing::row(SERVER, 1, 900));
+        elsewhere.process(testing::row(PANE, SERVER, 1000));
+        elsewhere.opens(SERVER, &[Some(SERVER_START)]);
+        elsewhere.mux_rule("display-message", 0, "900|100|$3|@1|\n", "");
+        let mut vars = pane_vars();
+        vars.push(("CLAUDE_JOB_DIR", "/jobs/95a04bfa".into()));
+        assert_eq!(outcome(resolve_vars(&elsewhere, &vars)), background_text());
+        // No pane variables, so no walk had a pane to miss: the job folder alone proves nothing.
+        assert_eq!(
+            outcome(resolve_in(&read_to_the_top(), &job)),
+            "1 endpoint not inside a tmux or rmux pane"
+        );
+        // Every Claude Code tool shell has CLAUDE_CODE_CHILD_SESSION=1, a foreground one too: it names no background.
+        let not_inside = "1 endpoint not inside a tmux or rmux pane";
+        let child = [("CLAUDE_CODE_CHILD_SESSION", "1")];
+        assert_eq!(outcome(resolve_in(&read_to_the_top(), &child)), not_inside);
+        let empty = [("CLAUDE_JOB_DIR", "")];
+        assert_eq!(outcome(resolve_in(&read_to_the_top(), &empty)), not_inside);
+        // An ancestry that ends at a row it cannot order (the pane's server listed as started after it) is unknown:
+        // the job folder alone proves nothing there.
+        assert_eq!(outcome(resolve_in(&human(), &job)), not_inside);
+    }
+
+    #[test]
+    fn an_unreadable_row_keeps_the_caller_refusal_with_a_job_dir() {
+        // The pane walk failed on a row it could not read, not because the pane is elsewhere: the old refusal stays.
+        let fakes = human();
+        fakes.deny(SHELL);
+        let tmux = format!("{},{SERVER},0", socket());
+        let pairs = [
+            ("TMUX", tmux.as_str()),
+            ("TMUX_PANE", "%1"),
+            ("CLAUDE_JOB_DIR", "/jobs/95a04bfa"),
+        ];
+        assert_eq!(
+            outcome(resolve_in(&fakes, &pairs)),
+            "1 caller caller is not below its tmux pane"
+        );
+    }
+
+    // A daemon started from a pane's shell: caller > shell > session claude > pty host > daemon > that pane, the pty
+    // host's command line `argv` and a Claude client only when `claude`. Every other row's command line is readable.
+    fn through_a_pane(argv: Option<Vec<String>>, claude: bool) -> Fakes {
+        let fakes = Fakes::default();
+        let plain = |pid, ppid, start, name: &str| Row {
+            argv: host(&[name]),
+            ..testing::row(pid, ppid, start)
+        };
+        fakes.process(plain(SERVER, 1, 900, "tmux"));
+        fakes.process(plain(PANE, SERVER, 1000, "-zsh"));
+        fakes.process(plain(DAEMON, PANE, 1100, "claude"));
+        fakes.process(Row {
+            argv,
+            ..testing::row(PTY_HOST, DAEMON, 1200)
+        });
+        fakes.process(plain(BG_CLAUDE, PTY_HOST, 1300, "claude"));
+        fakes.process(plain(SHELL, BG_CLAUDE, 1700, "/bin/zsh"));
+        fakes.process(plain(CALLER, SHELL, 2000, "mux-agent"));
+        fakes.shell(PANE);
+        fakes.shell(SHELL);
+        if claude {
+            fakes.client(PTY_HOST, Client::Claude);
+        }
+        fakes.client(BG_CLAUDE, Client::Claude);
+        fakes.opens(SERVER, &[Some(SERVER_START)]);
+        fakes.mux_rule("display-message", 0, "900|100|$3|@1|\n", "");
+        fakes
+    }
+
+    fn pane_vars() -> Vec<(&'static str, String)> {
+        vec![
+            ("TMUX", format!("{},{SERVER},0", socket())),
+            ("TMUX_PANE", "%1".into()),
+        ]
+    }
+
+    fn resolve_vars(fakes: &Fakes, vars: &[(&'static str, String)]) -> Res<Caller> {
+        let pairs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        resolve_in(fakes, &pairs)
+    }
+
+    #[test]
+    fn a_pane_reached_through_a_pty_host_is_background() {
+        // The walk reaches the pane its leaked variables name, but through the pty host, so the session is not in it.
+        let fakes = through_a_pane(host(PTY_ARGV), true);
+        assert_eq!(
+            outcome(resolve_vars(&fakes, &pane_vars())),
+            background_text()
+        );
+    }
+
+    #[test]
+    fn a_pane_reached_through_an_unknown_row_is_no_pane_proof() {
+        // Every row between the caller and its pane must be read and carry no `--bg-pty-host`: one that cannot be read,
+        // or the flag in any other form (Claude Code run by node with its script first, or the flag as an option's
+        // value), gives the old refusal, never a pane.
+        let not_below = "1 caller caller is not below its tmux pane";
+        for (argv, claude) in [
+            (None, true),
+            (
+                host(&[
+                    "node",
+                    "/opt/cli.js",
+                    "--bg-pty-host",
+                    "/s",
+                    "100",
+                    "48",
+                    "--",
+                    "claude",
+                ]),
+                false,
+            ),
+            (
+                host(&[
+                    "/opt/claude",
+                    "--append-system-prompt",
+                    "--bg-pty-host",
+                    "/s",
+                    "1",
+                    "1",
+                    "--",
+                ]),
+                true,
+            ),
+            (host(&["/opt/claude", "--bg-pty-host=/s"]), true),
+        ] {
+            let fakes = through_a_pane(argv.clone(), claude);
+            assert_eq!(
+                outcome(resolve_vars(&fakes, &pane_vars())),
+                not_below,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_dir_without_a_walk_keeps_the_old_refusal() {
+        // A foreground shell in a real pane, its ancestry ordered through the server to the top of the tree, with a
+        // leaked CLAUDE_JOB_DIR: the server's start cannot be read, so no walk ran and none had the pane to miss.
+        let fakes = Fakes::default();
+        fakes.process(testing::row(1, 0, 1));
+        fakes.process(testing::row(SERVER, 1, 900));
+        fakes.process(testing::row(PANE, SERVER, 1000));
+        fakes.process(testing::row(SHELL, PANE, 1700));
+        fakes.process(testing::row(CALLER, SHELL, 2000));
+        fakes.shell(PANE);
+        fakes.shell(SHELL);
+        fakes.opens(SERVER, &[None]);
+        fakes.mux_rule("display-message", 0, "900|100|$3|@1|\n", "");
+        let mut vars = pane_vars();
+        vars.push(("CLAUDE_JOB_DIR", "/jobs/95a04bfa".into()));
+        assert_eq!(
+            outcome(resolve_vars(&fakes, &vars)),
+            "1 endpoint tmux server start is unreadable"
+        );
+    }
+
+    // PowerShell reads a single-quoted string to the first of its five single-quote marks that is not doubled: ', and
+    // the typographic ‘ ’ ‚ ‛. The oracle reads the printed form that way and must get the path back, then ` sidebar`.
+    fn powershell_read(printed: &str) -> Option<(String, &str)> {
+        const MARKS: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+        let mut chars = printed.strip_prefix("& ")?.char_indices().peekable();
+        let (_, open) = chars.next()?;
+        if !MARKS.contains(&open) {
+            return None;
+        }
+        let mut value = String::new();
+        while let Some((at, ch)) = chars.next() {
+            if !MARKS.contains(&ch) {
+                value.push(ch);
+                continue;
+            }
+            match chars.peek() {
+                Some((_, next)) if MARKS.contains(next) => {
+                    value.push(*next);
+                    chars.next();
+                }
+                _ => return Some((value, &printed[2 + at + ch.len_utf8()..])),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_powershell_command_keeps_every_single_quote_mark() {
+        for path in [
+            r"C:\Team\u{2019}s Tools\mux-agent.exe",
+            r"C:\it's\mux-agent.exe",
+            "C:\\a\u{2018}b\u{201A}c\u{201B}d\\mux-agent.exe",
+        ] {
+            let printed = format!("& {} sidebar", bg::powershell_quoted(path));
+            assert_eq!(
+                powershell_read(&printed),
+                Some((path.to_string(), " sidebar")),
+                "{printed}"
+            );
+        }
+        assert_eq!(
+            bg::powershell_quoted("C:\\Team\u{2019}s Tools\\mux-agent.exe"),
+            "'C:\\Team\u{2019}\u{2019}s Tools\\mux-agent.exe'"
+        );
+    }
+
+    #[test]
+    fn the_refusal_ends_with_the_next_step() {
+        let refusal = resolve_in(&background(), &[]).unwrap_err();
+        assert!(
+            refusal.message.ends_with(
+                "run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane"
+            ),
+            "{}",
+            refusal.message
+        );
+    }
+
+    // The command the refusal prints for the viewer's shell pane works as typed: run through `sh -c` exactly as
+    // printed, from a folder whose name holds a space, a `$` and a `'`, it runs that binary with `sidebar`.
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_viewer_command_runs_as_typed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testing::TempDir::new();
+        let folder = dir.path().join("a $HOME 'b");
+        std::fs::create_dir(&folder).unwrap();
+        let exe = folder.join("mux-agent");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fakes = background();
+        let mut ctx = fakes.ctx();
+        ctx.exe = exe.clone();
+        let message = resolve(&ctx).unwrap_err().message;
+        let command = message
+            .split_once("this session, run ")
+            .and_then(|(_, rest)| rest.split_once(" from a shell pane there"))
+            .map(|(command, _)| command.to_string())
+            .unwrap_or_else(|| panic!("no command in {message:?}"));
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(ran.success(), "{command}");
+        let args = std::fs::read_to_string(folder.join("mux-agent.args")).unwrap();
+        assert_eq!(args, "sidebar\n", "{command}");
+    }
+
+    #[test]
+    fn a_pane_caller_is_never_background() {
+        // The job variable, leaked into a pane, changes nothing for a caller the walk proves below its pane.
+        let fakes = human();
+        let tmux = format!("{},{SERVER},0", socket());
+        let pairs = [
+            ("TMUX", tmux.as_str()),
+            ("TMUX_PANE", "%1"),
+            ("CLAUDE_JOB_DIR", "/jobs/95a04bfa"),
+        ];
+        assert_eq!(outcome(resolve_in(&fakes, &pairs)), "Human");
+        // A server started without detaching inside a background session: its pane is reached before the pty host.
+        let fakes = background();
+        fakes.forget(PANE);
+        fakes.forget(SERVER);
+        fakes.process(testing::row(SERVER, BG_CLAUDE, 800));
+        fakes.process(testing::row(PANE, SERVER, 1000));
+        fakes.forget(SHELL);
+        fakes.process(testing::row(SHELL, PANE, 1700));
+        assert_eq!(outcome(resolve_in(&fakes, &pairs[..2])), "Human");
+    }
+
+    #[test]
+    fn unknown_ancestry_keeps_the_old_refusal() {
+        // A row the walk cannot read (the caller's own, or one between it and the pty host), a pty host whose command
+        // line or client identity cannot be read: nothing is proven, so the refusal is today's, and nothing is placed.
+        let not_inside = "1 endpoint not inside a tmux or rmux pane";
+        for unreadable in [CALLER, SHELL, BG_CLAUDE, PTY_HOST] {
+            let fakes = background();
+            fakes.deny(unreadable);
+            assert_eq!(outcome(resolve_in(&fakes, &[])), not_inside, "{unreadable}");
+        }
+        // A pty host whose command line cannot be read; a non-Claude process in the exact shape; and Claude command
+        // lines not in that shape: the flag as another option's value, after `--`, without its socket, size and `--`,
+        // or with a size that is no number.
+        let mut other = PTY_ARGV.to_vec();
+        other[0] = "/bin/other";
+        for (argv, claude) in [
+            (None, true),
+            (host(&other), false),
+            (
+                host(&[
+                    "/opt/claude",
+                    "--append-system-prompt",
+                    "--bg-pty-host",
+                    "/s",
+                    "1",
+                    "1",
+                    "--",
+                    "x",
+                ]),
+                true,
+            ),
+            (
+                host(&[
+                    "/opt/claude",
+                    "--",
+                    "--bg-pty-host",
+                    "/s",
+                    "1",
+                    "1",
+                    "--",
+                    "x",
+                ]),
+                true,
+            ),
+            (host(&["/opt/claude", "--bg-pty-host", "/s"]), true),
+            (
+                host(&["/opt/claude", "--bg-pty-host", "/s", "1", "x", "--", "x"]),
+                true,
+            ),
+            (
+                host(&["/opt/claude", "--bg-pty-host", "/s", "1", "1", "--"]),
+                true,
+            ),
+        ] {
+            let fakes = background_with(argv.clone(), claude);
+            assert_eq!(outcome(resolve_in(&fakes, &[])), not_inside, "{argv:?}");
+        }
+        // The same with TMUX set by hand: the caller refusal stays.
+        let fakes = background();
+        fakes.deny(BG_CLAUDE);
+        let tmux = format!("{},{SERVER},0", socket());
+        assert_eq!(
+            outcome(resolve_in(
+                &fakes,
+                &[("TMUX", tmux.as_str()), ("TMUX_PANE", "%1")]
+            )),
+            "1 caller caller is not below its tmux pane"
         );
     }
 

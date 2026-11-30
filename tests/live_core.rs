@@ -10,7 +10,7 @@ fn root() -> std::path::PathBuf {
     } else {
         std::env::temp_dir()
     };
-    base.join(format!("mxc-{}", mux_agent::util::hex_id().unwrap()))
+    base.join(mux_agent::util::fixture_name("mxc-"))
 }
 // The hc version probe `installed` runs through the library is a start too: it waits for the harness's start lock,
 // so its pipe is never open while a child that lives on starts.

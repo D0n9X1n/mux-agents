@@ -1,4 +1,4 @@
-//! Hashes, random ids and the `createdAt` time text.
+//! Hashes, random ids, the `createdAt` time text and the binary's plain path.
 
 use std::io;
 use std::time::{Duration, SystemTime};
@@ -42,6 +42,22 @@ pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A test fixture folder's name: `<prefix>g<gate>-<12 hex>` while `MUX_AGENTS_GATE_ID` (a gate's pid, all digits) is
+/// set, else `<prefix><12 hex>`. Every fixture folder in src/ and tests/ is named here (a repo pin holds it), so a
+/// gate's leftover check (`scripts/dev/leftovers.sh check`, scoped to that id) sees its own folders and no other run's.
+pub fn fixture_name(prefix: &str) -> String {
+    let gate = std::env::var("MUX_AGENTS_GATE_ID").ok();
+    fixture_name_for(prefix, gate.as_deref(), &hex_id().expect("random bytes"))
+}
+
+/// `fixture_name` for a given gate id and hex: tagged only by an id that is all digits.
+pub fn fixture_name_for(prefix: &str, gate: Option<&str>, hex: &str) -> String {
+    match gate.filter(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())) {
+        Some(gate) => format!("{prefix}g{gate}-{hex}"),
+        None => format!("{prefix}{hex}"),
+    }
 }
 
 /// 12 lowercase hex characters: an agent id, like the old `NewGuid().ToString('N').Substring(0, 12)`.
@@ -186,13 +202,68 @@ pub fn age_seconds(created_at: &str, now: SystemTime) -> Option<u64> {
     Some(now.duration_since(created).map_or(0, |age| age.as_secs()))
 }
 
+/// The binary's resolved path as panes run it (spec D4): on Windows without the `\\?\` canonicalize adds, so a
+/// pane's command line and the spawn header's entry check take a plain drive path; a `\\?\UNC\` path is kept.
+pub fn plain_drive_path(path: &str, os: crate::state::root::OsKind) -> &str {
+    match os {
+        crate::state::root::OsKind::Windows => path
+            .strip_prefix(r"\\?\")
+            .filter(|plain| !plain.starts_with(r"UNC\"))
+            .unwrap_or(path),
+        crate::state::root::OsKind::Unix => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plain_drive_path_drops_only_a_verbatim_drive_prefix() {
+        use crate::state::root::OsKind;
+        let cases = [
+            (
+                r"\\?\C:\Team Tools\mux-agent.exe",
+                OsKind::Windows,
+                r"C:\Team Tools\mux-agent.exe",
+            ),
+            (
+                r"\\?\UNC\server\share\mux-agent.exe",
+                OsKind::Windows,
+                r"\\?\UNC\server\share\mux-agent.exe",
+            ),
+            (
+                r"C:\a\mux-agent.exe",
+                OsKind::Windows,
+                r"C:\a\mux-agent.exe",
+            ),
+            (r"\\?\C:\a", OsKind::Unix, r"\\?\C:\a"),
+            ("/opt/mux-agent", OsKind::Unix, "/opt/mux-agent"),
+        ];
+        for (path, os, want) in cases {
+            assert_eq!(plain_drive_path(path, os), want, "{path} {os:?}");
+        }
+    }
     use std::time::{Duration, SystemTime};
 
     fn at(secs: u64, nanos: u32) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+    }
+
+    #[test]
+    fn a_fixture_name_carries_the_gate_id_only_when_it_is_one() {
+        assert_eq!(fixture_name_for("mxt-", None, "0a1b"), "mxt-0a1b");
+        assert_eq!(
+            fixture_name_for("mxt-", Some("4242"), "0a1b"),
+            "mxt-g4242-0a1b"
+        );
+        for bad in ["", "x1", "12 3", "-1"] {
+            assert_eq!(
+                fixture_name_for("mxt-", Some(bad), "0a1b"),
+                "mxt-0a1b",
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

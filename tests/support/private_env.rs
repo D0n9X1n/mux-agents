@@ -21,14 +21,10 @@ thread_local! {
     static MADE: RefCell<Vec<FixtureDir>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A fresh fixture folder `<prefix>g<MUX_AGENTS_GATE_ID>-<hex>` (`<prefix><hex>` with no gate id), made with
+/// A fresh fixture folder named by the one maker (`util::fixture_name`, gate-tagged under a gate), made with
 /// `create_dir` under /tmp (Unix) or the temp folder (Windows) and removed when the calling test's thread ends.
 pub fn fixture_dir(prefix: &str) -> PathBuf {
-    let hex = mux_agent::util::hex_id().unwrap();
-    let name = match std::env::var("MUX_AGENTS_GATE_ID") {
-        Ok(id) if !id.is_empty() => format!("{prefix}g{id}-{hex}"),
-        _ => format!("{prefix}{hex}"),
-    };
+    let name = mux_agent::util::fixture_name(prefix);
     let base = if cfg!(unix) {
         PathBuf::from("/tmp")
     } else {

@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -174,14 +173,10 @@ impl Live {
             eprintln!("skipped: no rmux on PATH");
             return None;
         }
-        static N: AtomicU32 = AtomicU32::new(0);
-        let socket = format!(
-            "mxit-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        );
+        // The folder and the server's private `-L` name: one fresh name from the one maker, made new.
+        let socket = mux_agent::util::fixture_name("mxit-");
         let dir = std::env::temp_dir().join(&socket);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
         for sub in ["bin", "state"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
@@ -1916,9 +1911,14 @@ impl Live {
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(200));
+        // The shell writes the probe only once it reads the line: a shell still running a program never does.
+        let shell = std::fs::read_to_string(&probe).unwrap_or_else(|e| {
+            format!(
+                "no exit code was written: the shell did not run the probe line within 10 s ({e})"
+            )
+        });
         format!(
-            "shell: {:?} {sent}\nscreen of {pane}:\n{}\npanes:\n{}",
-            std::fs::read_to_string(&probe),
+            "shell: {shell} {sent}\nscreen of {pane}:\n{}\npanes:\n{}",
             tried(&["capture-pane", "-p", "-J", "-t", pane]),
             tried(&[
                 "list-panes",
@@ -1974,19 +1974,25 @@ impl Live {
     }
 }
 
-// `run_at` timing out names its step (the caller's args), the exact line it typed and the pane's screen: a pane whose
-// program reads no input (`ping`) never runs the typed line, so no reply comes.
+// `run_at` timing out names its step (the caller's args), the exact line it typed, the pane's screen and that the
+// shell wrote no exit code: a pane whose program prints nothing more and reads no input (`ping > nul`, after one fixed
+// marker line) never runs the typed line, so no reply comes, and its screen still shows the marker.
 #[test]
 fn run_at_names_its_step_its_command_and_the_screen_when_it_times_out() {
     let Some(live) = Live::start() else {
         return;
     };
     let pane = live.pane_in(&live.root);
-    live.line(&pane, "ping -n 200 127.0.0.1");
-    live.wait("ping to run", || {
-        live.screen(&pane)
-            .contains("Pinging 127.0.0.1")
-            .then_some(())
+    // One fixed line, then a program that prints nothing and reads no input: the screen never scrolls past the
+    // marker, and the shell runs no typed line before the ping ends (200 s).
+    let marker = "run-at-marker";
+    live.line(
+        &pane,
+        &format!("echo {marker}& ping -n 200 127.0.0.1 > nul"),
+    );
+    let shown = |text: &str| text.lines().any(|l| l.trim() == marker);
+    live.wait("the marker, then the ping", || {
+        shown(&live.screen(&pane)).then_some(())
     });
     let dir = live.dir.join("at");
     let args = ["list", "-All"];
@@ -2000,7 +2006,11 @@ fn run_at_names_its_step_its_command_and_the_screen_when_it_times_out() {
         .unwrap_or_default();
     assert!(message.contains(r#"["list", "-All"]"#), "{message}");
     assert!(message.contains(&live.at_line(&dir, &args)), "{message}");
-    assert!(message.contains("Pinging 127.0.0.1"), "{message}");
+    assert!(shown(&message), "{message}");
+    assert!(
+        message.contains("shell: no exit code was written"),
+        "{message}"
+    );
 }
 
 /// Phase 7a on rmux for Windows: as `live.rs`'s scenario of the same name. No client attaches here, so client

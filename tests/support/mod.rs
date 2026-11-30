@@ -29,7 +29,6 @@ use std::ffi::OsString;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -127,10 +126,8 @@ pub struct Dir(PathBuf);
 
 impl Dir {
     pub fn new() -> Dir {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::SeqCst);
-        let raw = PathBuf::from(format!("/tmp/mxit-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&raw);
+        // A fresh name from the one maker (gate-tagged under a gate), made new: an existing folder is never adopted.
+        let raw = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxit-"));
         std::fs::DirBuilder::new().mode(0o700).create(&raw).unwrap();
         // /tmp is a symlink on macOS; panes report the real path.
         let dir = Dir(std::fs::canonicalize(&raw).unwrap());
