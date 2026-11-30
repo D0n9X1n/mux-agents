@@ -3,6 +3,7 @@
 //! process and delivery come later.
 
 pub mod keeper;
+pub mod keeper_spec;
 pub mod nudge;
 pub mod verb;
 
