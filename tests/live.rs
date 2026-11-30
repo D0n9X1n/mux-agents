@@ -10363,6 +10363,41 @@ hc {}:
         drop(master);
     }
 
+    // Item 1: a folder whose name tmux would read as a format (`#{pid}`, `#(echo x)`) or a separator (`a;b`) is refused
+    // by name before any core starts, and nothing is registered; a folder with a space opens there exactly.
+    fn workspace_folder_names_reach_the_multiplexer_safely_or_refuse(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        for bad in ["w/#{pid}", "w/#(echo x)", "w/a;b"] {
+            let f = ws.folder(bad);
+            let (code, v) = ws.open(&["-Cwd", &f]);
+            assert_eq!(
+                (code, &v["check"]),
+                (2, &json!("usage")),
+                "{mux:?} {bad}: {v}"
+            );
+            assert!(
+                v["message"].as_str().unwrap_or("").contains("rename it"),
+                "{mux:?} {v}"
+            );
+            assert!(
+                mux_agent::session::list(&ws.live.state())
+                    .unwrap()
+                    .is_empty(),
+                "{mux:?} {bad}: registered"
+            );
+        }
+        let spaced = ws.folder("w/a b");
+        let v = ws.opened(&["-Cwd", &spaced]);
+        let name = v["name"].as_str().unwrap().to_string();
+        assert_eq!(
+            ws.live.field(&format!("={name}:"), "#{pane_current_path}"),
+            spaced,
+            "{mux:?}"
+        );
+    }
+
     macro_rules! workspace_scenarios {
         ($module:ident, $mux:ident) => {
             tests_on!(
@@ -10374,6 +10409,7 @@ hc {}:
                     workspace_rebuilds_after_kill_server,
                     workspace_shortcuts_open_the_folder_and_a_name,
                     workspace_attaches_from_outside_a_pane,
+                    workspace_folder_names_reach_the_multiplexer_safely_or_refuse,
                 ]
             );
         };
