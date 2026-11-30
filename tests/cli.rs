@@ -2,6 +2,10 @@
 
 use std::process::Command;
 
+#[path = "support/pty_host.rs"]
+mod pty_host;
+use pty_host::below_pty_host;
+
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Never inside the caller's own multiplexer: no endpoint, so no call can reach a real server. Never in a herdr terminal
@@ -27,26 +31,6 @@ fn command(args: &[&str]) -> Command {
 
 fn mux_agent(args: &[&str]) -> (i32, String, String) {
     output(command(args))
-}
-
-// Whether this test process runs under a Claude Code pty host (`claude --bg-pty-host <socket> <cols> <rows> -- ...`),
-// read through the binary's own process table: an environment cannot remove an ancestor, so a test run from a
-// background session gets `background` where it expects `endpoint`. False anywhere else, CI included.
-fn below_pty_host() -> bool {
-    let os = mux_agent::proc::host();
-    let mut next = os.row(std::process::id());
-    for _ in 0..64 {
-        let Some(row) = next else { return false };
-        let host = row
-            .argv
-            .as_deref()
-            .is_some_and(|argv| argv.len() > 6 && argv[1] == "--bg-pty-host" && argv[5] == "--");
-        if host {
-            return true;
-        }
-        next = (row.ppid != 0).then(|| os.row(row.ppid)).flatten();
-    }
-    false
 }
 
 // `got`, or `expected` in its place when `got` is the `background` refusal (JSON or -Text) and this process itself runs
@@ -273,6 +257,63 @@ fn the_outside_pane_fixture_ignores_a_leaked_job_dir() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+// The shared pty-host check reads a fake table: a host in Claude Code's exact form above the process counts, wherever it
+// is; none, the short or option-value forms, or a table that ends at an unreadable row do not.
+#[test]
+fn the_pty_host_check_finds_an_exact_host_above_the_process() {
+    let row = |pid: u32, ppid: u32, argv: &[&str]| mux_agent::proc::Row {
+        pid,
+        ppid,
+        start: Some(i64::from(pid)),
+        path: None,
+        argv: Some(argv.iter().map(|a| a.to_string()).collect()),
+        image: None,
+    };
+    let exact = [
+        "/opt/claude",
+        "--bg-pty-host",
+        "/s.sock",
+        "100",
+        "48",
+        "--",
+        "/opt/claude",
+    ];
+    let table = |host: &[&str]| {
+        vec![
+            row(1, 0, &["launchd"]),
+            row(6, 1, &["/opt/claude", "daemon", "run"]),
+            row(7, 6, host),
+            row(8, 7, &["/opt/claude", "--session-id", "x"]),
+            row(9, 8, &["/bin/zsh", "-c", "cargo test"]),
+            row(10, 9, &["cli-test"]),
+        ]
+    };
+    let below = |rows: Vec<mux_agent::proc::Row>| {
+        pty_host::below_pty_host_in(10, |pid| rows.iter().find(|r| r.pid == pid).cloned())
+    };
+    assert!(below(table(&exact)));
+    for host in [
+        &["/opt/claude", "--bg-pty-host", "/s.sock"][..],
+        &[
+            "/opt/claude",
+            "--append-system-prompt",
+            "--bg-pty-host",
+            "/s",
+            "1",
+            "1",
+            "--",
+            "x",
+        ],
+        &["/bin/other"],
+    ] {
+        assert!(!below(table(host)), "{host:?}");
+    }
+    // The host is never reached through a row that cannot be read.
+    let mut gap = table(&exact);
+    gap.retain(|r| r.pid != 8);
+    assert!(!below(gap));
 }
 
 // The refusal names the multiplexer the caller's variable names, even when its value is unusable: RMUX before TMUX.

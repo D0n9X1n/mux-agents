@@ -49,17 +49,19 @@ pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refus
 /// a socket that is no option, two decimal sizes and `--`. Any other shape, an unreadable command line or a process
 /// that is no Claude client is none, so the old refusal stays.
 fn pty_host(ctx: &Ctx, row: &Row) -> bool {
+    row.argv.as_deref().is_some_and(pty_host_form) && ctx.os.client_of(row) == Some(Client::Claude)
+}
+
+/// The command line alone in the pty host's exact form (`pty_host`).
+pub(crate) fn pty_host_form(argv: &[String]) -> bool {
     let size = |arg: &str| (1..=5).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_digit());
-    let exact = row.argv.as_deref().is_some_and(|argv| {
-        argv.len() > 6
-            && argv[1] == "--bg-pty-host"
-            && !argv[2].is_empty()
-            && !argv[2].starts_with('-')
-            && size(&argv[3])
-            && size(&argv[4])
-            && argv[5] == "--"
-    });
-    exact && ctx.os.client_of(row) == Some(Client::Claude)
+    argv.len() > 6
+        && argv[1] == "--bg-pty-host"
+        && !argv[2].is_empty()
+        && !argv[2].starts_with('-')
+        && size(&argv[3])
+        && size(&argv[4])
+        && argv[5] == "--"
 }
 
 /// 1 `background`: names the cause and the step that gets the person a bar where they view the session.

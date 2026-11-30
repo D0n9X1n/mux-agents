@@ -386,6 +386,12 @@ pub fn background_message(exe: &std::path::Path) -> String {
     bg::message(exe)
 }
 
+/// Whether `argv` is in the exact form Claude Code starts its pty host with; the entry tests use it to tell whether they
+/// themselves run under one.
+pub fn pty_host_argv(argv: &[String]) -> bool {
+    bg::pty_host_form(argv)
+}
+
 /// An hc terminal proof's refusal for `verb`, or `background` in its place (`bg::instead_of_herdr`).
 pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refusal {
     bg::instead_of_herdr(ctx, verb, refusal)
