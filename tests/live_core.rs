@@ -122,8 +122,15 @@ fn core_environment_keys_are_allowlisted() {
         "HC_SOCKET",
         "MUX_IT_DIR",
         "MUX_IT_ENTRY",
+        "MUX_AGENTS_TEST_LOCKS",
     ])
     .collect();
+    // Every lock a pane or core of this fixture takes is under its own root (or the gate's), never the real one.
+    let locks = core.env.iter().find(|(k, _)| *k == "MUX_AGENTS_TEST_LOCKS");
+    assert_eq!(
+        locks.map(|(_, v)| std::path::PathBuf::from(v)),
+        Some(private_core::private_env::test_locks(&d))
+    );
     drop(core);
     std::fs::remove_dir_all(d).unwrap();
     assert_eq!(keys, expected);

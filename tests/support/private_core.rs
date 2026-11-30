@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "private_env.rs"]
+pub mod private_env;
 use serde_json::Value;
 use std::{
     ffi::{OsStr, OsString},
