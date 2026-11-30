@@ -24,6 +24,8 @@ mod open_core;
 // `ready.rs` reaches the one bounded runner as `crate::bounded`, as in tests/live_windows.rs.
 #[cfg(unix)]
 use support::bounded;
+#[cfg(unix)]
+use support::teardown;
 
 // report-2b: the shared integration fixtures (private root, 150 s wait, deny_queries); occupy-3 uses them here.
 mod native;
