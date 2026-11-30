@@ -1,4 +1,4 @@
-//! Agent and session goals (R11, issue 222): one goals record per hc core, written only through team_state under
+//! Agent and session goals (R11): one goals record per hc core, written only through team_state under
 //! the state lock. An agent's own goal wins over its session's. The keeper's nudge rule is pure here; the keeper
 //! process and delivery come later.
 

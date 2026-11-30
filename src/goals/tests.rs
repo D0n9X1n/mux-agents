@@ -718,6 +718,32 @@ fn a_stored_goal_the_verb_would_refuse_refuses_the_whole_record() {
     }
 }
 
+// A person whose record holds a goal this version refuses is told which file it is and how to recover, so they are
+// never stuck: remove that goal from the file, or the file itself, then set the goal again.
+#[test]
+fn a_refused_record_names_its_file_and_how_to_recover() {
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "two", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    std::fs::write(
+        &path,
+        json!({"coreId": "core-a", "agents": {"t1": {"text": "clear", "setMs": 1}}}).to_string(),
+    )
+    .unwrap();
+    let why = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
+        .err()
+        .expect("refused");
+    let text = why.message.clone();
+    assert!(text.contains(&path.display().to_string()), "{text}");
+    assert!(
+        text.contains("remove that goal") && text.contains("or the file"),
+        "{text}"
+    );
+    assert!(text.contains("set the goal again"), "{text}");
+}
+
 // The cap boundary, exactly: a change that makes the record 524,288 bytes is written byte for byte; one that makes it
 // 524,289 is refused and the file stays as it was.
 #[test]

@@ -138,14 +138,26 @@ fn read_goals(
         evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
             .filter(|g| g.core_id == core_id)
             .map(|g| (g, true))
-            .ok_or_else(|| {
-                Refusal::internal(
-                    "the goals record is not readable, or holds a goal this version refuses",
-                )
-            }),
+            .ok_or_else(|| refused_record(path)),
         evidence::Evidence::Unreadable => {
             Err(Refusal::internal("the goals record is not readable"))
         }
+    }
+}
+
+/// The refusal of a record this version will not read (a goal the verb refuses, or another core's record): it names
+/// the file and how to recover, so a person is never stuck with a record `goal` cannot change.
+fn refused_record(path: &Path) -> Refusal {
+    Refusal {
+        code: 1,
+        check: "state",
+        message: format!(
+            "the goals record {} holds a goal this version refuses: remove that goal from it, or the file, then set the goal again",
+            path.display()
+        ),
+        reason: None,
+        leftover: None,
+        details: Default::default(),
     }
 }
 
