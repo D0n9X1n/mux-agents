@@ -1870,16 +1870,27 @@ fn team_bar_draws_the_tree_and_opens_any_row() {
 }
 
 impl Live {
-    /// mux-agent typed into `pane` after `cd /d <dir>`; its JSON reply.
+    /// mux-agent typed into `pane` after `cd /d <dir>`; its JSON reply. When no reply comes, or one that is not JSON,
+    /// it panics naming its step (`args`), the exact line it typed, and `no_reply`'s account of the pane.
     fn run_at(&self, pane: &str, dir: &Path, args: &[&str]) -> Value {
         std::fs::create_dir_all(dir).unwrap();
         let (done, out) = (self.dir.join("at.done"), self.dir.join("at.json"));
         let _ = std::fs::remove_file(&done);
-        self.line(pane, &self.at_line(dir, args));
-        self.wait("reply in pane", || done.exists().then_some(()));
+        let typed = self.at_line(dir, args);
+        self.line(pane, &typed);
+        let step = || {
+            format!(
+                "step {args:?} in {pane}, typed:\n{typed}\n{}",
+                self.no_reply(pane)
+            )
+        };
+        self.wait_or(
+            &format!("reply in pane to {args:?}"),
+            || done.exists().then_some(()),
+            step,
+        );
         let text = std::fs::read_to_string(out).unwrap();
-        serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("{e}: {text:?}\n{}", self.no_reply(pane)))
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}\n{}", step()))
     }
 
     /// why `run_at` read no reply. The exit code and MUX_AGENTS_CRASH of the pane's shell (`echo` keeps
