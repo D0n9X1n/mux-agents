@@ -746,7 +746,6 @@ mod windows_private_tests {
 mod windows_open_tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     const SOCKET: &str = r"\\.\pipe\rmux-srv";
 
@@ -793,16 +792,6 @@ mod windows_open_tests {
         .unwrap()
     }
 
-    fn junction(link: &Path, target: &Path) {
-        let out = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-
     // A private regular spec of this user's, in the private specs folder: read, and its program run.
     #[test]
     fn a_private_spec_runs() {
@@ -828,9 +817,7 @@ mod windows_open_tests {
         let elsewhere = r.0.join("elsewhere.json");
         write_spec(&elsewhere);
         // Making a file symlink needs developer mode or the privilege; without it there is nothing to test.
-        if std::os::windows::fs::symlink_file(&elsewhere, quote::spec_path(&r.0, &n()).unwrap())
-            .is_err()
-        {
+        if crate::testing::link_file(&elsewhere, &quote::spec_path(&r.0, &n()).unwrap()).is_err() {
             eprintln!("no symlink privilege: skipped");
             return;
         }
@@ -844,7 +831,7 @@ mod windows_open_tests {
         let r = root();
         let target = r.0.join("target");
         std::fs::create_dir_all(&target).unwrap();
-        junction(&quote::spec_path(&r.0, &n()).unwrap(), &target);
+        crate::testing::junction(&target, &quote::spec_path(&r.0, &n()).unwrap());
         let (code, why) = run(&r.0);
         assert_eq!(code, 2, "{why}");
         assert!(why.contains("not a private file"), "{why}");
@@ -857,7 +844,7 @@ mod windows_open_tests {
         std::fs::create_dir_all(&real).unwrap();
         write_spec(&real.join(format!("{}.json", n())));
         std::fs::remove_dir_all(r.0.join("specs")).unwrap();
-        junction(&r.0.join("specs"), &real);
+        crate::testing::junction(&real, &r.0.join("specs"));
         let (code, why) = run(&r.0);
         assert_eq!(code, 2, "{why}");
         assert!(why.contains("specs folder"), "{why}");
@@ -869,12 +856,14 @@ mod windows_open_tests {
         let path = quote::spec_path(&r.0, &n()).unwrap();
         write_spec(&path);
         // Everyone (S-1-1-0) may write it.
-        let out = Command::new("icacls")
-            .arg(&path)
-            .args(["/grant", "*S-1-1-0:(W)"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
+        // Through spawn.rs, the one place a child process starts (tests/repo.rs).
+        let out = crate::spawn::captured(
+            Path::new("icacls"),
+            &[path.to_str().unwrap(), "/grant", "*S-1-1-0:(W)"],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
         let (code, why) = run(&r.0);
         assert_eq!(code, 2, "{why}");
         assert!(why.contains("not a private file"), "{why}");
