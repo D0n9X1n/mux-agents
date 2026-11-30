@@ -44,6 +44,20 @@ pub fn expected_report(launched: &str) -> String {
     format!("\"{}\"", launched.replace('"', "\\\""))
 }
 
+/// The guard's condition, a multiplexer format that is `1` only on the pane the board launched: its whole reported
+/// start command is exactly the report of `launched`, and its `@swarm-nonce` is `nonce` (both, never either). None
+/// when the launch string is one the board never makes (a value not quoted from the allowlist), or the token is not
+/// one. In a format, `#`, `,` and `}` are special: the allowlist and the token's form keep them out of both parts.
+pub fn guard(launched: &str, nonce: &str) -> Option<String> {
+    let report = expected_report(launched);
+    let safe = |s: &str| !s.bytes().any(|b| matches!(b, b'#' | b',' | b'}' | b'{'));
+    (is_nonce(nonce) && safe(&report)).then(|| {
+        format!(
+            "#{{&&:#{{==:#{{pane_start_command}},{report}}},#{{==:#{{@swarm-nonce}},{nonce}}}}}"
+        )
+    })
+}
+
 /// A pane ownership token: `swn-` and 32 lowercase hex.
 pub fn is_nonce(token: &str) -> bool {
     token.strip_prefix("swn-").is_some_and(|h| {
@@ -108,6 +122,22 @@ mod tests {
             r#""\"/x/my tools/agent\" \"mark\" \"swn-0\"""#
         );
         assert_eq!(expected_report("/bin/sleep 30"), r#""/bin/sleep 30""#);
+    }
+
+    #[test]
+    fn the_guard_needs_the_whole_report_and_the_token() {
+        let n = format!("swn-{}", "a".repeat(32));
+        let launched = command(&["/x/agent", "mark", &n], false).unwrap();
+        assert_eq!(
+            guard(&launched, &n).unwrap(),
+            format!(
+                "#{{&&:#{{==:#{{pane_start_command}},\"\\\"/x/agent\\\" \\\"mark\\\" \\\"{n}\\\"\"}},#{{==:#{{@swarm-nonce}},{n}}}}}"
+            )
+        );
+        assert_eq!(guard(&launched, "swn-short"), None);
+        // An allowlisted value can hold `,`, which a format reads as a separator: no guard for it.
+        let comma = command(&["/x/a,b", "mark", &n], false).unwrap();
+        assert_eq!(guard(&comma, &n), None);
     }
 
     #[test]
