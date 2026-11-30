@@ -200,7 +200,14 @@ fn person_or_agent(
     w.fakes.hc_install("hc");
     let fakes = w.fakes.clone();
     let mut ctx = w.fakes.ctx();
-    ctx.env = w.ctx.env.clone();
+    // The core's endpoint is under XDG_RUNTIME_DIR; the fake hc answers the raw hello, nothing is reached.
+    ctx.env = crate::ctx::Env::from_pairs(
+        w.ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([("XDG_RUNTIME_DIR".to_string(), "/run/u".to_string())]),
+    );
     ctx.state_root = w.ctx.state_root.clone();
     ctx.cwd = w.ctx.cwd.clone();
     std::fs::create_dir_all(&ctx.state_root).unwrap();
@@ -237,9 +244,8 @@ fn request(positional: &[&str], switches: &[&'static str]) -> crate::cli::Reques
 #[test]
 fn the_goal_verb_records_one_agent_goal_and_sends_nothing() {
     let (fakes, ctx, root) = goal_world();
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
     fakes.hc_expect(
-        &["server", "status", "--json"],
+        &["@raw", "hello"],
         ok(r#"{"core":{"id":"core-a"},"pid":1}"#),
     );
     let reply = super::verb::goal(&ctx, &request(&["t1", "ship the parser"], &[])).unwrap();
@@ -264,11 +270,7 @@ fn the_goal_verb_clears_the_record_and_sends_nothing() {
     crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
         .unwrap()
         .unwrap();
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-    fakes.hc_expect(
-        &["server", "status", "--json"],
-        ok(r#"{"core":{"id":"core-a"}}"#),
-    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
     super::verb::goal(&ctx, &request(&["t1"], &["Clear"])).unwrap();
     fakes.hc_done().unwrap();
     let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
@@ -288,11 +290,7 @@ fn the_goal_verb_lists_without_sending() {
     })
     .unwrap()
     .unwrap();
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-    fakes.hc_expect(
-        &["server", "status", "--json"],
-        ok(r#"{"core":{"id":"core-a"}}"#),
-    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
     let reply = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
     assert_eq!(reply["session"]["text"], "all");
     assert_eq!(reply["agents"]["t2"]["text"], "two");
@@ -369,11 +367,7 @@ fn a_session_goal_is_set_and_cleared_through_the_verb() {
         (&["all of you"][..], &["Session"][..]),
         (&[], &["Clear", "Session"]),
     ] {
-        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-        fakes.hc_expect(
-            &["server", "status", "--json"],
-            ok(r#"{"core":{"id":"core-a"}}"#),
-        );
+        fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
         super::verb::goal(&ctx, &request(pos, sw)).unwrap();
         if sw == ["Session"] {
             let kept =
@@ -853,11 +847,7 @@ fn listing_only_reads() {
         .unwrap()
         .unwrap();
     let path = ctx.state_root.join("goals").join("core-a.json");
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-    fakes.hc_expect(
-        &["server", "status", "--json"],
-        ok(r#"{"core":{"id":"core-a"}}"#),
-    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
     crate::state::fs::fail_sync_file(Some(&path));
     let (reply, syncs) =
         crate::state::fs::record_syncs(|| super::verb::goal(&ctx, &request(&[], &["List"])));
@@ -880,11 +870,7 @@ fn a_session_clear_leaves_agent_goals_and_only_clear_all_ends_them() {
     .unwrap();
     let kept = || crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
     for _ in 0..2 {
-        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-        fakes.hc_expect(
-            &["server", "status", "--json"],
-            ok(r#"{"core":{"id":"core-a"}}"#),
-        );
+        fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
     }
     super::verb::goal(&ctx, &request(&[], &["Clear", "Session"])).unwrap();
     let after = kept();
@@ -984,11 +970,7 @@ fn tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn listing_makes_nothing_and_takes_no_lock() {
     let (fakes, ctx, _w) = goal_world();
     let list = || {
-        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-        fakes.hc_expect(
-            &["server", "status", "--json"],
-            ok(r#"{"core":{"id":"core-a"}}"#),
-        );
+        fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
         super::verb::goal(&ctx, &request(&[], &["List"])).unwrap()
     };
     let before = tree(&ctx.state_root);
@@ -1054,11 +1036,7 @@ fn a_goals_folder_that_cannot_be_looked_up_refuses_a_list() {
 #[test]
 fn the_reply_names_the_canonical_core_id() {
     let (fakes, ctx, _w) = goal_world();
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-    fakes.hc_expect(
-        &["server", "status", "--json"],
-        ok(r#"{"core":{"id":"Core-A"}}"#),
-    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"Core-A"}}"#));
     let reply = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
     assert_eq!(reply["coreId"], "core-a");
     fakes.hc_done().unwrap();
@@ -1321,11 +1299,7 @@ fn clear_all_ends_the_session_goal_and_every_agent_goal_at_once() {
     })
     .unwrap()
     .unwrap();
-    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
-    fakes.hc_expect(
-        &["server", "status", "--json"],
-        ok(r#"{"core":{"id":"core-a"}}"#),
-    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
     let reply = super::verb::goal(&ctx, &request(&[], &["Clear", "All"])).unwrap();
     assert_eq!(
         reply["changes"].as_array().map(Vec::len),
@@ -1355,4 +1329,59 @@ fn a_duplicate_key_inside_a_goal_refuses_the_whole_record() {
         crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "x", 2)).is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+}
+
+// `goal` learns its core by one raw `hello` on the core's own endpoint and never runs the hc CLI: every hc verb may
+// start a core (`server status` does; measured), and a list must never start one.
+#[test]
+fn a_list_asks_its_core_by_a_raw_hello_and_runs_no_hc_command() {
+    let (fakes, mut ctx, _w) = goal_world();
+    ctx.env = crate::ctx::Env::from_pairs(
+        ctx.env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([("XDG_RUNTIME_DIR".to_string(), "/run/u".to_string())]),
+    );
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    let reply = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
+    assert_eq!(reply["coreId"], "core-a");
+    let calls = fakes.hc_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, ["@raw", "hello"], "{calls:?}");
+    assert_eq!(
+        calls[0].0,
+        std::path::Path::new("/run/u")
+            .join("herdr-core")
+            .join("default.sock"),
+        "the core's own socket"
+    );
+    assert_eq!(
+        fakes.raw_requests(),
+        [json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {}})],
+        "one hello, and nothing that may start a core"
+    );
+    fakes.hc_done().unwrap();
+}
+
+// A core that does not answer the raw hello (stopped, or no endpoint at all) refuses the list: nothing starts one.
+#[test]
+fn a_list_on_a_stopped_core_refuses_and_starts_nothing() {
+    let (fakes, mut ctx, _w) = goal_world();
+    ctx.env = crate::ctx::Env::from_pairs([("XDG_RUNTIME_DIR", "/run/u")]);
+    fakes.hc_expect(
+        &["@raw", "hello"],
+        Ok(crate::spawn::Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+    );
+    let why = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap_err();
+    assert_eq!(why.check, "hc");
+    assert!(why.message.contains("not running"), "{}", why.message);
+    assert_eq!(fakes.hc_calls().len(), 1);
+    ctx.env = crate::ctx::Env::default();
+    let why = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap_err();
+    assert_eq!(why.check, "hc");
+    assert_eq!(fakes.hc_calls().len(), 1, "no endpoint: nothing is asked");
 }

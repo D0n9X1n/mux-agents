@@ -54,6 +54,8 @@ struct Log {
     hc_answers: VecDeque<HcAnswer>,
     hc_probe: Option<HcProbe>,
     hc_faults: Vec<String>,
+    // Every raw request `Hc::raw` was given, in order.
+    raw_requests: Vec<serde_json::Value>,
     slept: Vec<u64>,
     // What sandbox() answers; none is an unsandboxed macOS.
     signals: Option<Signals>,
@@ -431,6 +433,11 @@ impl Fakes {
         self.0.borrow().hc_calls.clone()
     }
 
+    /// Every raw request `Hc::raw` was given, in order.
+    pub fn raw_requests(&self) -> Vec<serde_json::Value> {
+        self.0.borrow().raw_requests.clone()
+    }
+
     pub fn slept(&self) -> Vec<u64> {
         self.0.borrow().slept.clone()
     }
@@ -751,6 +758,28 @@ impl crate::hc::Hc for Fakes {
             probe(&actual);
         }
         answer
+    }
+
+    /// A raw request is an hc call `["@raw", <method>]` at the endpoint, answered from the same queue (`hc_expect`):
+    /// stdout is the result, or `{"error": …}` for an error response; a nonzero code is no answer.
+    fn raw(
+        &self,
+        endpoint: &Path,
+        request: &serde_json::Value,
+        within: Duration,
+    ) -> Option<serde_json::Value> {
+        self.0.borrow_mut().raw_requests.push(request.clone());
+        let method = request["method"].as_str().unwrap_or_default();
+        let out = self.captured(endpoint, &["@raw", method], within).ok()?;
+        if out.code != 0 {
+            return None;
+        }
+        let answer: serde_json::Value = serde_json::from_str(out.stdout.trim()).ok()?;
+        let id = request["id"].clone();
+        Some(match answer.get("error") {
+            Some(e) => serde_json::json!({"jsonrpc": "2.0", "id": id, "error": e}),
+            None => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": answer}),
+        })
     }
 }
 

@@ -12,6 +12,17 @@ use crate::spawn::Out;
 pub trait Hc {
     fn find(&self, name: &str, path: &str) -> Option<PathBuf>;
     fn captured(&self, path: &Path, args: &[&str], timeout: Duration) -> Res<Out>;
+
+    /// One raw JSON-RPC request on the core's own endpoint, never through the hc CLI: a stopped core refuses the
+    /// connect and nothing starts (every hc verb may start one; measured). The whole response line, or None when
+    /// nothing answers within `within`.
+    fn raw(&self, endpoint: &Path, request: &Value, within: Duration) -> Option<Value> {
+        let deadline = std::time::Instant::now() + within;
+        let mut conn = crate::goals::rpc::connect(endpoint, deadline).ok()?;
+        conn.send(request, deadline).ok()?;
+        let line = conn.next_line(deadline).ok()?;
+        serde_json::from_slice(&line).ok()
+    }
 }
 
 pub struct NativeHc;
@@ -106,6 +117,27 @@ pub fn connect(ctx: &Ctx) -> Res<Core<'_>> {
     Ok(core)
 }
 
+/// The core id of the caller's core (`HC_SESSION`, else `default`) by one raw `hello` on its own endpoint
+/// (`goals::keeper_spec::endpoint`): never the hc CLI, so a stopped core stays stopped. Refused 1 `hc` when there is no
+/// endpoint or nothing answers.
+pub fn core_id(ctx: &Ctx) -> Res<String> {
+    let session = ctx.env.get("HC_SESSION").filter(|s| !s.is_empty());
+    let endpoint = crate::goals::keeper_spec::endpoint(&ctx.env, session, cfg!(windows))
+        .ok_or_else(|| failure("the hc core's endpoint is unknown: set HOME or XDG_RUNTIME_DIR"))?;
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {}});
+    let reply = ctx
+        .hc
+        .raw(Path::new(&endpoint), &request, Duration::from_secs(5))
+        .ok_or_else(|| {
+            failure("the hc core is not running; start it (hc server start), then try again")
+        })?;
+    crate::goals::rpc::response(reply.to_string().as_bytes(), 1)
+        .ok()
+        .and_then(|r| r["core"]["id"].as_str().map(String::from))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| failure("the hc core's hello gave no core id"))
+}
+
 pub(crate) fn version_ok(text: &str) -> bool {
     let mut words = text.split_whitespace();
     if words.next() != Some("hc") {
@@ -192,16 +224,6 @@ impl Core<'_> {
 
     pub fn binary(&self) -> &Path {
         &self.bin
-    }
-
-    /// `hc server status --json`'s core id: the core this caller reaches.
-    pub fn core_id(&self) -> Res<String> {
-        let out = self.call(&["server".into(), "status".into(), "--json".into()])?;
-        serde_json::from_str::<serde_json::Value>(out.stdout.trim())
-            .ok()
-            .and_then(|v| v["core"]["id"].as_str().map(String::from))
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| failure("hc server status gave no core id"))
     }
 
     fn exec(&self, args: &[String]) -> Res<Out> {

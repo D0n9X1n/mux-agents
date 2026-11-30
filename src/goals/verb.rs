@@ -88,10 +88,10 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             return refuse(2, "authority", why);
         }
     }
-    // The core id as the record and its file name it, so the reply names the same core.
-    let core_id =
-        crate::agents::team_state::canonical_core_id(&crate::hc::connect(ctx)?.core_id()?)
-            .map_err(crate::error::Refusal::internal)?;
+    // The core id as the record and its file name it, so the reply names the same core. A raw hello, never an hc
+    // command: a stopped core is refused, never started.
+    let core_id = crate::agents::team_state::canonical_core_id(&crate::hc::core_id(ctx)?)
+        .map_err(crate::error::Refusal::internal)?;
     let mut reply = Map::new();
     reply.insert("coreId".into(), core_id.clone().into());
     let now = now_ms(ctx);
