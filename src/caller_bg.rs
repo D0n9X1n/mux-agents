@@ -79,14 +79,19 @@ pub(crate) fn refusal(ctx: &Ctx) -> Refusal {
     }
 }
 
+/// `text` as one PowerShell single-quoted string.
+pub(crate) fn powershell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 /// The cause, the command for a shell pane of the viewer's window quoted as that shell reads it (POSIX single
 /// quotes; PowerShell's call operator and single quotes on Windows), and, last, the step from a chat.
 pub(crate) fn message(exe: &Path) -> String {
     let path = exe.display().to_string();
     let step = if cfg!(windows) {
         format!(
-            "run & '{}' sidebar from a PowerShell pane there",
-            path.replace('\'', "''")
+            "run & {} sidebar from a PowerShell pane there",
+            powershell_quoted(&path)
         )
     } else {
         format!(

@@ -280,6 +280,8 @@ fn the_pty_host_check_finds_an_exact_host_above_the_process() {
         "--",
         "/opt/claude",
     ];
+    let mut other = exact;
+    other[0] = "/bin/other";
     let table = |host: &[&str]| {
         vec![
             row(1, 0, &["launchd"]),
@@ -307,6 +309,8 @@ fn the_pty_host_check_finds_an_exact_host_above_the_process() {
             "x",
         ],
         &["/bin/other"],
+        // The exact tail on an executable that is no Claude client.
+        &other,
     ] {
         assert!(!below(table(host)), "{host:?}");
     }

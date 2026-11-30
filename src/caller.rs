@@ -1150,6 +1150,52 @@ mod tests {
         );
     }
 
+    // PowerShell reads a single-quoted string to the first of its five single-quote marks that is not doubled: ', and
+    // the typographic ‘ ’ ‚ ‛. The oracle reads the printed form that way and must get the path back, then ` sidebar`.
+    fn powershell_read(printed: &str) -> Option<(String, &str)> {
+        const MARKS: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+        let mut chars = printed.strip_prefix("& ")?.char_indices().peekable();
+        let (_, open) = chars.next()?;
+        if !MARKS.contains(&open) {
+            return None;
+        }
+        let mut value = String::new();
+        while let Some((at, ch)) = chars.next() {
+            if !MARKS.contains(&ch) {
+                value.push(ch);
+                continue;
+            }
+            match chars.peek() {
+                Some((_, next)) if MARKS.contains(next) => {
+                    value.push(*next);
+                    chars.next();
+                }
+                _ => return Some((value, &printed[2 + at + ch.len_utf8()..])),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_powershell_command_keeps_every_single_quote_mark() {
+        for path in [
+            r"C:\Team\u{2019}s Tools\mux-agent.exe",
+            r"C:\it's\mux-agent.exe",
+            "C:\\a\u{2018}b\u{201A}c\u{201B}d\\mux-agent.exe",
+        ] {
+            let printed = format!("& {} sidebar", bg::powershell_quoted(path));
+            assert_eq!(
+                powershell_read(&printed),
+                Some((path.to_string(), " sidebar")),
+                "{printed}"
+            );
+        }
+        assert_eq!(
+            bg::powershell_quoted("C:\\Team\u{2019}s Tools\\mux-agent.exe"),
+            "'C:\\Team\u{2019}\u{2019}s Tools\\mux-agent.exe'"
+        );
+    }
+
     #[test]
     fn the_refusal_ends_with_the_next_step() {
         let refusal = resolve_in(&background(), &[]).unwrap_err();

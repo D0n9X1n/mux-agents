@@ -1211,6 +1211,46 @@ mod tests {
         }
     }
 
+    const NEXT_STEP: &str =
+        "run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane";
+
+    // A background session that inherited the address of a live hc terminal: the background check runs before any hc
+    // proof, so neither `tagged`, `herdr` nor spawn's reproof can hide the step, and hc is never asked.
+    #[test]
+    fn a_leaked_live_hc_terminal_never_hides_the_background_step() {
+        for verb in ["sidebar", "spawn", "placement", "focus"] {
+            let mut w = background_world(false);
+            w.ctx.env = crate::ctx::Env::from_pairs([("HC_TERMINAL_ID", "t7")]);
+            crate::agents::core_fixture::online(&w);
+            let (code, out) = call(&w, &valid_call(verb));
+            assert!(
+                code == 1 && out.contains(r#""check":"background""#) && out.contains(NEXT_STEP),
+                "{verb}: {out}"
+            );
+            assert!(
+                w.fakes.hc_calls().is_empty(),
+                "{verb}: {:?}",
+                w.fakes.hc_calls()
+            );
+            assert!(w.fakes.mux_calls().is_empty(), "{verb}");
+        }
+    }
+
+    // A leaked SANDBOX_RUNTIME=1 in a background session: still a refusal, but the one with the step.
+    #[test]
+    fn a_leaked_sandbox_runtime_never_hides_the_background_step() {
+        for verb in ["sidebar", "spawn", "placement", "focus"] {
+            let mut w = background_world(false);
+            w.ctx.env = crate::ctx::Env::from_pairs([("SANDBOX_RUNTIME", "1")]);
+            let (code, out) = call(&w, &valid_call(verb));
+            assert!(
+                code == 1 && out.contains(r#""check":"background""#) && out.contains(NEXT_STEP),
+                "{verb}: {out}"
+            );
+            assert!(w.fakes.mux_calls().is_empty(), "{verb}");
+        }
+    }
+
     // The SessionStart hook's `sidebar -Auto -Quiet` in a background session: nothing printed, exit 0, nothing placed.
     #[test]
     fn the_session_start_bar_is_silent_in_a_background_session() {
