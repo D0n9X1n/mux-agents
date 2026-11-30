@@ -1143,7 +1143,11 @@ mod tests {
         w.fakes.forget(crate::agents::fixture::CALLER);
         w.fakes.process(crate::testing::row(154, 1, 500));
         w.fakes.process(crate::proc::Row {
-            argv: Some(vec!["/opt/claude".into(), "--bg-pty-host".into(), "/s".into()]),
+            argv: Some(vec![
+                "/opt/claude".into(),
+                "--bg-pty-host".into(),
+                "/s".into(),
+            ]),
             ..crate::testing::row(155, 154, 600)
         });
         w.fakes.process(crate::testing::row(160, 155, 700));
