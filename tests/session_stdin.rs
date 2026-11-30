@@ -32,6 +32,8 @@ fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, b
         "TMUX_PANE",
         "HC_TERMINAL_ID",
         "SANDBOX_RUNTIME",
+        // A Claude Code background job's marker: the sidebar hook would refuse `background`, not `endpoint`.
+        "CLAUDE_JOB_DIR",
     ] {
         command.env_remove(v);
     }

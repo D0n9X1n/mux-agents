@@ -5,7 +5,8 @@ use std::process::Command;
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Never inside the caller's own multiplexer: no endpoint, so no call can reach a real server. Never in a herdr terminal
-// either: run from one, every verb would refuse `herdr` before the check a test names.
+// either: run from one, every verb would refuse `herdr` before the check a test names. Nor in a Claude Code background
+// job: its CLAUDE_JOB_DIR would turn every `endpoint` into `background`.
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     command.args(args);
@@ -17,6 +18,7 @@ fn command(args: &[&str]) -> Command {
         "SANDBOX_RUNTIME",
         "MUX_AGENTS_STATE",
         "HC_TERMINAL_ID",
+        "CLAUDE_JOB_DIR",
     ] {
         command.env_remove(name);
     }
@@ -25,6 +27,37 @@ fn command(args: &[&str]) -> Command {
 
 fn mux_agent(args: &[&str]) -> (i32, String, String) {
     output(command(args))
+}
+
+// Whether this test process runs under a Claude Code pty host (`claude --bg-pty-host <socket> <cols> <rows> -- ...`),
+// read through the binary's own process table: an environment cannot remove an ancestor, so a test run from a
+// background session gets `background` where it expects `endpoint`. False anywhere else, CI included.
+fn below_pty_host() -> bool {
+    let os = mux_agent::proc::host();
+    let mut next = os.row(std::process::id());
+    for _ in 0..64 {
+        let Some(row) = next else { return false };
+        let host = row
+            .argv
+            .as_deref()
+            .is_some_and(|argv| argv.len() > 6 && argv[1] == "--bg-pty-host" && argv[5] == "--");
+        if host {
+            return true;
+        }
+        next = (row.ppid != 0).then(|| os.row(row.ppid)).flatten();
+    }
+    false
+}
+
+// `got`, or `expected` in its place when `got` is the `background` refusal (JSON or -Text) and this process itself runs
+// under a pty host: for a test that is not about a background session, that answer is right too.
+fn outside(expected: (i32, String, String), got: (i32, String, String)) -> (i32, String, String) {
+    let background =
+        got.1.contains(r#""check":"background""#) || got.1.contains("check: background");
+    if got != expected && got.0 == 1 && background && below_pty_host() {
+        return expected;
+    }
+    got
 }
 
 fn output(mut command: Command) -> (i32, String, String) {
@@ -84,15 +117,19 @@ fn no_args_usage_exit_2() {
 // unit tests in src/cli.rs; these check the bytes and exit code the entry produces.
 #[test]
 fn verb_and_flags_match_without_case() {
-    assert_eq!(
-        mux_agent(&["LIST", "-all", "-TEXT"]),
-        (
-            1,
-            format!("code: 1\ncheck: endpoint\nmessage: not inside a tmux or rmux pane{NL}"),
-            String::new()
-        )
+    let text = (
+        1,
+        format!("code: 1\ncheck: endpoint\nmessage: not inside a tmux or rmux pane{NL}"),
+        String::new(),
     );
-    assert_eq!(mux_agent(&["List", "-ALL"]), endpoint("list"));
+    assert_eq!(
+        outside(text.clone(), mux_agent(&["LIST", "-all", "-TEXT"])),
+        text
+    );
+    assert_eq!(
+        outside(endpoint("list"), mux_agent(&["List", "-ALL"])),
+        endpoint("list")
+    );
     // No task: the verb's own usage refusal, so the verb is named.
     let spawn_usage = format!(
         r#"{{"ok":false,"verb":"spawn","code":2,"check":"usage","message":"{SPAWN}"}}{NL}"#
@@ -103,7 +140,10 @@ fn verb_and_flags_match_without_case() {
     );
     // A value flag takes the next token whatever it looks like, so this -Text is the task.
     assert_eq!(
-        mux_agent(&["spawn", "-Client", "claude", "-Task", "-Text"]),
+        outside(
+            endpoint("spawn"),
+            mux_agent(&["spawn", "-Client", "claude", "-Task", "-Text"])
+        ),
         endpoint("spawn")
     );
 }
@@ -181,10 +221,19 @@ fn version_outside_mux() {
 fn positional_bounds() {
     assert_eq!(mux_agent(&["focus"]), verb_usage("focus", FOCUS));
     assert_eq!(mux_agent(&["focus", "a", "b"]), verb_usage("focus", FOCUS));
-    assert_eq!(mux_agent(&["focus", "a"]), endpoint("focus"));
+    assert_eq!(
+        outside(endpoint("focus"), mux_agent(&["focus", "a"])),
+        endpoint("focus")
+    );
     assert_eq!(mux_agent(&["list", "x"]), verb_usage("list", LIST));
-    assert_eq!(mux_agent(&["read"]), endpoint("read"));
-    assert_eq!(mux_agent(&["read", "a", "-Lines", "5"]), endpoint("read"));
+    assert_eq!(
+        outside(endpoint("read"), mux_agent(&["read"])),
+        endpoint("read")
+    );
+    assert_eq!(
+        outside(endpoint("read"), mux_agent(&["read", "a", "-Lines", "5"])),
+        endpoint("read")
+    );
     assert_eq!(mux_agent(&["read", "a", "b"]), verb_usage("read", READ));
     assert_eq!(
         mux_agent(&["watch", ""]),
@@ -194,8 +243,14 @@ fn positional_bounds() {
 
 #[test]
 fn list_outside_mux_refuses_endpoint_1() {
-    assert_eq!(mux_agent(&["list"]), endpoint("list"));
-    assert_eq!(mux_agent(&["list", "-All"]), endpoint("list"));
+    assert_eq!(
+        outside(endpoint("list"), mux_agent(&["list"])),
+        endpoint("list")
+    );
+    assert_eq!(
+        outside(endpoint("list"), mux_agent(&["list", "-All"])),
+        endpoint("list")
+    );
 }
 
 // The outside-pane fixture holds whatever the session running the tests leaked: a Claude Code background job's
@@ -234,7 +289,12 @@ fn endpoint_refusal_names_the_mux() {
     ] {
         let mut call = command(&["list"]);
         call.envs(vars.iter().copied());
-        assert_eq!(output(call), endpoint_in("list", mux), "{vars:?}");
+        let expected = endpoint_in("list", mux);
+        assert_eq!(
+            outside(expected.clone(), output(call)),
+            expected,
+            "{vars:?}"
+        );
     }
 }
 
