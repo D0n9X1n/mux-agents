@@ -556,7 +556,8 @@ fn dispatch(def: &VerbDef, request: &Request, ctx: &Ctx) -> Res<Map<String, Valu
         if def.name == "spawn" {
             prechecked = crate::agents::spawn::role_precheck(ctx, request)?;
         }
-        let caller = crate::caller::hc::resolve(ctx)?;
+        let caller = crate::caller::hc::resolve(ctx)
+            .map_err(|refusal| crate::caller::instead_of_herdr(ctx, def.name, refusal))?;
         if caller.candidate.is_some() && !crate::agents::tree::candidate_verb(def.name, request) {
             return Err(crate::agents::tree::tagged());
         }
@@ -1134,8 +1135,8 @@ mod tests {
         assert!(out.contains(r#""toggled":"opened""#), "{out}");
     }
 
-    // A Claude Code background session: caller 4242 > shell 170 > `claude --session-id` 160 > `claude --bg-pty-host`
-    // 155 > `claude daemon run` 154, never below the world's pane %1. `pane` keeps the viewer pane's TMUX and
+    // A Claude Code background session: caller 4242 > shell 170 > `claude --session-id` 160 > `claude --bg-pty-host
+    // <socket> <cols> <rows> -- claude ...` 155 > `claude daemon run` 154, never below the world's pane %1. `pane` keeps the viewer pane's TMUX and
     // TMUX_PANE (set by hand); otherwise the session's own environment, which has neither.
     fn background_world(pane: bool) -> World {
         let mut w = World::human("");
@@ -1143,11 +1144,19 @@ mod tests {
         w.fakes.forget(crate::agents::fixture::CALLER);
         w.fakes.process(crate::testing::row(154, 1, 500));
         w.fakes.process(crate::proc::Row {
-            argv: Some(vec![
-                "/opt/claude".into(),
-                "--bg-pty-host".into(),
-                "/s".into(),
-            ]),
+            argv: Some(
+                [
+                    "/opt/claude",
+                    "--bg-pty-host",
+                    "/s",
+                    "100",
+                    "48",
+                    "--",
+                    "/opt/claude",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
             ..crate::testing::row(155, 154, 600)
         });
         w.fakes.process(crate::testing::row(160, 155, 700));
@@ -1172,7 +1181,7 @@ mod tests {
                     out.contains(r#""check":"background""#)
                         && out.contains("runs in the background under its daemon")
                         && out.ends_with(
-                            "run `/mux-agents:sidebar` from a Claude session started in a tmux or rmux pane.\"}"
+                            "run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane\"}"
                         ),
                     "{verb} {pane}: {out}"
                 );

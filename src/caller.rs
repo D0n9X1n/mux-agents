@@ -194,6 +194,10 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
             refusal
         }
     })?;
+    // A pane reached through a pty host is not the session's own: the daemon was started from that pane's shell.
+    if bg::crossed(ctx, &chain) {
+        return Err(bg::refusal(ctx));
+    }
     let server_key = crate::util::sha256_hex(format!(
         "{}|{}|{server_start}",
         endpoint.socket, endpoint.server_pid
@@ -268,8 +272,8 @@ struct Proof {
 }
 
 /// Refuses 1 `endpoint` for an unusable endpoint, pane or probe and 1 `caller` when the caller is not below its pane;
-/// a walk that ran and failed gives back the rows it read, so nothing reads them again.
-fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<Vec<Row>>)> {
+/// a walk that ran and failed gives back the rows it read and how it ended, so nothing reads them again.
+fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<(Vec<Row>, End)>)> {
     let unwalked = |refusal| (refusal, None);
     let not_inside = || endpoint_refusal(&crate::mux::not_inside(crate::mux::env_kind(&ctx.env)));
     let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST)
@@ -307,10 +311,10 @@ fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<Vec<Row>>)> {
                 "{name} server start is unreadable"
             )))
         })?;
-    let (chain, reached) = climb(ctx, Some(probe.pane_pid));
-    if !reached {
+    let (chain, end) = climb(ctx, Some(probe.pane_pid));
+    if end != End::Pane {
         let refusal = caller_refusal(1, &format!("caller is not below its {name} pane"));
-        return Err((refusal, Some(chain)));
+        return Err((refusal, Some((chain, end))));
     }
     Ok(Proof {
         pane: pane.to_string(),
@@ -327,8 +331,8 @@ fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<Vec<Row>>)> {
 /// after its child is a reused pid and ends the walk, as does a missing row or one without a start (it cannot be
 /// ordered); a cycle ends at the cap.
 fn walk(ctx: &Ctx, pane_pid: u32) -> Res<Vec<Row>> {
-    let (chain, reached) = climb(ctx, Some(pane_pid));
-    if reached {
+    let (chain, end) = climb(ctx, Some(pane_pid));
+    if end == End::Pane {
         return Ok(chain);
     }
     let name = crate::mux::in_use(ctx);
@@ -338,15 +342,27 @@ fn walk(ctx: &Ctx, pane_pid: u32) -> Res<Vec<Row>> {
     ))
 }
 
-/// `walk`'s rows, and whether they reached `pane_pid`; with no pane, every row it can order, up to the cap.
-fn climb(ctx: &Ctx, pane_pid: Option<u32>) -> (Vec<Row>, bool) {
+/// How a climb ended: at the pane, at the top of the process tree (a row with no parent, every row up to it read and
+/// ordered), or lost (a row missing, unreadable or started after its child, or the cap reached).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Pane,
+    Top,
+    Lost,
+}
+
+/// `walk`'s rows and how they ended; with no pane, every row it can order, up to the cap.
+fn climb(ctx: &Ctx, pane_pid: Option<u32>) -> (Vec<Row>, End) {
     let mut chain = Vec::new();
     let mut next = ctx.os.row(ctx.pid).filter(|row| row.start.is_some());
     while let Some(row) = next {
         let (pid, ppid, start) = (row.pid, row.ppid, row.start);
         chain.push(row);
         if Some(pid) == pane_pid {
-            return (chain, true);
+            return (chain, End::Pane);
+        }
+        if ppid == 0 {
+            return (chain, End::Top);
         }
         if chain.len() > MAX_PARENTS {
             break;
@@ -357,7 +373,18 @@ fn climb(ctx: &Ctx, pane_pid: Option<u32>) -> (Vec<Row>, bool) {
             .row(ppid)
             .filter(|parent| parent.start.is_some() && parent.start <= start);
     }
-    (chain, false)
+    (chain, End::Lost)
+}
+
+/// The text of the `background` refusal for the binary at `exe`: the tests that run the entry from a Claude Code
+/// background session expect it.
+pub fn background_message(exe: &std::path::Path) -> String {
+    bg::message(exe)
+}
+
+/// An hc terminal proof's refusal for `verb`, or `background` in its place (`bg::instead_of_herdr`).
+pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refusal {
+    bg::instead_of_herdr(ctx, verb, refusal)
 }
 
 #[cfg(test)]

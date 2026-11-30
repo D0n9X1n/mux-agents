@@ -3071,11 +3071,11 @@ exec claude --dangerously-skip-permissions
         let root = live.server.pane().to_string();
         live.call(&["resize-window", "-t", &root, "-x", "240", "-y", "60"]);
         // The session's pty host, in a pane of its own only so the server bounds it; started without the pane's
-        // variables, as Claude Code's daemon starts it.
+        // variables and in the exact form Claude Code's daemon starts it.
         let host = live.split(&root, &["-h"]);
         live.server.send_keys_to(
             &host,
-            "exec env -u TMUX -u TMUX_PANE -u RMUX claude --bg-pty-host /nonexistent/pty.sock",
+            "exec env -u TMUX -u TMUX_PANE -u RMUX claude --bg-pty-host /nonexistent/pty.sock 100 48 -- claude",
         );
         let pid = live.server.wait_client()["pid"].as_u64().unwrap();
         let (code, refused) = live.server.command(pid, &["sidebar"]);
@@ -3086,7 +3086,7 @@ exec claude --dangerously-skip-permissions
         );
         assert!(
             s(&refused["message"]).ends_with(
-                "run `/mux-agents:sidebar` from a Claude session started in a tmux or rmux pane."
+                "run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane"
             ),
             "{mux:?} {refused}"
         );
