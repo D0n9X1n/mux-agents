@@ -729,3 +729,21 @@ fn crash_sends_nothing_to_a_pid_that_exits_with_an_earlier_one() {
     assert!(!said(&w.log).contains(&"signal 11".to_string()), "{:?}", said(&w.log));
     assert_eq!(root.release(), Verdict::Gone);
 }
+
+// Nothing listens on a path with no socket at it: a missing path and a file that is not a socket are refused, so a
+// failed start that left a plain file at the endpoint does not keep the folder. A socket nobody listens on is refused
+// too; one that listens is accepted.
+#[cfg(unix)]
+#[test]
+fn reach_refuses_a_path_where_no_socket_can_listen() {
+    let w = World::new();
+    let root = w.root();
+    assert_eq!(teardown::reach(&root.join("none.sock")), Reach::Refused);
+    std::fs::write(root.join("file.sock"), "").unwrap();
+    assert_eq!(teardown::reach(&root.join("file.sock")), Reach::Refused);
+    let listener = std::os::unix::net::UnixListener::bind(root.join("live.sock")).unwrap();
+    assert_eq!(teardown::reach(&root.join("live.sock")), Reach::Accepted);
+    drop(listener);
+    assert_eq!(teardown::reach(&root.join("live.sock")), Reach::Refused);
+    assert_eq!(root.release(), Verdict::Gone);
+}
