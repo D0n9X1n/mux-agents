@@ -38,9 +38,26 @@ Every hc call made for a session drops every inherited `HC_*` variable (by its b
 
 ## Its multiplexer session
 
-`open` is planned (slice 3a): how it makes the multiplexer session `=<name>`, finds it again, and clears the `HC_*` variables a server copies from the client that started it is not built yet.
+The verb `open` is planned (slice 3a). Its two reads are built: how it finds the multiplexer session `=<name>` again, and how it clears the `HC_*` variables a server copies from the client that started it.
+
+- **Finding the session.** A session is ours only when both hold: its own `@swarm-session` (read with `show-options -q -v -t =<name>:`, which never shows a global mark) is set, and the server itself finds that the session is named exactly `<name>` and that its mark is exactly the registered core (`display-message -p -t =<name>: '#{==:#{session_name},<name>}#{==:#{@swarm-session},<core>}'`, two bytes of `0` or `1`). Any other answer is unreadable and refused, never read as absent.
+- **Clearing `HC_*`.** Both listings of a scope are read (plain, and hidden with `-h`). Each `HC_*` name they give must exist under exactly those bytes (`show-environment [-g|-t =<name>:] [-h] <name>` exits 0) before anything is unset. Otherwise the whole scrub is refused, naming the variable. A line that is not `-NAME` or `NAME=value` with NAME in `A-Z a-z 0-9 _`, a blank line, or a listing whose last line has no line end refuses the whole scrub, naming the line number. Only a zero-byte listing is empty.
 
 One rule holds for every piece that is built, and `open` will follow it: nothing is decided from text the multiplexer printed. What the board reads back from the multiplexer is only a pane id (`-P -F '#{pane_id}'`) and the guard's `0` or `1`; a name, an option or an environment value it printed is never compared or parsed to choose a session, a core or a pane.
+
+### Measured reads
+
+Measured on tmux 3.8, tmux 3.2a and rmux 0.10, from an outside client with `LC_ALL=C`, with and without `-u`. `open` will pass `-u` all the same, but neither rule depends on it.
+
+| Case | What the client prints | What the rule sees |
+|---|---|---|
+| A local mark of the core followed by U+200B | tmux 3.8 and 3.2a without `-u`: the core alone; with `-u`, and rmux either way: the core and the three extra bytes | the server's comparison is `0` on all three |
+| A global mark set to the core, no local mark | `#{@swarm-session}` is the core (inherited); `show-options -q -v` is empty | not ours: no local mark |
+| No session of that name | the probe prints `0` for the name | absent |
+| A variable named `HC_A<tab>B` | tmux without `-u`: `HC_A_B=…`; with `-u`, and rmux: the tab | `show-environment HC_A_B` exits 1 (`unknown variable`): the scrub is refused |
+| A variable whose name holds a newline | tmux without `-u`: `_`; with `-u`, and rmux: two lines | a part that does not parse, or does not exist, refuses |
+| A hidden variable | listed only with `-h`; `show-environment -h <name>` exits 0 | checked and unset with the hidden listing |
+| A variable marked removed | listed as `-NAME`; `show-environment <name>` exits 0 | unset like any other |
 
 ## Panes the board starts
 
