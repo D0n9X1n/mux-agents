@@ -137,8 +137,14 @@ pub fn parse_status(line: &[u8], id: u64) -> Result<Status, String> {
 
 /// The pid of a core `hc server start --json` started just now: refused unless its uptime is under 10 s.
 pub fn parse_started(v: &serde_json::Value) -> Result<u32, String> {
-    let _ = v;
-    Ok(0)
+    let uptime = v["uptime_ms"].as_u64().ok_or_else(|| format!("a start without an uptime: {v}"))?;
+    if uptime >= 10_000 {
+        return Err(format!("a core up {uptime} ms was not started now: not this fixture's"));
+    }
+    v["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .ok_or_else(|| format!("a start without a pid: {v}"))
 }
 
 /// Another check a fixture registers, read fresh at every release (a multiplexer server that must be gone).
@@ -538,10 +544,21 @@ impl TableHolders {
             .iter()
             .map(|r| r.to_string_lossy().into_owned())
             .collect();
+        let stems: Vec<String> = spellings
+            .endpoints
+            .iter()
+            .map(|e| {
+                let e = e.to_string_lossy();
+                e.strip_suffix(".sock").unwrap_or(&e).to_string()
+            })
+            .collect();
         let mut held = Vec::new();
         for r in &rows {
             let words = r.argv.iter().flatten().chain(r.path.iter());
-            if let Some(word) = words.into_iter().find(|w| roots.iter().any(|root| names_root(w, root))) {
+            let names = |w: &&String| {
+                roots.iter().any(|root| names_root(w, root)) || stems.iter().any(|st| names_endpoint(w, st))
+            };
+            if let Some(word) = words.into_iter().find(names) {
                 held.push(format!("pid {} names it: {word}", r.pid));
             } else if r.argv.is_none() && is_core(r) {
                 held.push(format!("pid {}: an hc whose command line cannot be read", r.pid));
@@ -587,6 +604,23 @@ pub fn names_root(word: &str, root: &str) -> bool {
         let after = word[at + root.len()..].chars().next();
         before.is_none_or(|c| BEFORE.contains(&c))
             && after.is_none_or(|c| c == '/' || c == '\\' || BEFORE.contains(&c))
+    })
+}
+
+/// Whether `word` names the endpoint whose name without `.sock` is `stem`: the endpoint itself, or one of its holders'
+/// sockets, `<stem>.holder.<id>.sock` (a Windows holder's command line names its pipe, not the folder). Bounded as
+/// `names_root` is before the stem; after it, only the end of the word, `.sock` or `.holder.`. Windows ignores case.
+pub fn names_endpoint(word: &str, stem: &str) -> bool {
+    let (word, stem) = if cfg!(windows) {
+        (word.to_lowercase(), stem.to_lowercase())
+    } else {
+        (word.to_string(), stem.to_string())
+    };
+    word.match_indices(&stem).any(|(at, _)| {
+        let before = word[..at].chars().next_back();
+        let rest = &word[at + stem.len()..];
+        before.is_none_or(|c| BEFORE.contains(&c))
+            && (rest.is_empty() || rest == ".sock" || rest.starts_with(".holder."))
     })
 }
 
