@@ -96,6 +96,10 @@ pub fn open_with(
     if let Err(why) = crate::session::quote::mux_value(text) {
         return refuse(2, "usage", why);
     }
+    // Where the session's core will live must be known before any core starts.
+    if let Err(why) = core_location(&ctx.env, host.windows()) {
+        return refuse(1, "session", why);
+    }
     let root = ctx.state_root.clone();
     let registered = registry::list(&root)?;
     let known: Vec<Known<'_>> = registered
@@ -426,12 +430,9 @@ impl Host for Real<'_> {
 
     fn core_free(&self, core: &str) -> bool {
         let env = crate::ctx::Env::from_os(no_hc());
-        let socket = crate::goals::keeper::socket_path(&env, Some(core));
-        let set = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let state = set("XDG_STATE_HOME").or_else(|| set("HOME").map(|h| h.join(".local/state")));
-        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
-        !socket.as_deref().is_some_and(there)
-            && !state.is_some_and(|s| there(&s.join("herdr-core").join(core)))
+        core_free_at(core, cfg!(windows), &env, &|p: &Path| {
+            std::fs::symlink_metadata(p).is_ok()
+        })
     }
 
     fn write_spec(&self, spec: &Spec) -> Res<PathBuf> {
@@ -708,6 +709,28 @@ pub fn core_location(
         );
     }
     Ok(location)
+}
+
+/// Whether core name `core` is free where its core would live, by `there` (whether something exists at a path): on
+/// Windows (`windows`) its session pipe `\\.\pipe\<core>`; on Unix its socket (`goals::keeper::socket_path`) and its state
+/// folder (`$XDG_STATE_HOME`, else `$HOME/.local/state`, then `herdr-core/<core>`). Fail closed: on Unix, with neither a
+/// socket nor a state folder to check, it is never free.
+pub fn core_free_at(
+    core: &str,
+    windows: bool,
+    env: &crate::ctx::Env,
+    there: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if windows {
+        return !there(&PathBuf::from(format!(r"\\.\pipe\{core}")));
+    }
+    let set = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let socket = crate::goals::keeper::socket_path(env, Some(core));
+    let state = set("XDG_STATE_HOME").or_else(|| set("HOME").map(|h| h.join(".local/state")));
+    let (Some(socket), Some(state)) = (socket, state) else {
+        return false;
+    };
+    !there(&socket) && !there(&state.join("herdr-core").join(core))
 }
 
 /// How many processes the person walk reads at most before it refuses.
@@ -1074,6 +1097,47 @@ mod tests {
         }
     }
 
+    // Item 9: a core name is free only when nothing of it exists where its core would live: on Windows its session pipe
+    // `\\.\pipe\<core>`; on Unix its socket and its state folder. With no way to say where it would live, it is never
+    // taken as free.
+    #[test]
+    fn a_core_is_free_only_where_its_location_can_be_checked() {
+        let env = |p: &[(&str, &str)]| crate::ctx::Env::from_pairs(p.iter().copied());
+        let core = "sw-0123abcd";
+        let seen = RefCell::new(Vec::<PathBuf>::new());
+        let nothing = |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
+            false
+        };
+        assert!(core_free_at(core, true, &env(&[]), &nothing));
+        assert_eq!(*seen.borrow(), [PathBuf::from(r"\\.\pipe\sw-0123abcd")]);
+        let pipe = |p: &Path| p == Path::new(r"\\.\pipe\sw-0123abcd");
+        assert!(!core_free_at(core, true, &env(&[]), &pipe));
+        let unix = env(&[("XDG_RUNTIME_DIR", "/r"), ("HOME", "/h")]);
+        assert!(core_free_at(core, false, &unix, &|_| false));
+        let sock = |p: &Path| p == Path::new("/r/herdr-core/sw-0123abcd.sock");
+        assert!(!core_free_at(core, false, &unix, &sock));
+        let state = |p: &Path| p == Path::new("/h/.local/state/herdr-core/sw-0123abcd");
+        assert!(!core_free_at(core, false, &unix, &state));
+        assert!(
+            !core_free_at(core, false, &env(&[]), &|_| false),
+            "no location: never free"
+        );
+    }
+
+    // With no core location on Unix, open refuses before any core starts or anything is registered.
+    #[test]
+    fn no_core_location_refuses_before_anything_starts() {
+        let mut w = world();
+        w.ctx.env = crate::ctx::Env::default();
+        let host = Fake::default();
+        made(&host);
+        let why = open(&w, &host, None, "x/app", false).unwrap_err();
+        assert!(why.message.contains("cannot be located"), "{why:?}");
+        assert!(host.started.borrow().is_empty());
+        assert!(crate::session::list(&w.ctx.state_root).unwrap().is_empty());
+    }
+
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
     // refuses without recording a board pane.
     #[test]
@@ -1180,7 +1244,7 @@ mod tests {
         made(&host);
         let r = open(&w, &host, None, "x/app", true).unwrap();
         assert!(matches!(r.opened, Opened::Switched));
-        assert!(host.called("switch-client -t =app"));
+        assert!(host.called("switch-client -E -t =app"));
     }
 
     // An explicit name recorded for another folder opens as it is, with one notice naming that folder.
