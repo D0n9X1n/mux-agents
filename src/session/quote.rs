@@ -44,6 +44,16 @@ pub fn expected_report(launched: &str) -> String {
     format!("\"{}\"", launched.replace('"', "\\\""))
 }
 
+/// Whether the guarded pane commands may run on this multiplexer. Windows rmux is refused until its own measurement
+/// of the reported start command passes in CI (spec B decision 3, as the PM updated it): its paths hold `\`, whose
+/// escaping in the report is not measured yet.
+pub fn guard_measured(windows: bool) -> Result<(), &'static str> {
+    if windows {
+        return Err("guarded pane commands are not measured on Windows rmux yet");
+    }
+    Ok(())
+}
+
 /// The guard's condition, a multiplexer format that is `1` only on the pane the board launched: its whole reported
 /// start command is exactly the report of `launched`, and its `@swarm-nonce` is `nonce` (both, never either). None
 /// when the launch string is one the board never makes (a value not quoted from the allowlist), or the token is not
@@ -138,6 +148,12 @@ mod tests {
         // An allowlisted value can hold `,`, which a format reads as a separator: no guard for it.
         let comma = command(&["/x/a,b", "mark", &n], false).unwrap();
         assert_eq!(guard(&comma, &n), None);
+    }
+
+    #[test]
+    fn windows_rmux_is_refused_until_measured() {
+        assert_eq!(guard_measured(false), Ok(()));
+        assert!(guard_measured(true).is_err());
     }
 
     #[test]
