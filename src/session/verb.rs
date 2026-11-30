@@ -206,8 +206,8 @@ pub fn open_with(
 }
 
 /// The state root and the program, as the create passes them to the multiplexer: the root a canonical absolute UTF-8
-/// folder that passes `quote::mux_value` (its `-e` value) and the launch allowlist (the board's spec path in its
-/// launch), and the program one the allowlist takes. Refused, with why, before any core starts.
+/// folder that passes `quote::mux_value` (its `-e` value; it is never in a launch, so a Windows `\\?\` prefix or a `~`
+/// short name is fine), and the program one the launch allowlist takes. Refused, with why, before any core starts.
 fn precheck(ctx: &Ctx, exe: &str, windows: bool) -> Res<()> {
     let root = &ctx.state_root;
     if !registry::is_folder(root) {
@@ -222,13 +222,6 @@ fn precheck(ctx: &Ctx, exe: &str, windows: bool) -> Res<()> {
     };
     if let Err(why) = crate::session::quote::mux_value(text) {
         return refuse(2, "usage", why);
-    }
-    if !crate::session::quote::allowed(text, windows) {
-        return refuse(
-            2,
-            "usage",
-            "the state root has a character a launch cannot hold",
-        );
     }
     Launch::new(&[exe, "standby"], windows).or_else(|why| refuse(2, "usage", &why))?;
     Ok(())
@@ -315,12 +308,10 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
         hc_socket: None,
         argv: vec![exe.to_string(), "board".to_string(), name.clone()],
     };
-    let spec_path = host.write_spec(&spec)?;
-    let Some(spec_path) = utf8(&spec_path) else {
-        return refuse(1, "session", "the spec path is not UTF-8");
-    };
-    let board = Launch::new(&[exe, "mark", &nonce, &spec_path], windows)
-        .or_else(|why| refuse(1, "session", &why))?;
+    // `mark` finds the spec by its token under its own state root, so the root is never in the launch.
+    host.write_spec(&spec)?;
+    let board =
+        Launch::new(&[exe, "mark", &nonce], windows).or_else(|why| refuse(1, "session", &why))?;
     let Ok(swap) = open::swap(&pane, &standby, &nonce, &board) else {
         return refuse(1, "session", "the swap to the board cannot be built");
     };
@@ -1144,7 +1135,10 @@ mod tests {
     // A state root with a control byte (U+0001, SOH) refuses before any core starts.
     #[test]
     fn a_state_root_with_a_control_byte_refuses_before_any_core_starts() {
-        refused_before_any_core(&world_rooted("st\u{1}x"), EXE);
+        // Never made on disk: Windows cannot name a folder with U+0001, and the check refuses before the disk is touched.
+        let mut w = world();
+        w.ctx.state_root = w.at("st\u{1}x");
+        refused_before_any_core(&w, EXE);
     }
 
     // A program path outside the launch allowlist (parentheses) refuses before any core starts.

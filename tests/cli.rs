@@ -481,8 +481,7 @@ fn mark_is_an_entry_on_every_platform() {
     let n = format!("swn-{}", "a".repeat(32));
     // Never made: the spec is refused before anything is read or written.
     let state = std::env::temp_dir().join(format!("mux-mark-{}", std::process::id()));
-    let spec = state.join("specs").join(format!("{n}.json"));
-    let mut c = command(&["mark", &n, spec.to_str().unwrap()]);
+    let mut c = command(&["mark", &n]);
     c.env("MUX_AGENTS_STATE", &state);
     let (code, out, err) = output(c);
     assert_eq!(code, 2, "{out}{err}");

@@ -729,8 +729,7 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
                 ],
             };
             write_spec(&spec, &program);
-            let line =
-                quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+            let line = quote::command(&[agent, "mark", &nonce], false).unwrap();
             (nonce, line)
         };
         // A pane for the spec: made first with a shell, so its id is known before the launch.
@@ -798,7 +797,7 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
             ],
         };
         write_spec(&spec, &program);
-        let line = quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+        let line = quote::command(&[agent, "mark", &nonce], false).unwrap();
         let inherited = server.call(&["show-environment", "-g"]);
         assert!(
             inherited.contains("HC_TERMINAL_ID=t9"),

@@ -1,4 +1,4 @@
-//! `mux-agent mark <nonce> <spec file>` (spec B decision 3, the plan's R3): the program of every pane the board
+//! `mux-agent mark <nonce>` (spec B decision 3, the plan's R3): the program of every pane the board
 //! starts. It reads its spec, checks the spec is the one its token names and that the pane it runs in is the one the
 //! spec was written for, then becomes the spec's program. This module holds the spec and its checks; nothing here
 //! starts a process.
@@ -230,7 +230,7 @@ fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static st
         .and_then(|v| Spec::from_json(&v)))
 }
 
-/// `mark <nonce> <spec>`: the spec path checked against this state root before it is read, the spec read through
+/// `mark <nonce>`: the token's own spec file under this state root (`quote::spec_path`), read through
 /// a private handle (`read_spec`) and checked, then run in place of this process by `exec` (which returns only on
 /// failure) with its own environment.
 /// `None` for anything else; otherwise the exit code of a refusal or a failed exec, with what to say.
@@ -240,17 +240,17 @@ pub fn main_with(
     place: Option<Place<'_>>,
     exec: impl FnOnce(&Spec) -> std::io::Error,
 ) -> Option<(i32, String)> {
-    let [verb, nonce, path] = args else {
+    let [verb, nonce] = args else {
         return None;
     };
     if verb != "mark" {
         return None;
     }
-    let path = Path::new(path);
-    // The path first: nothing is read outside this state root's specs.
-    if quote::spec_path(state_root, nonce).as_deref() != Some(path) {
-        return Some((2, "mux-agent mark: the spec file is not the token's".into()));
-    }
+    // The spec is the token's own file under this state root: nothing else is ever read.
+    let Some(path) = quote::spec_path(state_root, nonce) else {
+        return Some((2, "mux-agent mark: the pane token is not one".into()));
+    };
+    let path = path.as_path();
     let spec = match read_spec(state_root, path) {
         Ok(spec) => spec,
         Err(why) => return Some((2, format!("mux-agent mark: {why}"))),
@@ -274,7 +274,7 @@ pub fn pane_socket(env: &crate::ctx::Env) -> Option<String> {
         .and_then(|e| crate::session::verb::canonical_socket(&e.socket).ok())
 }
 
-/// The process entry: `mark <nonce> <spec>` in this pane, on this pane's server, under this user's state root; its
+/// The process entry: `mark <nonce>` in this pane, on this pane's server, under this user's state root; its
 /// program found on PATH when it names no folder, then run with the session's environment: in place of this process
 /// on Unix (exec), and on Windows (no exec) as its child on this console, this process ending with its exit code.
 /// `None` for anything else.
@@ -604,20 +604,19 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let p = path.to_str().unwrap();
+        // `mark <token>`: the spec is the token's own file under this state root, so no path is in the launch.
         let mut ran = None;
-        let out = main_with(&args(&["mark", &n, p]), &root, at("%3"), |s| {
+        let out = main_with(&args(&["mark", &n]), &root, at("%3"), |s| {
             ran = Some(s.argv.clone());
             std::io::Error::other("no such program")
         });
         assert_eq!(ran.as_deref(), Some(&spec(&n).argv[..]), "{out:?}");
         assert_eq!(out.map(|(c, _)| c), Some(127));
-        let refused = main_with(&args(&["mark", &n, p]), &root, at("%9"), |_| unreachable!());
+        let refused = main_with(&args(&["mark", &n]), &root, at("%9"), |_| unreachable!());
         assert_eq!(refused.map(|(c, _)| c), Some(2));
-        // A spec outside this state root is refused before it is read.
-        let outside = std::env::temp_dir().join("specs").join(format!("{n}.json"));
+        // A token that is not one is refused before anything is read.
         let refused = main_with(
-            &args(&["mark", &n, outside.to_str().unwrap()]),
+            &args(&["mark", "swn-x"]),
             &root,
             at("%3"),
             |_| unreachable!(),
@@ -627,8 +626,10 @@ mod tests {
             main_with(&args(&["board"]), &root, None, |_| unreachable!()),
             None
         );
+        // The old form with a spec path is not `mark`'s: nothing is read or run.
+        let p = path.to_str().unwrap();
         assert_eq!(
-            main_with(&args(&["mark", &n]), &root, None, |_| unreachable!()),
+            main_with(&args(&["mark", &n, p]), &root, at("%3"), |_| unreachable!()),
             None
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -679,8 +680,7 @@ mod open_tests {
     }
 
     fn run(root: &Path) -> Option<(i32, String)> {
-        let path = quote::spec_path(root, &n()).unwrap();
-        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let args = ["mark".to_string(), n()];
         let here = Some(Place {
             pane: "%3",
             socket: SOCKET,
@@ -736,13 +736,12 @@ mod open_tests {
             assert!(why.contains("not a private file"), "an ACL: {why}");
             crate::state::private_unix::tests::chmod_n(&path);
         }
-        let path_s = path.to_str().unwrap().to_string();
         let mut ran = false;
         let here = Some(Place {
             pane: "%3",
             socket: SOCKET,
         });
-        let out = main_with(&["mark".into(), n(), path_s], &r.0, here, |_| {
+        let out = main_with(&["mark".into(), n()], &r.0, here, |_| {
             ran = true;
             std::io::Error::other("not run")
         });
@@ -852,8 +851,7 @@ mod windows_open_tests {
     }
 
     fn run(root: &Path) -> (i32, String) {
-        let path = quote::spec_path(root, &n()).unwrap();
-        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let args = ["mark".to_string(), n()];
         let here = Some(Place {
             pane: "%3",
             socket: SOCKET,
@@ -874,7 +872,7 @@ mod windows_open_tests {
             pane: "%3",
             socket: SOCKET,
         });
-        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let args = ["mark".to_string(), n()];
         let mut ran = false;
         let out = main_with(&args, &r.0, here, |_| {
             ran = true;
