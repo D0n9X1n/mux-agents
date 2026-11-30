@@ -1772,6 +1772,114 @@ mod tests {
         );
     }
 
+    // Windows: a Ctrl-C at the console (sent to every process on it) does not end a captured call; it is the attach's
+    // key or nobody's. `take`'s checks (`server status`, `hc get`) run while the person may press it. The driver runs
+    // on a console of its own (CREATE_NEW_CONSOLE), so the Ctrl-C it sends reaches nothing outside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_console_ctrl_c_does_not_end_a_captured_call() {
+        use std::os::windows::process::CommandExt;
+        let out = Std::new(me())
+            .args(probe_args("probe_ctrl_c_driver", &[]))
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("\nSENT true\n"),
+            "the Ctrl-C was not sent:\n{text}"
+        );
+        assert!(
+            text.contains("\nCALL 0\n"),
+            "the captured call was ended:\n{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // On its own console: swallows Ctrl-C with its own handler, as `take` does (a handler is not inherited, so its
+    // children would get the default action and end), starts a captured call, waits until the child is up, sends a
+    // Ctrl-C to the whole console, and reports whether it was sent and the call's exit code. Without the child's own
+    // process group the call ends with STATUS_CONTROL_C_EXIT.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_ctrl_c_driver() {
+        use windows_sys::Win32::System::Console::{
+            CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+        };
+        // Counts the Ctrl-C events this driver saw (and swallows them).
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "system" fn swallow(_: u32) -> windows_sys::core::BOOL {
+            SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            1
+        }
+        if !probing() {
+            return;
+        }
+        // A process can start with Ctrl-C ignored (a CI runner's child does): then no handler of its own runs, and
+        // the event it sends never reaches it. Cleared first, then this driver's own handler.
+        // SAFETY: the null handler with FALSE restores normal Ctrl-C handling; `swallow` is valid for the process's life.
+        unsafe {
+            SetConsoleCtrlHandler(None, 0);
+            SetConsoleCtrlHandler(Some(swallow), 1);
+        }
+        let ready = std::env::temp_dir().join(format!("mxc-{}", crate::util::hex_id().unwrap()));
+        let ready_arg = ready.to_string_lossy().into_owned();
+        let call = std::thread::spawn(move || {
+            let args = probe_args("probe_hold", &[&ready_arg]);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            captured(&me(), &args, Duration::from_secs(20))
+        });
+        let until = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "the child never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: group 0 is every process on this (the driver's own) console.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } != 0;
+        // The child is let go only once the event has reached this driver too: the console delivers one event to every
+        // process attached to it, and a child that was going to end on it ends without waiting for its release. The
+        // child is also given a margin to end in after the driver saw it.
+        let until = Instant::now() + Duration::from_secs(10);
+        while SEEN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < until,
+                "the Ctrl-C never reached the driver"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        let mut release = ready.clone().into_os_string();
+        release.push(".release");
+        std::fs::write(&release, b"").unwrap();
+        let code = call.join().unwrap().map_or(-1, |o| o.code);
+        let _ = std::fs::remove_file(&ready);
+        let _ = std::fs::remove_file(&release);
+        println!("\nSENT {sent}\nCALL {code}");
+        std::process::exit(0);
+    }
+
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    // Says it is up (the file named by its argument), then holds until released (`<file>.release`, or 30 s) and
+    // exits 0: alive when the driver sends its Ctrl-C, whatever the scheduling.
+    fn probe_hold() {
+        if probing() {
+            let up = probe_arg();
+            std::fs::write(&up, b"up").unwrap();
+            let mut release = up.into_os_string();
+            release.push(".release");
+            let end = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < end && !Path::new(&release).exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::process::exit(0);
+        }
+    }
+
     #[test]
     fn captured_env_passes_exactly_the_given_environment() {
         let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
