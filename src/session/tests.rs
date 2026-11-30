@@ -426,12 +426,58 @@ fn a_dangling_link_or_a_fifo_record_is_refused_never_absent() {
     }
 }
 
-// The claimed name is on disk when claim returns: the registry folder is flushed after the final name is linked.
+// The claimed name is on disk when claim returns: the registry folder is flushed after the final name is linked
+// (and, as this claim made it, the state root it was made in, first).
 #[test]
 fn a_claim_flushes_the_registry_folder() {
     let d = Dir(temp());
     let (made, syncs) =
         crate::state::fs::record_syncs(|| claim(&d.0, &session("eng", "sw-00000001")));
     assert!(made.unwrap());
-    assert_eq!(syncs, [dir(&d.0)], "the folder was not flushed");
+    assert_eq!(
+        syncs,
+        [d.0.clone(), dir(&d.0)],
+        "the folder was not flushed"
+    );
+}
+
+// A first claim flushes every folder it made into its parent, up through the first folder that already existed, so
+// the registry's own entry survives a crash once the claim returns. A failed flush leaves no folder it made, so the
+// next claim makes and flushes them again; a claim that made no folder flushes only the registry folder.
+#[test]
+fn a_first_claim_flushes_every_folder_it_made_up_to_one_that_existed() {
+    let d = Dir(temp());
+    let root = d.0.join("fresh").join("state");
+    let (made, syncs) =
+        crate::state::fs::record_syncs(|| claim(&root, &session("eng", "sw-00000001")));
+    assert!(made.unwrap());
+    for folder in [root.clone(), d.0.join("fresh"), d.0.clone(), dir(&root)] {
+        assert!(
+            syncs.contains(&folder),
+            "{} not flushed: {syncs:?}",
+            folder.display()
+        );
+    }
+    let (made, syncs) =
+        crate::state::fs::record_syncs(|| claim(&root, &session("ops", "sw-00000002")));
+    assert!(made.unwrap());
+    assert_eq!(syncs, [dir(&root)], "a later claim made no folder");
+
+    let e = Dir(temp());
+    let root = e.0.join("fresh").join("state");
+    crate::state::fs::fail_sync_dir(Some(&e.0));
+    let failed = claim(&root, &session("eng", "sw-00000001"));
+    crate::state::fs::fail_sync_dir(None);
+    assert!(
+        failed.is_err(),
+        "a claim whose folder flush failed returned"
+    );
+    assert!(!e.0.join("fresh").exists(), "the folders it made are left");
+    let (made, syncs) =
+        crate::state::fs::record_syncs(|| claim(&root, &session("eng", "sw-00000001")));
+    assert!(made.unwrap());
+    assert!(
+        syncs.contains(&e.0),
+        "the retry did not flush the chain: {syncs:?}"
+    );
 }
