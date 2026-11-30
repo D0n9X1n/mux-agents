@@ -37,6 +37,13 @@ pub fn command<S: AsRef<str>>(values: &[S], windows: bool) -> Result<String, Str
     Ok(out)
 }
 
+/// What tmux 3.8 and rmux 0.10 report as `#{pane_start_command}` for a pane started with the command string `launched`
+/// (measured): the string in double quotes, each `"` in it as `\"`. Only allowlisted values are quoted into a launch
+/// string, so `"` and the spaces between values are all it holds that needs it.
+pub fn expected_report(launched: &str) -> String {
+    format!("\"{}\"", launched.replace('"', "\\\""))
+}
+
 /// A pane ownership token: `swn-` and 32 lowercase hex.
 pub fn is_nonce(token: &str) -> bool {
     token.strip_prefix("swn-").is_some_and(|h| {
@@ -90,6 +97,17 @@ mod tests {
         assert_eq!(command(&[""], false).as_deref(), Ok("\"\""));
         let refused = command(&["ok", "$(rm)"], false).unwrap_err();
         assert!(refused.contains("$(rm)"), "{refused}");
+    }
+
+    #[test]
+    fn the_report_of_a_launch_string_is_quoted_as_measured() {
+        // tmux 3.8 and rmux 0.10, a pane started with this exact string.
+        let launched = command(&["/x/my tools/agent", "mark", "swn-0"], false).unwrap();
+        assert_eq!(
+            expected_report(&launched),
+            r#""\"/x/my tools/agent\" \"mark\" \"swn-0\"""#
+        );
+        assert_eq!(expected_report("/bin/sleep 30"), r#""/bin/sleep 30""#);
     }
 
     #[test]
