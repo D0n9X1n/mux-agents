@@ -621,8 +621,22 @@ mod pty {
             assert!(Instant::now() < end, "no attach under the board");
             std::thread::sleep(Duration::from_millis(50));
         };
+        // The board's screen was entered this many times before the takeover: the board is back only when it enters
+        // once more. A wait on the frame's text alone is no proof: the last frame from before the attach already
+        // holds it, so it passes while the attach still runs (and a `q` typed then is the handback's to drop).
+        let entered = board.screen().matches("\u{1b}[?1049h").count();
+        let before_attach_ends = board.frame();
+        assert!(
+            before_attach_ends.contains("board") && before_attach_ends.contains("alpha"),
+            "the text-only wait would not have passed early"
+        );
         // SAFETY: the attach the board just started.
         unsafe { libc::kill(attach as libc::pid_t, libc::SIGKILL) };
+        let end = Instant::now() + Duration::from_secs(40);
+        while board.screen().matches("\u{1b}[?1049h").count() <= entered {
+            assert!(Instant::now() < end, "the board never came back");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         board.wait("the board again", |f| {
             f.contains("board") && f.contains("alpha")
         });

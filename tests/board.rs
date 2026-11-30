@@ -30,6 +30,8 @@ case "$1" in
   get)
     # A slow check: the takeover's `hc get` takes a while, and says when it began.
     if [ -e "$D/slow-get" ]; then : > "$D/getting"; sleep 1.5; fi
+    # hc goes away during the check: the returning board cannot start, and says so.
+    if [ -e "$D/vanish-on-get" ]; then rm -f "$0"; echo '{{"address":"t1","state":"finished"}}'; exit 0; fi
     if [ -e "$D/gone" ]; then echo '{{"address":"t1","state":"finished"}}'; else echo '{{"address":"t1","state":"live"}}'; fi ;;
   events)
     case "$(cat "$D/events-mode" 2>/dev/null)" in
@@ -93,6 +95,17 @@ impl Board {
         attach: &str,
         extra: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
     ) -> Board {
+        Board::start_in(events, attach, extra, None)
+    }
+
+    // `shell`: the board runs under it, as under a person's shell (the session leader), which reads the terminal
+    // after the board ends.
+    fn start_in(
+        events: &str,
+        attach: &str,
+        extra: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+        shell: Option<&str>,
+    ) -> Board {
         let dir = std::env::temp_dir().join(format!(
             "mxb-{}-{}",
             std::process::id(),
@@ -137,9 +150,19 @@ impl Board {
                 std::fs::File::from_raw_fd(slave),
             )
         };
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+        let mut command = match shell {
+            None => {
+                let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+                c.arg("board");
+                c
+            }
+            Some(script) => {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", script, "sh", env!("CARGO_BIN_EXE_mux-agent")]);
+                c
+            }
+        };
         command
-            .arg("board")
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HOME", dir.join("home"))
@@ -507,4 +530,25 @@ fn keys_typed_while_take_checks_reach_nobody() {
     );
     assert!(b.running(), "a Ctrl-C during the check ended the takeover");
     b.quit();
+}
+
+// A refused takeover drops what was typed during its checks itself: when hc went away during them, the board does
+// not come back, and the line typed then never reaches whatever reads the terminal next (the shell).
+#[test]
+fn keys_typed_during_a_refused_check_never_reach_the_shell() {
+    // The shell after the board: it reads with a short timeout whatever the terminal still holds.
+    let shell = r#""$1" board; stty -icanon min 0 time 5; dd bs=256 count=1 2>/dev/null > "$PWD/after"; : > "$PWD/read""#;
+    let mut b = Board::start_in("", "read", &[], Some(shell));
+    std::fs::write(b.dir.join("slow-get"), "").unwrap();
+    std::fs::write(b.dir.join("vanish-on-get"), "").unwrap();
+    b.type_(b"\r");
+    b.wait_for("the check", |b| b.dir.join("getting").exists());
+    b.type_(b"echo LEAK\r");
+    b.wait_for("the shell read", |b| b.dir.join("read").exists());
+    let after = std::fs::read(b.dir.join("after")).unwrap();
+    assert!(
+        after.is_empty(),
+        "the shell read what was typed during the check: {:?}",
+        String::from_utf8_lossy(&after)
+    );
 }

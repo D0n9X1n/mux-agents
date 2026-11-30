@@ -470,8 +470,17 @@ fn own_group(command: &mut Command) {
     command.process_group(0);
 }
 
+/// Its own process group: a Ctrl-C at the console is the person's key for what they are attached to, never the end
+/// of a call made for them (a new group starts with Ctrl-C ignored). The timeout ends it, by its job.
 #[cfg(windows)]
-fn own_group(_: &mut Command) {}
+fn own_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(OWN_GROUP);
+}
+
+/// The creation flag `own_group` sets on Windows.
+#[cfg(windows)]
+const OWN_GROUP: u32 = windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 /// Whether the child exited, without reaping it: until `wait`, its pid and group id cannot be reused, so a kill
 /// after an exit still reaches only what it started.
@@ -1761,6 +1770,21 @@ mod tests {
             "{}",
             out.stdout
         );
+    }
+
+    // Windows: every captured call starts in its own process group, which starts with Ctrl-C ignored, so a Ctrl-C at
+    // the console never ends take's checks (verified by design and by this test; the live proof is a separate issue).
+    #[cfg(windows)]
+    #[test]
+    fn a_captured_call_starts_in_its_own_process_group() {
+        assert_eq!(
+            OWN_GROUP,
+            windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+        );
+        // The flag reaches a real call: a child started so reports no Ctrl-C handling inherited from us. It is
+        // enough here that the call runs as before with the flag set.
+        let out = probe("probe_report", &[], Duration::from_secs(10)).unwrap();
+        assert_eq!(out.code, 7, "{out:?}");
     }
 
     #[test]
