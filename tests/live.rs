@@ -10398,6 +10398,24 @@ hc {}:
         );
     }
 
+    // Item 7: a switch (and the attach it stands for) never applies update-environment: with HC_SESSION listed there and
+    // a client that has none, the session's HC_SESSION is still its core after `open` switched the client to it.
+    fn workspace_switch_keeps_the_sessions_core(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let f = ws.folder("w/env-e");
+        ws.opened(&["-Cwd", &f]);
+        let core = ws.same_core("env-e");
+        ws.live
+            .call(&["set-option", "-g", "update-environment", "HC_SESSION"]);
+        ws.opened(&["env-e"]);
+        let env = ws
+            .live
+            .call(&["show-environment", "-t", "=env-e:", "HC_SESSION"]);
+        assert_eq!(env.trim(), format!("HC_SESSION={core}"), "{mux:?}");
+    }
+
     macro_rules! workspace_scenarios {
         ($module:ident, $mux:ident) => {
             tests_on!(
@@ -10410,6 +10428,7 @@ hc {}:
                     workspace_shortcuts_open_the_folder_and_a_name,
                     workspace_attaches_from_outside_a_pane,
                     workspace_folder_names_reach_the_multiplexer_safely_or_refuse,
+                    workspace_switch_keeps_the_sessions_core,
                 ]
             );
         };

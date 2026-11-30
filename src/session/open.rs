@@ -174,17 +174,18 @@ pub fn swap_took(out: &[u8], windows: bool) -> bool {
     line(out, windows) == Some(b"1")
 }
 
-/// `attach-session` of exactly `name` (a client outside the server).
+/// `attach-session` of exactly `name` (a client outside the server), with `-E`: update-environment is not applied, so
+/// the client's environment never puts back, or removes, the HC_SESSION the scrub left.
 pub fn attach(name: &str) -> Vec<OsString> {
-    ["attach-session", "-t", &format!("={name}")]
+    ["attach-session", "-E", "-t", &format!("={name}")]
         .iter()
         .map(OsString::from)
         .collect()
 }
 
-/// `switch-client` to exactly `name` (a client already on the server).
+/// `switch-client` to exactly `name` (a client already on the server), with `-E` as `attach`.
 pub fn switch(name: &str) -> Vec<OsString> {
-    ["switch-client", "-t", &format!("={name}")]
+    ["switch-client", "-E", "-t", &format!("={name}")]
         .iter()
         .map(OsString::from)
         .collect()
@@ -813,8 +814,10 @@ mod tests {
     #[test]
     fn attach_and_switch_name_the_session_exactly() {
         // A session target as `up`'s switch names one (`=<name>`, live-tested there): exact, never a prefix.
-        assert_eq!(strs(&attach("eng")), ["attach-session", "-t", "=eng"]);
-        assert_eq!(strs(&switch("eng")), ["switch-client", "-t", "=eng"]);
+        // `-E`: the client's environment is never copied into the session (update-environment would put back, or
+        // remove, the HC_SESSION the scrub left).
+        assert_eq!(strs(&attach("eng")), ["attach-session", "-E", "-t", "=eng"]);
+        assert_eq!(strs(&switch("eng")), ["switch-client", "-E", "-t", "=eng"]);
     }
 
     // The standby process waits its whole bound on the clock, once, then exits 0 by itself.
