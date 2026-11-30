@@ -1242,6 +1242,110 @@ mod tests {
         }
     }
 
+    // caller 4242 > shell 170 > session claude 160 > pty host 155 (its command line `host`) > daemon 154 > the world's
+    // pane 100 > server 900: a daemon started from a pane's shell, the pane's variables leaked into the session.
+    fn through_a_pane_world(host: Option<Vec<String>>) -> World {
+        let w = World::human("");
+        w.fakes.forget(crate::agents::fixture::SHELL);
+        w.fakes.forget(crate::agents::fixture::CALLER);
+        let plain = |pid, ppid, start, name: &str| crate::proc::Row {
+            argv: Some(vec![name.to_string()]),
+            ..crate::testing::row(pid, ppid, start)
+        };
+        w.fakes.process(plain(154, 100, 1100, "claude"));
+        w.fakes.process(crate::proc::Row {
+            argv: host,
+            ..crate::testing::row(155, 154, 1200)
+        });
+        w.fakes.process(plain(160, 155, 1300, "claude"));
+        w.fakes.process(plain(170, 160, 1700, "/bin/zsh"));
+        w.fakes.process(plain(4242, 170, 2000, "mux-agent"));
+        w.fakes.client(155, crate::parse::Client::Claude);
+        w.fakes.client(160, crate::parse::Client::Claude);
+        w
+    }
+
+    // A pane proof needs every row up to the pane read: a command line that cannot be read, or that is empty or only
+    // empty strings (a reader can answer each), is not read. `placement h` keeps the old refusal and writes nothing;
+    // the pty host in its exact form names the background session.
+    #[test]
+    fn an_unread_command_line_on_the_way_to_the_pane_places_nothing() {
+        let words = |args: &[&str]| Some(args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let exact = [
+            "/opt/claude",
+            "--bg-pty-host",
+            "/s",
+            "100",
+            "48",
+            "--",
+            "/opt/claude",
+        ];
+        for (host, check) in [
+            (None, "caller"),
+            (Some(vec![]), "caller"),
+            (words(&[""]), "caller"),
+            (words(&["", ""]), "caller"),
+            (words(&exact), "background"),
+        ] {
+            let w = through_a_pane_world(host.clone());
+            let (code, out) = call(&w, &["placement", "h"]);
+            assert!(
+                code == 1 && out.contains(&format!(r#""check":"{check}""#)),
+                "{host:?}: {out}"
+            );
+            // Only the probe of the pane reached the multiplexer: no option set, nothing split or opened.
+            let calls = w.fakes.mux_calls();
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| c.iter().any(|a| a == "display-message")),
+                "{host:?}: {calls:?}"
+            );
+        }
+    }
+
+    // A server started inside a background session, the caller in one of its panes: the pane is proven, so a leaked
+    // SANDBOX_RUNTIME=1 refuses `sandbox` through the public dispatch, never `background`.
+    #[test]
+    fn a_sandboxed_caller_in_a_nested_pane_keeps_sandbox() {
+        let mut w = background_world(true);
+        for pid in [900, 100, 170] {
+            w.fakes.forget(pid);
+        }
+        w.fakes.process(crate::testing::row(900, 160, 800));
+        w.fakes.process(crate::testing::row(100, 900, 1000));
+        w.fakes.process(crate::testing::row(170, 100, 1700));
+        let tmux = w.ctx.env.get("TMUX").unwrap().to_string();
+        w.ctx.env = crate::ctx::Env::from_pairs([
+            ("TMUX", tmux.as_str()),
+            ("TMUX_PANE", "%1"),
+            ("SANDBOX_RUNTIME", "1"),
+        ]);
+        let (code, out) = call(&w, &["sidebar"]);
+        assert!(code == 2 && out.contains(r#""check":"sandbox""#), "{out}");
+        assert!(w.fakes.mux_calls().is_empty());
+    }
+
+    // A background chat's `compact` or `clear` start: `sidebar -Auto` refuses `background` with its step rather than
+    // answer `skipped`; the hook's `-Quiet` form stays silent.
+    #[test]
+    fn a_background_chat_start_refuses_before_skipping_its_source() {
+        for source in ["compact", "clear"] {
+            let w = background_world(false);
+            let (code, out) = call(&w, &["sidebar", "-Auto", "-Source", source]);
+            assert!(
+                code == 1
+                    && out.contains(r#""check":"background""#)
+                    && out.ends_with(&format!("{NEXT_STEP}\"}}")),
+                "{source}: {out}"
+            );
+            let w = background_world(false);
+            let argv = ["sidebar", "-Auto", "-Source", source, "-Quiet"];
+            assert_eq!(call(&w, &argv), (0, String::new()), "{source}");
+            assert!(w.fakes.mux_calls().is_empty(), "{source}");
+        }
+    }
+
     // A leaked SANDBOX_RUNTIME=1 in a background session: still a refusal, but the one with the step.
     #[test]
     fn a_leaked_sandbox_runtime_never_hides_the_background_step() {

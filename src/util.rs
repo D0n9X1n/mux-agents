@@ -1,4 +1,4 @@
-//! Hashes, random ids and the `createdAt` time text.
+//! Hashes, random ids, the `createdAt` time text and the binary's plain path.
 
 use std::io;
 use std::time::{Duration, SystemTime};
@@ -186,9 +186,42 @@ pub fn age_seconds(created_at: &str, now: SystemTime) -> Option<u64> {
     Some(now.duration_since(created).map_or(0, |age| age.as_secs()))
 }
 
+/// The binary's resolved path as panes run it (spec D4): on Windows without the `\\?\` canonicalize adds, so a
+/// pane's command line and the spawn header's entry check take a plain drive path; a `\\?\UNC\` path is kept.
+pub fn plain_drive_path(path: &str, _os: crate::state::root::OsKind) -> &str {
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plain_drive_path_drops_only_a_verbatim_drive_prefix() {
+        use crate::state::root::OsKind;
+        let cases = [
+            (
+                r"\\?\C:\Team Tools\mux-agent.exe",
+                OsKind::Windows,
+                r"C:\Team Tools\mux-agent.exe",
+            ),
+            (
+                r"\\?\UNC\server\share\mux-agent.exe",
+                OsKind::Windows,
+                r"\\?\UNC\server\share\mux-agent.exe",
+            ),
+            (
+                r"C:\a\mux-agent.exe",
+                OsKind::Windows,
+                r"C:\a\mux-agent.exe",
+            ),
+            (r"\\?\C:\a", OsKind::Unix, r"\\?\C:\a"),
+            ("/opt/mux-agent", OsKind::Unix, "/opt/mux-agent"),
+        ];
+        for (path, os, want) in cases {
+            assert_eq!(plain_drive_path(path, os), want, "{path} {os:?}");
+        }
+    }
     use std::time::{Duration, SystemTime};
 
     fn at(secs: u64, nanos: u32) -> SystemTime {

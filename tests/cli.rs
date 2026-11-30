@@ -305,6 +305,10 @@ fn the_pty_host_check_finds_an_exact_host_above_the_process() {
     ] {
         assert!(!below(table(host)), "{host:?}");
     }
+    // A parent that started after its child is a reused pid: the walk ends there, so the host above is not reached.
+    let mut newer = table(&exact);
+    newer.iter_mut().find(|r| r.pid == 7).unwrap().start = Some(50);
+    assert!(!below(newer));
     // The host is never reached through a row that cannot be read.
     let mut gap = table(&exact);
     gap.retain(|r| r.pid != 8);
