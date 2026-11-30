@@ -55,6 +55,6 @@ While goals remain, the keeper follows the core's events and gives an idle agent
 - never while it is working or waiting for you, never over a person's draft;
 - at most one per idle period (its turn and when its idle began).
 
-Right before each send it reads the record again under the record's lock and asks the core its id again, so a change made meanwhile, or another core on the same socket, sends nothing stale.
+Right before each send it reads the record again under the record's lock and asks the core its id again, so a change made meanwhile, or another core on the same socket, sends nothing stale. The send itself runs with the lock released, since hc may hold it for up to a minute while a person types; right after it returns, the keeper reads the record again under the lock, and a goal replaced meanwhile is sent at once, in the same pass. So one older goal can arrive just before its replacement, never after it. Each version is recorded as received only once it was sent.
 
 The keeper reaches its core only by raw calls on the core's socket or named pipe, never through hc commands. It ends when no goals remain (once every clear is given), when another core answers on its socket, or when its core has not answered for 30 seconds; while its core is down it waits and starts nothing. When it ends, its terminal is removed.

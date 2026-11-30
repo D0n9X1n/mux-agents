@@ -92,6 +92,17 @@ impl Host for Real<'_> {
             .map(view)
     }
 
+    /// The record under the goals lock, after any delivery it has not taken yet (as `read`).
+    fn read_locked(&mut self) -> Option<View> {
+        for (address, received, nudged) in std::mem::take(&mut self.unwritten) {
+            self.write(&address, received, nudged);
+        }
+        if !self.unwritten.is_empty() {
+            return None;
+        }
+        crate::agents::team_state::goals_checked(self.ctx, &self.core_id, |g| view(g.clone())).ok()
+    }
+
     /// The core id a raw hello answers, as the record names a core (canonical).
     fn hello(&mut self) -> Option<String> {
         let id = self.link.hello()?;

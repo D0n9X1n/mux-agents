@@ -28,6 +28,11 @@ pub trait Host {
     fn now_ms(&mut self) -> u64;
     /// The record, read under the goals lock; None when it cannot be read (the keeper then waits).
     fn read(&mut self) -> Option<View>;
+    /// The record read again under the goals lock, right after a send returned: a change made while hc held the send
+    /// is seen here, and its replacement goes in the same pass.
+    fn read_locked(&mut self) -> Option<View> {
+        self.read()
+    }
     /// A raw `hello`: the core id, or None when the core does not answer.
     fn hello(&mut self) -> Option<String>;
     /// The terminals hc reports now (`terminal.list`), or None when the core does not answer.
@@ -57,6 +62,9 @@ pub trait Host {
 pub const PASS_MS: u64 = 1_000;
 /// How long a send that came back `Retry` waits before it is tried again.
 pub const RETRY_MS: u64 = 30_000;
+/// The most replacements one agent gets in one pass, one after another: a goal changed while its send was held is
+/// followed at once; one that keeps changing waits for the next pass.
+pub const FOLLOW: usize = 4;
 
 /// The keeper's memory across passes.
 pub struct Driver {
@@ -145,12 +153,39 @@ impl Driver {
             if self.retry_at.get(&send.address).is_some_and(|at| now < *at) {
                 continue;
             }
-            self.make(host, &send, now);
+            // A delivery received: the record is read again under the goals lock, and a replacement owed to the same
+            // agent (its goal changed while hc held the send) goes right after it, so an older goal is never the
+            // last word for longer than one send.
+            let mut next = Some(send);
+            for _ in 0..FOLLOW {
+                let Some(send) = next.take() else { break };
+                let delivered = self.make(host, &send, now);
+                if !delivered || !matches!(send.kind, Kind::Deliver(_)) {
+                    break;
+                }
+                next = host.read_locked().and_then(|v| {
+                    self.keeper
+                        .due(
+                            &v.goals,
+                            &v.members,
+                            &v.received,
+                            &v.nudged,
+                            now,
+                            self.idle_ms,
+                        )
+                        .into_iter()
+                        .find(|f| {
+                            f.address == send.address
+                                && matches!(f.kind, Kind::Deliver(_) | Kind::Settle)
+                        })
+                });
+            }
         }
         Next::Run
     }
 
-    fn make(&mut self, host: &mut dyn Host, send: &Send, now: u64) {
+    /// Makes one send; whether it was received (a settled clear counts as given).
+    fn make(&mut self, host: &mut dyn Host, send: &Send, now: u64) -> bool {
         if send.kind == Kind::Settle {
             // Nothing to send: the clear is recorded as given, at the turn it last received.
             let turn = self
@@ -159,7 +194,7 @@ impl Driver {
                 .copied()
                 .unwrap_or_default();
             host.received(&send.address, Received { goal: None, turn });
-            return;
+            return true;
         }
         self.request_id += 1;
         let nudge = matches!(send.kind, Kind::Nudge(_));
@@ -202,9 +237,11 @@ impl Driver {
                     Kind::Nudge(p) => host.nudged(&send.address, *p),
                     Kind::Settle => {}
                 }
+                true
             }
             _ => {
                 self.retry_at.insert(send.address.clone(), now + RETRY_MS);
+                false
             }
         }
     }
@@ -253,6 +290,11 @@ mod tests {
         clear_after_send: bool,
         waits: u32,
         hellos: u32,
+        /// The record a send's wait ends with: the send is held until the record has changed to this (a goal replaced
+        /// while hc held the send for a draft).
+        changed_during_send: Option<Goals>,
+        /// Every `received` the driver recorded, in order.
+        received_log: Vec<(String, Received)>,
     }
 
     impl Script {
@@ -275,6 +317,8 @@ mod tests {
                 clear_after_send: false,
                 waits: 0,
                 hellos: 0,
+                changed_during_send: None,
+                received_log: vec![],
             }
         }
     }
@@ -324,6 +368,9 @@ mod tests {
                 return None;
             }
             self.sent.push(request.clone());
+            if let (Some(changed), Some(v)) = (self.changed_during_send.take(), &mut self.view) {
+                v.goals = changed;
+            }
             Some(if self.replies.is_empty() {
                 json!({"jsonrpc": "2.0", "id": request["id"], "result": {"turn": 2}})
             } else {
@@ -331,6 +378,7 @@ mod tests {
             })
         }
         fn received(&mut self, address: &str, got: Received) {
+            self.received_log.push((address.into(), got.clone()));
             if let Some(v) = &mut self.view {
                 v.received.insert(address.into(), got);
                 if self.clear_after_send {
@@ -439,6 +487,41 @@ mod tests {
             host.hellos
         );
         assert!(host.sent.is_empty());
+    }
+
+    // A goal replaced while its send is held (hc waits for a person's draft): once the send returns, the record is read
+    // again under the goals lock and the replacement goes in the same pass, right after, in order. Each version is
+    // recorded as received only once it was actually sent, so the older goal is never the last word.
+    #[test]
+    fn a_goal_replaced_during_a_held_send_is_followed_by_its_replacement_in_the_same_pass() {
+        let mut host = Script::new(with_goal("old"));
+        host.changed_during_send = Some(with_goal("new"));
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        assert_eq!(d.pass(&mut host), Next::Run);
+        let texts: Vec<_> = host
+            .sent
+            .iter()
+            .map(|r| r["params"]["text"].clone())
+            .collect();
+        assert_eq!(
+            texts,
+            ["/goal old", "/goal new"],
+            "the replacement right after"
+        );
+        assert_eq!(
+            host.received_log
+                .iter()
+                .map(|(_, r)| r.goal.clone())
+                .collect::<Vec<_>>(),
+            [Some(goal_hash("old")), Some(goal_hash("new"))],
+            "each version recorded once sent"
+        );
+        assert_eq!(
+            host.view.as_ref().unwrap().received["t1"].goal,
+            Some(goal_hash("new"))
+        );
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 2, "nothing sent again");
     }
 
     #[test]
