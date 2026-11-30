@@ -216,5 +216,47 @@ pub fn pick_core(
         .find(|c| !registered.iter().any(|s| s.core.as_deref() == Some(c)) && free(c))
 }
 
+/// `new`'s registration (the plan's R1), under the registry lock: the name checked and free, a core name no
+/// registration uses and `free` accepts, then `start` (which starts that core and returns its checked id, or why
+/// not), then the record claimed. A start that fails registers nothing; a core it started is never stopped here.
+pub fn register(
+    ctx: &crate::ctx::Ctx,
+    name: &str,
+    now_ms: u64,
+    free: impl Fn(&str) -> bool,
+    start: impl FnOnce(&str, &[Session]) -> Result<String, String>,
+) -> Res<Session> {
+    if let Err(why) = check_name(name) {
+        return crate::error::refuse(2, "usage", why);
+    }
+    let root = ctx.state_root.clone();
+    crate::agents::lock(ctx, REGISTRY_LOCK, || {
+        let registered = list(&root)?;
+        if registered.iter().any(|s| s.name == name) {
+            return crate::error::refuse(2, "session", "that session already exists");
+        }
+        let candidates =
+            std::iter::repeat_with(|| crate::util::hex_id().unwrap_or_default()).take(16);
+        let Some(core) = pick_core(&registered, candidates, free) else {
+            return crate::error::refuse(1, "session", "no free core name");
+        };
+        let core_id = match start(&core, &registered) {
+            Ok(id) => id,
+            Err(why) => return crate::error::refuse(1, "session", &why),
+        };
+        let session = Session {
+            name: name.to_string(),
+            core: Some(core),
+            core_id,
+            created_ms: now_ms,
+            ..Session::default()
+        };
+        if !claim(&root, &session)? {
+            return crate::error::refuse(2, "session", "that session already exists");
+        }
+        Ok(session)
+    })
+}
+
 #[cfg(test)]
 mod tests;

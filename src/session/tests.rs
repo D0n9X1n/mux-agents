@@ -194,3 +194,64 @@ fn the_registry_folder_is_private() {
         );
     }
 }
+
+#[test]
+fn register_runs_under_the_registry_lock_and_claims_once() {
+    let d = Dir(temp());
+    let fakes = crate::testing::Fakes::default();
+    let mut ctx = fakes.ctx();
+    ctx.state_root = d.0.clone();
+    let made = register(
+        &ctx,
+        "eng",
+        5,
+        |_| true,
+        |core, _| {
+            assert!(is_core_name(core));
+            Ok("id-1".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(made.core_id, "id-1");
+    assert_eq!(read(&d.0, "eng").unwrap(), Some(made.clone()));
+    assert_eq!(fakes.locks(), ["+sessions", "-sessions"]);
+    // A registered name: refused before any start.
+    let again = register(
+        &ctx,
+        "eng",
+        6,
+        |_| true,
+        |_, _| panic!("started a core for a taken name"),
+    );
+    assert!(again.is_err());
+    // A start that fails registers nothing.
+    let failed = register(
+        &ctx,
+        "ops",
+        7,
+        |_| true,
+        |_, _| Err("the core did not start".into()),
+    );
+    assert!(failed.is_err());
+    assert_eq!(read(&d.0, "ops").unwrap(), None);
+    // A bad name: refused before the lock.
+    assert!(register(&ctx, "Bad", 8, |_| true, |_, _| unreachable!()).is_err());
+    // The start sees what is registered (to refuse an id that is another session's).
+    register(
+        &ctx,
+        "web",
+        9,
+        |_| true,
+        |_, registered| {
+            assert_eq!(
+                registered
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["eng"]
+            );
+            Ok("id-2".into())
+        },
+    )
+    .unwrap();
+}
