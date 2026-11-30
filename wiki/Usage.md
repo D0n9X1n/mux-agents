@@ -64,9 +64,10 @@ You rarely type these: the skill runs them for you. Every command is `<plugin>/s
 | `notify` | `notify -On`, `notify -Off` | a person's opt-in: while it is on, each team send also pastes a one-line notice into each recipient's terminal |
 | `sidebar` | `sidebar`, `sidebar -Close`, `sidebar -Toggle` | open the side bar in your window, and every agent window gets its own; `-Close` closes it in every window for the rest of the session; `-Toggle` closes it when any bar shows, else opens it; typed as `/mux-agents-sidebar [open\|close\|toggle]` in Claude Code and `/mux-agents:sidebar [open\|close\|toggle]` in Copilot CLI |
 | `watch` | `watch` | draw the board in this terminal; the side bar runs it |
-| `board` | `board` | a full-screen live list of the agents on your default herdr-core core, by who needs you; Enter takes one over, `p` watches it, `ctrl+\` comes back; writes nothing ([Board](Board)) |
+| `board` | `board`, `board eng` | a full-screen live list of the agents on a herdr-core core, by who needs you: a session's when named (or when the board's pane is in one), else your default core; Enter takes one over, `p` watches it, `ctrl+\` comes back; writes nothing ([Board](Board)) |
 | `version` | `version`, `--version` | the binary's version, to tell which one a pane runs; works outside a multiplexer |
 | `kept` | `kept`, `kept -Close t7` | list the team's kept shells (an agent's previous terminal left open after `restore`); `-Close <address>` closes one; a person's command, refused in an agent pane |
+| `open` | `open`, `open eng`, `open -List`, `open -Socket /tmp/my-tmux/s` | open the workspace of this folder (`-Cwd <folder>` for another), or the session named, with the board in its first window; made when it is missing, each with its own herdr-core core; attaches from outside a pane, switches from inside; `-List` shows every workspace, its folder and whether it is `up`, `down` or `missing`; a person's command, refused in an agent pane ([Sessions](Sessions)) |
 
 Exit code 0 means ok, 1 an error and 2 a refusal or usage error; on failure, `check` names the cause.
 
@@ -95,9 +96,28 @@ usage: mux-agent answer <pingId> -BodyFile <path> [-Text]
 usage: mux-agent notify (-On | -Off) [-Text]
 usage: mux-agent sidebar [-Close | -Toggle] [-Text]
 usage: mux-agent watch [-Text]
-usage: mux-agent board
+usage: mux-agent board [<name>]
 usage: mux-agent version [-Text]
 usage: mux-agent kept [-Close <address>] [-Text]
+usage: mux-agent open [<name>] [-Cwd <folder>] [-Socket <path>] [-Text] | open -List [-Socket <path>] [-Text]
+```
+
+`open` with no name opens the workspace recorded for the current folder, or makes one named after the folder's last part (lowercase, every run of other characters one `-`, at most 24 characters; `ws` when nothing is left); a name another folder holds gets the first free `-2`, `-3`, …. A name you give opens that session as it is: when it is recorded for another folder, one line says which. Inside a tmux or rmux pane, `open` works on that pane's server. Outside a pane, it works on the server `-Socket` names, and without `-Socket` it reaches your default tmux server (rmux on Windows, where `-Socket` is required outside a pane). After `kill-server`, `open <name>` makes the session again for the same core, and its board lists every agent that core still runs.
+
+### Session shortcuts
+
+Two shell functions, in the style of `cc` and `gg`: `ww` opens the workspace of the folder you are in, and `rr <name>` resumes a session by name. Put them in your profile after setting `MUX_AGENT` to the plugin's entry (`<plugin folder>/scripts/mux-agent`):
+
+```sh
+ww() { "$MUX_AGENT" open "$@"; }
+rr() { [ -n "${1-}" ] || { echo "usage: rr <name>" >&2; return 2; }; "$MUX_AGENT" open "$@"; }
+```
+
+In PowerShell, with `$env:MUX_AGENT` set to `<plugin folder>\scripts\mux-agent.cmd`:
+
+```powershell
+function ww { & $env:MUX_AGENT open @args }
+function rr { if (-not $args) { Write-Error 'usage: rr <name>'; return } & $env:MUX_AGENT open @args }
 ```
 
 Choose where agents open once per session: `placement h` (or `v`) splits your pane for every later `spawn`, `placement tab` goes back to new windows, and `placement` alone shows the choice. It lives on the multiplexer session, so it ends with the session and nothing is written to disk; `-Split h|v` or `-Tab` on one `spawn` overrides it. A split keeps your pane the largest: the first agent takes half of it, the second and third stack evenly in that half, and a fourth, or an agent the split would leave under 60 columns or 10 rows, opens as a tab instead; once the side bar opens, your pane gets its half back.

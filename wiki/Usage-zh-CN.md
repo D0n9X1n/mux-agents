@@ -64,9 +64,10 @@ flowchart LR
 | `notify` | `notify -On`，`notify -Off` | 由人选择开启：开启期间，每次团队发送还会把一行通知粘贴到每个接收者的终端 |
 | `sidebar` | `sidebar`，`sidebar -Close`，`sidebar -Toggle` | 在你的窗口中打开侧边栏，每个智能体窗口也各有一个；`-Close` 在本会话剩余时间内关闭每个窗口中的侧边栏；`-Toggle` 在有侧边栏显示时关闭它，否则打开它；在 Claude Code 中输入 `/mux-agents-sidebar [open\|close\|toggle]`，在 Copilot CLI 中输入 `/mux-agents:sidebar [open\|close\|toggle]` |
 | `watch` | `watch` | 在此终端中绘制面板；侧边栏运行的就是它 |
-| `board` | `board` | 默认 herdr-core 核心上代理的全屏实时列表，按谁需要你排序；Enter 接管一个，`p` 观看它，`ctrl+\` 回来；不写入任何东西（[面板](Board-zh-CN)） |
+| `board` | `board`，`board eng` | 某个 herdr-core 核心上代理的全屏实时列表，按谁需要你排序：给出名称时（或面板所在窗格属于某个会话时）是该会话的核心，否则是你的默认核心；Enter 接管一个，`p` 观看它，`ctrl+\` 回来；不写入任何东西（[面板](Board-zh-CN)） |
 | `version` | `version`，`--version` | 二进制文件的版本，用来分辨窗格运行的是哪一个；在多路复用器之外也能用 |
 | `kept` | `kept`、`kept -Close t7` | 列出团队保留的 shell（`restore` 之后留下的代理之前的终端）；`-Close <address>` 关闭其中一个；只供人使用，在代理窗格中会被拒绝 |
+| `open` | `open`，`open eng`，`open -List`，`open -Socket /tmp/my-tmux/s` | 打开当前文件夹的工作区（另一个文件夹用 `-Cwd <folder>`），或打开指定名称的会话，面板在它的第一个窗口中；缺失时创建，每个都有自己的 herdr-core 核心；在窗格外附加，在窗格内切换；`-List` 显示每个工作区、它的文件夹，以及它是 `up`、`down` 还是 `missing`；只供人使用，在代理窗格中会被拒绝（[会话](Sessions-zh-CN)） |
 
 退出码 0 表示成功，1 表示错误，2 表示拒绝或用法错误；失败时由 `check` 指明原因。
 
@@ -95,9 +96,28 @@ usage: mux-agent answer <pingId> -BodyFile <path> [-Text]
 usage: mux-agent notify (-On | -Off) [-Text]
 usage: mux-agent sidebar [-Close | -Toggle] [-Text]
 usage: mux-agent watch [-Text]
-usage: mux-agent board
+usage: mux-agent board [<name>]
 usage: mux-agent version [-Text]
 usage: mux-agent kept [-Close <address>] [-Text]
+usage: mux-agent open [<name>] [-Cwd <folder>] [-Socket <path>] [-Text] | open -List [-Socket <path>] [-Text]
+```
+
+不带名称的 `open` 打开为当前文件夹记录的工作区，或按文件夹的最后一部分创建一个（小写，其他字符的每一段变成一个 `-`，最多 24 个字符；什么都不剩时为 `ws`）；名称已被另一个文件夹占用时，取第一个空闲的 `-2`、`-3`……。你给出的名称会原样打开该会话：如果它记录的是另一个文件夹，会有一行说明是哪个。在 tmux 或 rmux 窗格内，`open` 在该窗格的服务器上工作。在窗格外，它在 `-Socket` 指定的服务器上工作；不带 `-Socket` 时，它会到达你的默认 tmux 服务器（Windows 上是 rmux，在那里窗格外必须给出 `-Socket`）。`kill-server` 之后，`open <name>` 为同一个核心重新创建会话，它的面板列出该核心仍在运行的每个代理。
+
+### 会话快捷方式
+
+两个 shell 函数，风格与 `cc` 和 `gg` 相同：`ww` 打开你所在文件夹的工作区，`rr <name>` 按名称恢复一个会话。先把 `MUX_AGENT` 设为插件的入口（`<plugin folder>/scripts/mux-agent`），再把它们放进你的 profile：
+
+```sh
+ww() { "$MUX_AGENT" open "$@"; }
+rr() { [ -n "${1-}" ] || { echo "usage: rr <name>" >&2; return 2; }; "$MUX_AGENT" open "$@"; }
+```
+
+在 PowerShell 中，把 `$env:MUX_AGENT` 设为 `<plugin folder>\scripts\mux-agent.cmd`：
+
+```powershell
+function ww { & $env:MUX_AGENT open @args }
+function rr { if (-not $args) { Write-Error 'usage: rr <name>'; return } & $env:MUX_AGENT open @args }
 ```
 
 每个会话选一次代理在哪里打开：`placement h`（或 `v`）让之后每次 `spawn` 都拆分你的窗格，`placement tab` 改回新窗口，单独的 `placement` 显示当前选择。它保存在多路复用器会话上，随会话结束，不写入磁盘；单次 `spawn` 上的 `-Split h|v` 或 `-Tab` 会覆盖它。 分屏时你的窗格始终最大：第一个代理占它的一半，第二、第三个在那一半里均分堆叠；第四个，或分屏后会小于 60 列或 10 行的代理，改为在标签页中打开；侧边栏打开后，你的窗格会恢复一半宽度。

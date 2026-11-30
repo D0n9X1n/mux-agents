@@ -6,7 +6,7 @@ A session is a named, isolated hc core of your own, with a multiplexer session o
 
 ## Status
 
-The verbs `new`, `open` and `env` are planned, not available yet. What exists now: the record and its registry, the core checks, the guarded pane commands, and `mux-agent mark`, the one verb wired so far, which panes the board starts run. The sections below say what each piece does, and what `new` will do with it. How `open` makes and finds its multiplexer session is planned (slice 3a).
+`mux-agent open` is available: it opens the workspace of a folder, or a session by name, and makes it when it is missing ([Usage](Usage) has the command, its `-Socket` and the shell shortcuts). `mux-agent board <name>` shows one session's core. The verbs `new` and `env` are planned. The sections below say what each piece does.
 
 ## Threat model
 
@@ -32,22 +32,28 @@ Each session is one file, `<state root>/sessions/<name>.json`, in a private fold
 
 ## Its core
 
-`new` (planned) will take the registry lock, pick a core name no record uses and no running core has, start that core once, and register it only when the core is fresh: under 10 s of uptime, no terminals, and an id no other session has. A core that is not fresh is never stopped: it may be someone's.
+`open` registers a new workspace under the registry lock: it picks a core name no record uses and no running core has, starts that core with one bounded `hc server start`, and registers it, with the folder, only when the core is fresh: under 10 s of uptime, no terminals, and an id no other session has. A core that is not fresh is never stopped: it may be someone's. A registered session's core is started (or found running) and must answer with its registered id before `open` asks the multiplexer anything.
 
 Every hc call made for a session drops every inherited `HC_*` variable (by its bytes; on Windows in any case) and sets only that session's: its `HC_SESSION`, or for `default` only the recorded `HC_SOCKET`. Then `server status` must report the registered core id; a different id is refused. A `default` that answers with a named session's core id is that session's core reached through an exported `HC_SOCKET`, and the core check refuses it.
 
 ## Its multiplexer session
 
-The verb `open` is planned (slice 3a). Its two reads are built: how it finds the multiplexer session `=<name>` again, and how it clears the `HC_*` variables a server copies from the client that started it.
+`open` works on one multiplexer server. Inside a pane it is that pane's own server (a `-Socket` naming another is refused). Outside a pane it is the platform multiplexer (tmux on macOS, rmux on Windows) at `-Socket`, and without `-Socket` it is your default server, at the path that multiplexer uses. On Windows, `open` outside a pane needs `-Socket`.
+
+- **Making the session.** One command sequence makes `=<name>` in the workspace folder with `HC_SESSION=<core>`, marks it (`@swarm-session <core>`), sets `destroy-unattached off`, sets `remain-on-exit off` on its first window, and gives the first pane its token. That pane runs `mux-agent standby`, which only waits and ends by itself within 20 s. Then every `HC_*` is cleared from the server and from the session (the session then sets its core), the board's spec is written for that pane, and the guarded refresh swaps the standby for `mark … board <name>`. It runs only while the pane still shows the standby's launch and its token, and the guard of the board's launch must then read exactly `1`. A pane someone typed into or replaced in that window is never overwritten: `open` refuses.
+- **Getting there.** From outside, `open` becomes the attaching client (`attach-session -t =<name>`; on Windows it runs the client and waits). Inside a pane, the client switches (`switch-client -t =<name>`).
+- **After `kill-server`.** The session is gone from the server but registered: `open` makes it again for the same core, and the board lists every agent that core still runs.
 
 - **Finding the session.** A session is ours only when both hold: its own `@swarm-session` (read with `show-options -q -v -t =<name>:`, which never shows a global mark) is set, and the server itself finds that the session is named exactly `<name>` and that its mark is exactly the registered core (`display-message -p -t =<name>: '#{==:#{session_name},<name>}#{==:#{@swarm-session},<core>}'`, two bytes of `0` or `1`). Any other answer is unreadable and refused, never read as absent.
 - **Clearing `HC_*`.** Both listings of a scope are read (plain, and hidden with `-h`). Each `HC_*` name they give must exist under exactly those bytes (`show-environment [-g|-t =<name>:] [-h] <name>` exits 0) before anything is unset. Otherwise the whole scrub is refused, naming the variable. A line that is not `-NAME` or `NAME=value` with NAME in `A-Z a-z 0-9 _`, a blank line, or a listing whose last line has no line end refuses the whole scrub, naming the line number. Only a zero-byte listing is empty.
 
-One rule holds for every piece that is built, and `open` will follow it: nothing is decided from text the multiplexer printed. What the board reads back from the multiplexer is only a pane id (`-P -F '#{pane_id}'`) and the guard's `0` or `1`; a name, an option or an environment value it printed is never compared or parsed to choose a session, a core or a pane.
+One rule holds for every piece, `open` included: nothing is decided from text the multiplexer printed. What `open` and the board read back from the multiplexer is only a pane id (`-P -F '#{pane_id}'`), the guard's `0` or `1`, the lookup's two bytes and whether a session's own mark is empty; a name, an option or an environment value it printed is never compared or parsed to choose a session, a core or a pane.
+
+`board <name>` shows that registered session's core; without a name, the session the board's own pane is in when the server finds it marked with its core (the lookup's rule); else `default`. Its core must answer with its registered id before anything shows, and a takeover carries the session to the next board.
 
 ### Measured reads
 
-Measured on tmux 3.8, tmux 3.2a and rmux 0.10, from an outside client with `LC_ALL=C`, with and without `-u`. `open` will pass `-u` all the same, but neither rule depends on it.
+Measured on tmux 3.8, tmux 3.2a and rmux 0.10, from an outside client with `LC_ALL=C`, with and without `-u`. `open` passes `-u` all the same, but neither rule depends on it.
 
 | Case | What the client prints | What the rule sees |
 |---|---|---|
