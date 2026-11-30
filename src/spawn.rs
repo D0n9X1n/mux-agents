@@ -1828,19 +1828,32 @@ mod tests {
         }
         // SAFETY: group 0 is every process on this (the driver's own) console.
         let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } != 0;
+        // The event reaches the child or not within this; only then is the child let go.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut release = ready.clone().into_os_string();
+        release.push(".release");
+        std::fs::write(&release, b"").unwrap();
         let code = call.join().unwrap().map_or(-1, |o| o.code);
         let _ = std::fs::remove_file(&ready);
+        let _ = std::fs::remove_file(&release);
         println!("\nSENT {sent}\nCALL {code}");
         std::process::exit(0);
     }
 
     #[test]
     #[ignore = "a probe the spawn tests start"]
-    // Says it is up (the file named by its argument), then holds two seconds and exits 0.
+    // Says it is up (the file named by its argument), then holds until released (`<file>.release`, or 30 s) and
+    // exits 0: alive when the driver sends its Ctrl-C, whatever the scheduling.
     fn probe_hold() {
         if probing() {
-            std::fs::write(probe_arg(), b"up").unwrap();
-            std::thread::sleep(Duration::from_secs(2));
+            let up = probe_arg();
+            std::fs::write(&up, b"up").unwrap();
+            let mut release = up.into_os_string();
+            release.push(".release");
+            let end = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < end && !Path::new(&release).exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             std::process::exit(0);
         }
     }
