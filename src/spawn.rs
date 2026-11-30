@@ -474,8 +474,7 @@ fn own_group(command: &mut Command) {
 /// of a call made for them (a new group starts with Ctrl-C ignored). The timeout ends it, by its job.
 #[cfg(windows)]
 fn own_group(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(OWN_GROUP);
+    let _ = (command, OWN_GROUP);
 }
 
 /// The creation flag `own_group` sets on Windows.
