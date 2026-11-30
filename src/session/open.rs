@@ -40,8 +40,10 @@ fn standby_bound() -> std::time::Duration {
 /// absolute folder), with `MUX_AGENTS_STATE` the opener's state root (so `mark` in its panes reads the spec `open`
 /// wrote, whatever root the server's own environment names), its first pane the inert `standby` launch, in one sequence with the mark (`@swarm-session
 /// <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token (`@swarm-nonce`);
-/// `-P -F '#{pane_id}'` prints the first pane's id alone. Refused, with why, when the name, the core, the folder or the
-/// token is not one, or the folder or the state root fails `quote::mux_value`.
+/// `-P -F '#{pane_id}'` prints the first pane's id alone. `location` is the opener's core location (`verb::core_location`):
+/// each variable set is passed with `-e`, each unset one is marked removed in the session. Refused, with why, when the
+/// name, the core, the folder or the token is not one, or the folder, the state root or a location value fails
+/// `quote::mux_value`.
 pub fn create_first(
     name: &str,
     core: &str,
@@ -49,6 +51,7 @@ pub fn create_first(
     state_root: &str,
     standby: &Launch,
     nonce: &str,
+    location: &[(&str, Option<String>)],
 ) -> Result<Vec<OsString>, &'static str> {
     use crate::session::quote::mux_value;
     if crate::session::check_name(name).is_err()
@@ -65,7 +68,17 @@ pub fn create_first(
     let target = format!("={name}:");
     let env = format!("HC_SESSION={core}");
     let state = format!("MUX_AGENTS_STATE={state_root}");
-    let args = [
+    // The core's location, exactly as the opener has it: each set variable passed, each unset one marked removed in the
+    // session (`-r`), so the server's own copy never stands in.
+    let mut set: Vec<String> = Vec::new();
+    let mut removed: Vec<&str> = Vec::new();
+    for (k, v) in location {
+        match v {
+            Some(v) => set.push(format!("{k}={}", mux_value(v)?)),
+            None => removed.push(k),
+        }
+    }
+    let mut args: Vec<String> = [
         "new-session",
         "-d",
         "-P",
@@ -79,6 +92,14 @@ pub fn create_first(
         &env,
         "-e",
         &state,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for e in &set {
+        args.extend(["-e".to_string(), e.clone()]);
+    }
+    for word in [
         standby.line(),
         ";",
         "set-option",
@@ -106,8 +127,13 @@ pub fn create_first(
         &target,
         "@swarm-nonce",
         nonce,
-    ];
-    Ok(args.iter().map(OsString::from).collect())
+    ] {
+        args.push(word.to_string());
+    }
+    for k in removed {
+        args.extend([";", "set-environment", "-t", &target, "-r", k].map(String::from));
+    }
+    Ok(args.into_iter().map(OsString::from).collect())
 }
 
 /// The first pane's id from `create_first`'s output: one line holding `%` and digits, or None.
@@ -521,6 +547,7 @@ mod tests {
             &abs("/s"),
             &inert(),
             NONCE,
+            &[],
         )
         .unwrap();
         assert!(
@@ -552,7 +579,7 @@ mod tests {
     fn the_first_pane_is_an_inert_standby_with_its_token_in_one_sequence() {
         let (folder, state) = (abs("/w/web app"), abs("/s"));
         let state_env = format!("MUX_AGENTS_STATE={state}");
-        let c = create_first("eng", "sw-0123abcd", &folder, &state, &inert(), NONCE).unwrap();
+        let c = create_first("eng", "sw-0123abcd", &folder, &state, &inert(), NONCE, &[]).unwrap();
         let c = strs(&c);
         assert_eq!(
             &c[..15],
@@ -592,7 +619,8 @@ mod tests {
                 &abs("/w"),
                 &abs("/s"),
                 &inert(),
-                "swn-x"
+                "swn-x",
+                &[]
             )
             .is_err()
         );
@@ -603,13 +631,25 @@ mod tests {
                 &abs("/w"),
                 &abs("/s"),
                 &inert(),
-                NONCE
+                NONCE,
+                &[]
             )
             .is_err()
         );
-        assert!(create_first("eng", "sw-1", &abs("/w"), &abs("/s"), &inert(), NONCE).is_err());
-        assert!(create_first("eng", "sw-0123abcd", "w/x", &abs("/s"), &inert(), NONCE).is_err());
-        assert!(create_first("eng", "sw-0123abcd", &abs("/w"), "s", &inert(), NONCE).is_err());
+        assert!(create_first("eng", "sw-1", &abs("/w"), &abs("/s"), &inert(), NONCE, &[]).is_err());
+        assert!(
+            create_first(
+                "eng",
+                "sw-0123abcd",
+                "w/x",
+                &abs("/s"),
+                &inert(),
+                NONCE,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(create_first("eng", "sw-0123abcd", &abs("/w"), "s", &inert(), NONCE, &[]).is_err());
     }
 
     // The folder and the state root are free values: each goes through `quote::mux_value`, so a `#` (a tmux format),
@@ -624,7 +664,7 @@ mod tests {
             ("/w/a\nb", crate::session::quote::HAS_CONTROL),
         ] {
             assert_eq!(
-                create_first("eng", "sw-0123abcd", &abs(bad), &st, &inert(), NONCE),
+                create_first("eng", "sw-0123abcd", &abs(bad), &st, &inert(), NONCE, &[]),
                 Err(why),
                 "{bad:?}"
             );
@@ -636,11 +676,89 @@ mod tests {
                 &abs("/w"),
                 &abs("/s#x"),
                 &inert(),
-                NONCE
+                NONCE,
+                &[]
             ),
             Err(crate::session::quote::HAS_HASH)
         );
-        assert!(create_first("eng", "sw-0123abcd", &abs("/w/a b"), &st, &inert(), NONCE).is_ok());
+        assert!(
+            create_first(
+                "eng",
+                "sw-0123abcd",
+                &abs("/w/a b"),
+                &st,
+                &inert(),
+                NONCE,
+                &[]
+            )
+            .is_ok()
+        );
+    }
+
+    // Item 6: the session carries exactly the opener's values of the variables its core's endpoint is derived from,
+    // so a board in it reaches that core: each one set is passed with `-e`, each one unset is unset in the session
+    // (the server's own copy never stands in). Two openers with two runtime folders give two sessions, each its own.
+    #[test]
+    fn the_session_carries_the_openers_core_location() {
+        for run in ["/r/one", "/r/two"] {
+            let loc = [
+                ("XDG_RUNTIME_DIR", Some(abs(run))),
+                ("HOME", Some(abs("/h"))),
+            ];
+            let c = create_first(
+                "eng",
+                "sw-0123abcd",
+                &abs("/w"),
+                &abs("/s"),
+                &inert(),
+                NONCE,
+                &loc,
+            )
+            .unwrap();
+            let c = strs(&c);
+            let at = c.iter().position(|a| *a == ";").unwrap();
+            let want = format!("XDG_RUNTIME_DIR={}", abs(run));
+            assert!(
+                c[..at].windows(2).any(|w| w == ["-e", want.as_str()]),
+                "{c:?}"
+            );
+            assert!(
+                !c.iter()
+                    .any(|a| a.contains("XDG_RUNTIME_DIR") && !a.ends_with(&abs(run))),
+                "{c:?}"
+            );
+        }
+        let loc = [("XDG_RUNTIME_DIR", None), ("HOME", Some(abs("/h")))];
+        let c = create_first(
+            "eng",
+            "sw-0123abcd",
+            &abs("/w"),
+            &abs("/s"),
+            &inert(),
+            NONCE,
+            &loc,
+        )
+        .unwrap();
+        let c = strs(&c);
+        assert!(
+            c.windows(5)
+                .any(|w| w == ["set-environment", "-t", "=eng:", "-r", "XDG_RUNTIME_DIR"]),
+            "{c:?}"
+        );
+        // A location value that cannot reach the multiplexer safely refuses.
+        let loc = [("HOME", Some(abs("/h#x")))];
+        assert!(
+            create_first(
+                "eng",
+                "sw-0123abcd",
+                &abs("/w"),
+                &abs("/s"),
+                &inert(),
+                NONCE,
+                &loc
+            )
+            .is_err()
+        );
     }
 
     // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.

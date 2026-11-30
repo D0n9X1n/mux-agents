@@ -233,7 +233,8 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
     };
     let standby =
         Launch::new(&[exe, "standby"], windows).or_else(|why| refuse(1, "session", &why))?;
-    let made = open::create_first(name, core, &cwd, &state, &standby, &nonce)
+    let location = core_location(&ctx.env, windows).or_else(|why| refuse(1, "session", why))?;
+    let made = open::create_first(name, core, &cwd, &state, &standby, &nonce, &location)
         .or_else(|why| refuse(2, "usage", why))?;
     let pane = host
         .mux(&made, true)
@@ -685,6 +686,30 @@ pub fn canonical_socket(socket: &str) -> Result<String, &'static str> {
     Err("no folder of the socket exists")
 }
 
+/// The variables a session core's endpoint is derived from, as the opener has them, for the session to carry (an empty
+/// value is unset): on Unix `XDG_RUNTIME_DIR` (`<it>/herdr-core/<core>.sock`) and `HOME` (the fallback
+/// `<it>/.local/state/herdr-core/<core>/<core>.sock`); on Windows (`windows`) none, since the core's pipe is named by
+/// `HC_SESSION` alone. Refused on Unix when neither is set: no core could be located.
+pub fn core_location(
+    env: &crate::ctx::Env,
+    windows: bool,
+) -> Result<Vec<(&'static str, Option<String>)>, &'static str> {
+    if windows {
+        return Ok(Vec::new());
+    }
+    let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(str::to_string);
+    let location = vec![
+        ("XDG_RUNTIME_DIR", get("XDG_RUNTIME_DIR")),
+        ("HOME", get("HOME")),
+    ];
+    if location.iter().all(|(_, v)| v.is_none()) {
+        return Err(
+            "neither XDG_RUNTIME_DIR nor HOME is set, so the session's core cannot be located",
+        );
+    }
+    Ok(location)
+}
+
 /// How many processes the person walk reads at most before it refuses.
 pub const MAX_WALK: usize = 64;
 
@@ -853,6 +878,7 @@ mod tests {
         let fakes = crate::testing::Fakes::default();
         let mut ctx = fakes.ctx();
         ctx.state_root = dir.path().join("state");
+        ctx.env = crate::ctx::Env::from_pairs([("HOME", "/h"), ("XDG_RUNTIME_DIR", "/r")]);
         crate::testing::private_tree(dir.path(), &ctx.state_root);
         World {
             _dir: dir,
@@ -1012,6 +1038,40 @@ mod tests {
         down.unknown_socket.set(true);
         let r = open(&w, &down, Some("app"), "x/app", false).unwrap();
         assert!(r.created);
+    }
+
+    // Item 6: the core's location (where its endpoint is derived from) is the opener's own: on Unix XDG_RUNTIME_DIR and
+    // HOME as the opener has them, set or not; on Windows none (the pipe is named by HC_SESSION alone). With neither
+    // set on Unix, no core can be located: refused.
+    #[test]
+    fn the_core_location_is_the_openers_own() {
+        let env = |p: &[(&str, &str)]| crate::ctx::Env::from_pairs(p.iter().copied());
+        assert_eq!(
+            core_location(&env(&[("XDG_RUNTIME_DIR", "/r"), ("HOME", "/h")]), false),
+            Ok(vec![
+                ("XDG_RUNTIME_DIR", Some("/r".into())),
+                ("HOME", Some("/h".into()))
+            ])
+        );
+        assert_eq!(
+            core_location(&env(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "")]), false),
+            Ok(vec![("XDG_RUNTIME_DIR", None), ("HOME", Some("/h".into()))])
+        );
+        assert!(core_location(&env(&[]), false).is_err());
+        assert_eq!(core_location(&env(&[]), true), Ok(vec![]));
+        // Through open: each opener's own runtime folder reaches its session.
+        for run in ["/r/one", "/r/two"] {
+            let mut w = world();
+            w.ctx.env = env(&[("XDG_RUNTIME_DIR", run), ("HOME", "/h")]);
+            let host = Fake::default();
+            made(&host);
+            open(&w, &host, None, "x/app", false).unwrap();
+            assert!(
+                host.called(&format!("-e XDG_RUNTIME_DIR={run} ")),
+                "{:?}",
+                host.calls.borrow()
+            );
+        }
     }
 
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
