@@ -63,6 +63,14 @@ fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// `env <name> -- <program> [args…]`: the session name and the command, or None when the shape is not that.
+pub fn env_args(args: &[String]) -> Option<(&str, &[String])> {
+    let [verb, name, dash, command @ ..] = args else {
+        return None;
+    };
+    (verb == "env" && dash == "--" && !command.is_empty()).then_some((name.as_str(), command))
+}
+
 /// How young a core `new` started must be: a core that reports more uptime was already running under that name.
 pub const FRESH_MS: u64 = 10_000;
 
@@ -198,6 +206,17 @@ mod tests {
         );
         assert!(check_core(&s, Some("{}")).is_err());
         assert!(check_core(&s, Some("not json")).is_err());
+    }
+
+    #[test]
+    fn env_takes_a_name_then_a_command_after_the_dashes() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let args = a(&["env", "eng", "--", "hc", "list"]);
+        let (name, command) = env_args(&args).unwrap();
+        assert_eq!((name, command), ("eng", &args[3..]));
+        assert_eq!(env_args(&a(&["env", "eng", "--"])), None);
+        assert_eq!(env_args(&a(&["env", "eng", "hc"])), None);
+        assert_eq!(env_args(&a(&["board", "eng", "--", "hc"])), None);
     }
 
     #[test]
