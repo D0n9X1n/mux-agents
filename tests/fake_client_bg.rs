@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bounded.rs"]
 mod bounded;
+#[path = "support/teardown.rs"]
+mod teardown;
 
 fn wait_for(p: &std::path::Path) {
     let end = Instant::now() + Duration::from_secs(20);
@@ -247,4 +249,34 @@ fn a_resumed_client_recalls_its_first_conversation() {
         serde_json::Value::Null,
         "an unknown conversation recalls nothing"
     );
+}
+
+// The `@detach` child is never signalled by a fixture (nothing may signal a process it did not spawn), so it ends on its
+// own: as soon as the fixture's `quit` file appears, and at its own bound at the latest.
+#[cfg(unix)]
+#[test]
+fn a_detached_child_ends_by_itself_with_the_quit_file() {
+    let root = teardown::Root::make("mxh-");
+    let child = bounded::start(
+        std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
+            .env("MUX_IT_DIR", root.path())
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let pid = child.id();
+    std::fs::write(root.join(format!("cmd.{pid}")), "@detach\n").unwrap();
+    let reply = root.join(format!("reply.{pid}.1.json"));
+    wait_for(&reply);
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
+    let detached = v["pid"].as_u64().expect("the detached pid") as u32;
+    let host = mux_agent::proc::host();
+    assert!(host.row(detached).is_some(), "the detached child is not running");
+    std::fs::write(root.join("quit"), "").unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while host.row(detached).is_some_and(|r| !host.ended(&r)) {
+        assert!(Instant::now() < end, "the detached child {detached} outlived the quit file");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bounded::finish(child, bounded::LIMIT).expect("the client ends with the quit file");
+    assert_eq!(root.release(), teardown::Verdict::Gone);
 }
