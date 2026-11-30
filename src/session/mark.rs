@@ -102,6 +102,30 @@ pub fn main_with(
     ))
 }
 
+/// The process entry: `mark <nonce> <spec>` in this pane (`TMUX_PANE`, which tmux and rmux both set), its program
+/// found on PATH when it names no folder, then run in place of this process. `None` for anything else.
+#[cfg(unix)]
+pub fn main(args: &[String]) -> Option<i32> {
+    let pane = std::env::var("TMUX_PANE").ok();
+    let (code, why) = main_with(args, pane.as_deref(), |argv| {
+        let program = Path::new(&argv[0]);
+        let found = if program.components().count() > 1 {
+            Some(program.to_path_buf())
+        } else {
+            std::env::var("PATH")
+                .ok()
+                .and_then(|p| crate::mux::find_on_path(&argv[0], &p))
+        };
+        match found {
+            Some(path) => crate::spawn::replace(&path, &argv[1..]),
+            None => std::io::Error::new(std::io::ErrorKind::NotFound, "not on PATH"),
+        }
+    })?;
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{why}");
+    Some(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -81,6 +81,11 @@ fn main() -> ExitCode {
         std::process::exit(code);
     }
     // The board's takeover across the exec boundary (Unix): becomes a board again, so it returns only on failure.
+    // A pane the board started: its checked program in place of this process (Unix exec); returns only on refusal.
+    #[cfg(unix)]
+    if let Some(code) = mux_agent::session::mark::main(&args) {
+        std::process::exit(code);
+    }
     if let Some(code) = mux_agent::board::take_main(&args) {
         std::process::exit(code);
     }

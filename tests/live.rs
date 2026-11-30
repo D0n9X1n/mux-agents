@@ -455,6 +455,77 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// Spec B decision 3: `mux-agent mark <token> <spec>` runs the spec's program only in the pane the spec names; in any
+// other pane it refuses and runs nothing.
+#[cfg(unix)]
+#[test]
+fn mark_runs_its_spec_only_in_its_own_pane() {
+    use mux_agent::session::{mark, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let agent = env!("CARGO_BIN_EXE_mux-agent");
+        let specs = dir.join("state").join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        let out = dir.join("ran");
+        let launch = |pane_for: &str| -> (String, String) {
+            let nonce = quote::nonce().unwrap();
+            let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+            let program = mark::Spec {
+                nonce: nonce.clone(),
+                pane: pane_for.into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo \"$TMUX_PANE\" >> '{}'; sleep 30", out.display()),
+                ],
+            };
+            std::fs::write(&spec, program.to_json().to_string()).unwrap();
+            let line =
+                quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+            (nonce, line)
+        };
+        // A pane for the spec: made first with a shell, so its id is known before the launch.
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", "sh"])
+            .trim()
+            .to_string();
+        let (_, line) = launch(&pane);
+        server.call(&["respawn-pane", "-k", "-t", &pane, &line]);
+        let got = server.wait("the spec's program", || {
+            std::fs::read_to_string(&out)
+                .ok()
+                .filter(|t| t.ends_with('\n'))
+        });
+        assert_eq!(got.trim(), pane, "{mux:?}: the program ran in another pane");
+        // A spec written for that pane, launched in another: refused, nothing run.
+        let (_, line) = launch(&pane);
+        let other = server
+            .call(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                &format!("{line}; sleep 30"),
+            ])
+            .trim()
+            .to_string();
+        assert_ne!(other, pane);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap().lines().count(),
+            1,
+            "{mux:?}: a spec ran in a pane it was not written for"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
