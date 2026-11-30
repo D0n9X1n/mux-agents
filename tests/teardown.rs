@@ -648,3 +648,37 @@ fn a_gone_core_whose_holders_remain_is_started_and_stopped_through_hc() {
     assert_eq!(root.release(), Verdict::Gone);
     assert!(!said(&w.log).contains(&"start".to_string()), "{:?}", said(&w.log));
 }
+
+// A start counts only for a core it started just now: hc reports an uptime under 10 s. A core that was already running
+// (an older uptime), or a reply without one, is never adopted as this fixture's own.
+#[test]
+fn a_start_is_ours_only_with_an_uptime_under_ten_seconds() {
+    let ok = serde_json::json!({"pid": 7, "uptime_ms": 120, "core": {"id": "c"}});
+    assert_eq!(teardown::parse_started(&ok), Ok(7));
+    for bad in [
+        serde_json::json!({"pid": 7, "uptime_ms": 10_000}),
+        serde_json::json!({"pid": 7}),
+        serde_json::json!({"uptime_ms": 5}),
+        serde_json::json!("started"),
+    ] {
+        assert!(teardown::parse_started(&bad).is_err(), "accepted {bad}");
+    }
+}
+
+// On Windows a holder's command line names its pipe, `<endpoint stem>.holder.<id>.sock`, not the folder: that counts
+// as holding it too. A pipe whose name only starts the same does not.
+#[test]
+fn a_holder_naming_the_endpoint_holds_the_root() {
+    let sp = Spellings {
+        roots: vec![PathBuf::from(p("/t/mxt-1"))],
+        endpoints: vec![PathBuf::from(r"\\.\pipe\mt-0a1b")],
+    };
+    let ours = r"\\.\pipe\mt-0a1b.holder.77.sock";
+    let theirs = r"\\.\pipe\mt-0a1bc.holder.77.sock";
+    let clean = vec![row(5, "herdr-core.exe", Some(&["herdr-core.exe", "hold", "--socket", theirs]))];
+    assert_eq!(reader(Ok(clean.clone()), Reach::Refused).settle(&sp), Ok(()));
+    let mut held = clean;
+    held.push(row(9, "herdr-core.exe", Some(&["herdr-core.exe", "hold", "--socket", ours])));
+    let why = reader(Ok(held), Reach::Refused).settle(&sp).expect_err("a holder of the pipe");
+    assert!(why.contains("pid 9"), "{why}");
+}

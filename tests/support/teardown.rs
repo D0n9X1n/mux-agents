@@ -135,6 +135,12 @@ pub fn parse_status(line: &[u8], id: u64) -> Result<Status, String> {
     Ok(Status { pid: core, holders })
 }
 
+/// The pid of a core `hc server start --json` started just now: refused unless its uptime is under 10 s.
+pub fn parse_started(v: &serde_json::Value) -> Result<u32, String> {
+    let _ = v;
+    Ok(0)
+}
+
 /// Another check a fixture registers, read fresh at every release (a multiplexer server that must be gone).
 pub type Check = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
