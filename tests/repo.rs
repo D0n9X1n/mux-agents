@@ -5003,7 +5003,11 @@ fn every_fixture_folder_is_named_by_the_one_tagged_maker() {
     rust_files(&root.join("tests"), &mut paths);
     let mut found = Vec::new();
     for p in paths {
-        let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let name = p
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         // This file's own samples are planted on purpose.
         if name == "tests/repo.rs" {
             continue;
@@ -5016,8 +5020,14 @@ fn every_fixture_folder_is_named_by_the_one_tagged_maker() {
     assert!(found.is_empty(), "{}", found.join("\n"));
     let made = "let d = std::env::temp_dir().join(mux_agent::util::fixture_name(\"mxb-\"));";
     let past = "let d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
-    assert_eq!((format_folders(made).len(), maker_folders(made).len()), (0, 1));
-    assert_eq!((format_folders(past).len(), maker_folders(past).len()), (1, 0));
+    assert_eq!(
+        (format_folders(made).len(), maker_folders(made).len()),
+        (0, 1)
+    );
+    assert_eq!(
+        (format_folders(past).len(), maker_folders(past).len()),
+        (1, 0)
+    );
 }
 
 // The leftover check scans every fixture folder: each prefix and each root a fixture in src/ or tests/ uses is on the

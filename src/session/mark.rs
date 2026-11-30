@@ -588,7 +588,7 @@ mod tests {
         let base = std::env::temp_dir();
         #[cfg(unix)]
         let base = base.canonicalize().unwrap();
-        let root = base.join(format!("mxm-{}", crate::util::hex_id().unwrap()));
+        let root = base.join(crate::util::fixture_name("mxm-"));
         // Made as the state root is: on Windows private to the user, SYSTEM and Administrators, so the spec written in
         // it inherits a private DACL (a folder under the temp folder may grant others more).
         #[cfg(windows)]
@@ -657,7 +657,7 @@ mod open_tests {
         let r = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("mxo-{}", crate::util::hex_id().unwrap()));
+            .join(crate::util::fixture_name("mxo-"));
         std::fs::create_dir_all(r.join("specs")).unwrap();
         Root(r)
     }
@@ -829,7 +829,7 @@ mod windows_open_tests {
 
     // Made as the state root is: private to the user, SYSTEM and Administrators, so a spec written in it inherits that.
     fn root() -> Root {
-        let r = std::env::temp_dir().join(format!("mxo-{}", crate::util::hex_id().unwrap()));
+        let r = std::env::temp_dir().join(crate::util::fixture_name("mxo-"));
         crate::state::private_windows::private_dirs(&[&r.join("specs")]).unwrap();
         Root(r)
     }

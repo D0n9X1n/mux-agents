@@ -20,7 +20,7 @@ fn root() -> PathBuf {
     } else {
         std::env::temp_dir()
     };
-    base.join(format!("mxl-{}", mux_agent::util::hex_id().unwrap()))
+    base.join(mux_agent::util::fixture_name("mxl-"))
 }
 
 type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;

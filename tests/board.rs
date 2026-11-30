@@ -113,11 +113,7 @@ impl Board {
         extra: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
         shell: Option<&str>,
     ) -> Board {
-        let dir = std::env::temp_dir().join(format!(
-            "mxb-{}-{}",
-            std::process::id(),
-            mux_agent::util::hex_id().unwrap()
-        ));
+        let dir = std::env::temp_dir().join(mux_agent::util::fixture_name("mxb-"));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -437,7 +433,7 @@ fn an_attach_killed_in_raw_mode_leaves_the_terminal_as_it_was() {
 // that reaches another hc first, is refused before the board starts, and that hc never runs.
 #[test]
 fn an_extra_path_that_reaches_another_hc_is_refused() {
-    let other = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    let other = std::env::temp_dir().join(mux_agent::util::fixture_name("mxh-"));
     std::fs::create_dir(&other).expect("a fresh folder of this test's own");
     let ran = other.join("ran");
     let hc = other.join("hc");

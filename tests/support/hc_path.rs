@@ -43,7 +43,7 @@ pub fn assert_private(path: &str, private: &Path) {
 #[test]
 fn an_hc_outside_the_private_folder_is_refused() {
     // A fresh folder of this test's own: made here (refused if it exists), so the removal below never takes another's.
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    let base = std::env::temp_dir().join(mux_agent::util::fixture_name("mxh-"));
     std::fs::create_dir(&base).expect("a fresh folder of this test's own");
     let (private, outside) = (base.join("private"), base.join("outside"));
     for d in [&private, &outside] {
@@ -64,13 +64,12 @@ fn an_hc_outside_the_private_folder_is_refused() {
     );
 }
 
-// A folder named as the refusal test once named its own (by this process's pid, which an earlier process may have
-// had) is not that test's: it is left as it was.
+// Another folder of the same prefix, there before the refusal test runs, is not that test's: it is left as it was.
 #[cfg(unix)]
 #[test]
 fn the_refusal_test_removes_only_the_folder_it_made() {
-    let theirs = std::env::temp_dir().join(format!("mxh-{}", std::process::id()));
-    std::fs::create_dir(&theirs).expect("a fresh folder named by this pid");
+    let theirs = std::env::temp_dir().join(mux_agent::util::fixture_name("mxh-"));
+    std::fs::create_dir(&theirs).expect("a fresh folder");
     std::fs::write(theirs.join("kept"), "").unwrap();
     an_hc_outside_the_private_folder_is_refused();
     let kept = theirs.join("kept").exists();
@@ -83,7 +82,7 @@ fn the_refusal_test_removes_only_the_folder_it_made() {
 #[cfg(unix)]
 #[test]
 fn a_relative_path_entry_does_not_count() {
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    let base = std::env::temp_dir().join(mux_agent::util::fixture_name("mxh-"));
     std::fs::create_dir(&base).expect("a fresh folder of this test's own");
     let (private, outside) = (base.join("private"), base.join("outside"));
     for d in [&private, &outside] {
@@ -120,7 +119,7 @@ fn a_relative_path_entry_does_not_count() {
 #[cfg(unix)]
 #[test]
 fn only_the_hc_the_board_runs_is_checked() {
-    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    let base = std::env::temp_dir().join(mux_agent::util::fixture_name("mxh-"));
     std::fs::create_dir(&base).expect("a fresh folder of this test's own");
     let (private, outside) = (base.join("private"), base.join("outside"));
     let exe = |d: &Path, name: &str| {

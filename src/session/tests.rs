@@ -3,7 +3,7 @@ use super::*;
 fn temp() -> PathBuf {
     // The real path: the state root is checked for links (macOS's temp folder is behind one).
     let base = std::env::temp_dir().canonicalize().unwrap();
-    let d = base.join(format!("mxs-{}", crate::util::hex_id().unwrap()));
+    let d = base.join(crate::util::fixture_name("mxs-"));
     std::fs::create_dir_all(&d).unwrap();
     // A state root is private, as the real one is made.
     #[cfg(unix)]

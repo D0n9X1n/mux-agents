@@ -17,7 +17,7 @@ mux-agents 是一个 Rust crate `mux-agent`，有两个二进制：`mux-agent`�
 | `scripts/release/` | `package.sh` 构建、校验并为二进制生成校验和；`gate.sh` 决定一个标签能否发布、`dist` 能否移动 |
 | `scripts/wiki/` | `publish.sh`，Publish wiki 工作流运行的发布器 |
 | `scripts/shell/` | `mux-agents.sh`（bash 和 zsh）与 `mux-agents.ps1`（PowerShell）：`cc` 和 `gg` 快捷命令 |
-| `scripts/dev/` | `tmux32.sh` 构建 tmux 3.2a，`hc.sh` 在 CI 中安装私有测试用的 herdr-core，`bench-list.sh` 为 `list` 计时，`leftovers.sh` 列出一次运行留下的测试夹具文件夹（先 `start`，再 `check <marker>`；`self-test` 在 CI 中运行） |
+| `scripts/dev/` | `tmux32.sh` 构建 tmux 3.2a，`hc.sh` 在 CI 中安装私有测试用的 herdr-core，`bench-list.sh` 为 `list` 计时，`leftovers.sh` 列出一次运行留下的测试夹具文件夹（先 `start`，再 `check <marker>`；`self-test` 在 CI 中运行）；设置 `MUX_AGENTS_GATE_ID` 时只看该 gate 的文件夹 |
 | `skills/mux-agents/SKILL.md` | 插件附带的技能 |
 | `hooks.json` | Copilot CLI 钩子：六条命令，每条都经 shim 运行一次 `report` |
 | `hooks/`, `types/` | Claude Code 的 `Agents` 面板及其状态契约 |
@@ -147,7 +147,7 @@ sh tests/serial_resume.sh serial live_windows --nocapture
 
 ```mermaid
 flowchart TD
-    test["live test"] --> dir["Dir::new: /tmp/mxit-pid-n with bin, home, work, tmp"]
+    test["live test"] --> dir["Dir::new: a new /tmp/mxit-hex with bin, home, work, tmp"]
     dir --> fake["bin/claude and bin/copilot: copies of fake-client"]
     dir --> core["PrivateCore: HC_SESSION, HC_SOCKET, private HOME and XDG"]
     core --> server["Server::start: mux -S dir/s new-session, cleared environment"]
@@ -159,12 +159,18 @@ flowchart TD
 
 ### 每个测试一个私有多路复用器
 
-- `Dir::new()` 创建一个短路径临时目录 `/tmp/mxit-<pid>-<n>`，权限为 `0700`，内含 `bin/`、`home/`、`home/.claude/sessions/`、`work/` 和 `tmp/`。丢弃它时会删除全部内容，除非核心停止失败。
+- `Dir::new()` 新建一个短路径临时目录 `/tmp/mxit-<hex>`，权限为 `0700`（名称已存在时拒绝，从不沿用），内含 `bin/`、`home/`、`home/.claude/sessions/`、`work/` 和 `tmp/`。丢弃它时会删除全部内容，除非核心停止失败。
 - `Server::start(mux, &dir)` 在清空的环境中运行 `<mux> -S <dir>/s -f /dev/null new-session -d -x 200 -y 50 -c <dir>/work sh`，之后的每次调用都是 `<mux> -S <socket> -N …`。调用方自己会话中的 `TMUX`、`RMUX`、`MUX_AGENTS_STATE` 或客户端变量都不会到达窗格。
 - `Mux::ALL` 是 `PATH` 上的 `tmux`、`$MUX_AGENTS_TMUX32`（tmux 3.2a）和 `PATH` 上的 `rmux`。未安装的多路复用器会附一条消息被跳过，除非 `MUX_AGENTS_LIVE_REQUIRE` 指名了它。
 - 丢弃服务器时，先快照其后代进程，写入 `<dir>/quit`，杀掉服务器，等待它和每个后代退出（5 秒后 SIGKILL），删除套接字，再删除键名指向此服务器的锁文件。只有当 pid 仍具有 `start` 时读到的启动时间才被信任，因此被复用的 pid 永远不会收到信号。
 - 在 Windows 上，`tests/live_windows.rs` 为每个测试启动一个私有 rmux 服务器（`rmux -L <name>`），其根窗格是 `cmd.exe`，`PATH` 上的 `claude.exe` 是假客户端，并像终端那样驱动侧边栏的点击和按键。
 
+
+### 夹具文件夹名称
+
+- 每个测试夹具文件夹都由同一个生成函数 `mux_agent::util::fixture_name(prefix)` 命名：`<prefix><12 位十六进制>`；当 `MUX_AGENTS_GATE_ID` 为某个 gate 的 pid（全为数字）时，名称为 `<prefix>g<id>-<12 位十六进制>`。绕过它命名的文件夹会让仓库钉住检查失败（`every_fixture_folder_is_named_by_the_one_tagged_maker`）。
+- 设置该变量时，`leftovers.sh check` 只匹配 `<prefix>g<id>-*`，因此另一次运行同时创建的文件夹从不算作本 gate 的遗留。未设置时，所有夹具文件夹都计入。
+- `find` 扫描期间被另一次运行删除的条目不算扫描失败：每一行错误都必须以 BSD 或 GNU 的措辞指名扫描位置下一个已不存在的路径。其他任何错误，包括无法读取的位置，仍然返回退出码 2。
 ### 每个夹具一个私有 herdr-core
 
 - `PrivateCore` 清空环境，只保留列出的账户和运行时变量，并把 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`XDG_STATE_HOME`、`XDG_CONFIG_HOME`、`XDG_RUNTIME_DIR` 和 `TMPDIR` 指向夹具目录内部。

@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -174,14 +173,10 @@ impl Live {
             eprintln!("skipped: no rmux on PATH");
             return None;
         }
-        static N: AtomicU32 = AtomicU32::new(0);
-        let socket = format!(
-            "mxit-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        );
+        // The folder and the server's private `-L` name: one fresh name from the one maker, made new.
+        let socket = mux_agent::util::fixture_name("mxit-");
         let dir = std::env::temp_dir().join(&socket);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
         for sub in ["bin", "state"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }

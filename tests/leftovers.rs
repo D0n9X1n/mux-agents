@@ -58,9 +58,12 @@ impl Scratch {
     /// A fake `find` that reports `line` on stderr and exits 1 for the scan of the place; every other scan is real.
     fn fake_find(&self, line: &str) {
         let real = String::from_utf8(
-            bounded::output(Command::new("sh").args(["-c", "command -v find"]), bounded::LIMIT)
-                .unwrap()
-                .stdout,
+            bounded::output(
+                Command::new("sh").args(["-c", "command -v find"]),
+                bounded::LIMIT,
+            )
+            .unwrap()
+            .stdout,
         )
         .unwrap();
         let exe = self.0.join("bin/find");
@@ -115,8 +118,14 @@ fn a_gate_sees_only_its_own_folders_and_no_gate_sees_all() {
     let (code, out, err) = s.run(&["check", &m], Some(&ours));
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains(&own.display().to_string()), "{out}");
-    assert!(!out.contains(&other.display().to_string()), "another gate's folder: {out}");
-    assert!(!out.contains(&plain.display().to_string()), "an untagged folder: {out}");
+    assert!(
+        !out.contains(&other.display().to_string()),
+        "another gate's folder: {out}"
+    );
+    assert!(
+        !out.contains(&plain.display().to_string()),
+        "an untagged folder: {out}"
+    );
     let m = s.marker(None);
     std::fs::remove_dir(&own).unwrap();
     std::fs::remove_dir(&other).unwrap();
@@ -143,10 +152,22 @@ fn a_vanished_entry_is_no_failed_scan_but_a_real_failure_is() {
     let gone = place.join(named("mxit-", &ours));
     let there = plant(&place, &named("mxc-", &ours));
     for (line, want) in [
-        (format!("find: {}: No such file or directory", gone.display()), 0),
-        (format!("find: '{}': No such file or directory", gone.display()), 0),
-        (format!("find: '{}': No such file or directory", there.display()), 2),
-        (format!("find: {}: No such file or directory", place.display()), 2),
+        (
+            format!("find: {}: No such file or directory", gone.display()),
+            0,
+        ),
+        (
+            format!("find: '{}': No such file or directory", gone.display()),
+            0,
+        ),
+        (
+            format!("find: '{}': No such file or directory", there.display()),
+            2,
+        ),
+        (
+            format!("find: {}: No such file or directory", place.display()),
+            2,
+        ),
         (format!("find: '{}': Permission denied", gone.display()), 2),
     ] {
         s.fake_find(&line);

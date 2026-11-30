@@ -54,8 +54,10 @@ pub fn fixture_name(prefix: &str) -> String {
 
 /// `fixture_name` for a given gate id and hex: tagged only by an id that is all digits.
 pub fn fixture_name_for(prefix: &str, gate: Option<&str>, hex: &str) -> String {
-    let _ = gate;
-    format!("{prefix}{hex}")
+    match gate.filter(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())) {
+        Some(gate) => format!("{prefix}g{gate}-{hex}"),
+        None => format!("{prefix}{hex}"),
+    }
 }
 
 /// 12 lowercase hex characters: an agent id, like the old `NewGuid().ToString('N').Substring(0, 12)`.
@@ -212,9 +214,16 @@ mod tests {
     #[test]
     fn a_fixture_name_carries_the_gate_id_only_when_it_is_one() {
         assert_eq!(fixture_name_for("mxt-", None, "0a1b"), "mxt-0a1b");
-        assert_eq!(fixture_name_for("mxt-", Some("4242"), "0a1b"), "mxt-g4242-0a1b");
+        assert_eq!(
+            fixture_name_for("mxt-", Some("4242"), "0a1b"),
+            "mxt-g4242-0a1b"
+        );
         for bad in ["", "x1", "12 3", "-1"] {
-            assert_eq!(fixture_name_for("mxt-", Some(bad), "0a1b"), "mxt-0a1b", "{bad:?}");
+            assert_eq!(
+                fixture_name_for("mxt-", Some(bad), "0a1b"),
+                "mxt-0a1b",
+                "{bad:?}"
+            );
         }
     }
 
