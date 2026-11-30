@@ -6138,3 +6138,66 @@ fn the_release_lock_root_reads_no_variable() {
     let src = repo_file("src/state/lock.rs");
     assert_eq!(release_lock_root_findings(&src), Vec::<String>::new());
 }
+
+/// The one function in tests/ that may name the account's real lock root: the pin that only READS it, to see that a
+/// test run's lock never appears there.
+const REAL_LOCK_ROOT_READER: (&str, &str) = ("tests/private_env.rs", "real_lock_root");
+
+/// In Rust `src` (file `file`): each function that calls `getpwuid` (either form) or builds the real lock root's
+/// `.local/state/mux-agents` from a home, as `file: fn <name>: <what>`, except `REAL_LOCK_ROOT_READER`. Comments are
+/// not code.
+fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let mut found = Vec::new();
+    for (name, open, close) in fn_bodies(&code) {
+        if (file, name.as_str()) == REAL_LOCK_ROOT_READER {
+            continue;
+        }
+        if code[open..close].contains("getpwuid") {
+            found.push(format!("{file}: fn {name}: calls getpwuid"));
+        }
+        if kept[open..close].contains("mux-agents/locks")
+            || kept[open..close].contains(".local/state/mux-agents")
+        {
+            found.push(format!("{file}: fn {name}: names the real lock root"));
+        }
+    }
+    found
+}
+
+#[test]
+fn no_test_names_the_real_lock_root_but_its_one_reader() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let (mut findings, mut reader) = (Vec::new(), 0);
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // This file's own samples are planted on purpose.
+        if file == "tests/repo.rs" {
+            continue;
+        }
+        let src = repo_file(&file);
+        if file == REAL_LOCK_ROOT_READER.0 {
+            reader += fn_bodies(&mask(&src))
+                .iter()
+                .filter(|f| f.0 == REAL_LOCK_ROOT_READER.1)
+                .count();
+        }
+        findings.extend(real_lock_root_findings(&file, &src));
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    assert_eq!(
+        reader, 1,
+        "the one reader {REAL_LOCK_ROOT_READER:?} is gone or doubled"
+    );
+    // The finder sees both forms, in code only.
+    let sample = "fn a() {\n    libc::getpwuid_r(uid);\n}\nfn b() {\n    home.join(\".local/state/mux-agents/locks\")\n}\n\
+        fn c() {\n    // getpwuid and .local/state/mux-agents/locks in a comment\n}\n";
+    assert_eq!(real_lock_root_findings("tests/x.rs", sample).len(), 2);
+}
