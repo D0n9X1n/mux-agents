@@ -34,6 +34,11 @@ pub trait Host {
     fn terminals(&mut self) -> Option<Vec<Value>>;
     /// The events since the last call (each an `event` notification's params), without waiting past `wait_ms`.
     fn events(&mut self, wait_ms: u64) -> Option<Vec<Value>>;
+    /// A fresh snapshot of the terminals when the subscription was opened again since the last call (it replaces
+    /// every fact the keeper holds); None otherwise.
+    fn snapshot(&mut self) -> Option<Vec<Value>> {
+        None
+    }
     /// Under the goals lock: re-reads the record and calls `f` with it; `f` says whether to send. Then sends
     /// `request` when `f` agreed, and answers hc's reply.
     fn send_checked(
@@ -59,6 +64,8 @@ pub struct Driver {
     request_id: u64,
     down_since: Option<u64>,
     retry_at: BTreeMap<String, u64>,
+    /// Events read while waiting between passes, for the next pass.
+    pending: Vec<Value>,
 }
 
 impl Driver {
@@ -70,6 +77,7 @@ impl Driver {
             request_id: 0,
             down_since: None,
             retry_at: BTreeMap::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -106,16 +114,19 @@ impl Driver {
         let Some(view) = view else {
             return Next::Run;
         };
-        // Facts: a fresh list each pass after any reconnect or gap, then the events in between.
-        if self.keeper.facts.is_empty()
+        // Facts: a fresh snapshot after a resubscribe (or a first list), then the events in between, in order: those
+        // read while waiting, then any since.
+        if let Some(list) = host.snapshot() {
+            self.keeper.snapshot(&list);
+        } else if self.keeper.facts.is_empty()
             && let Some(list) = host.terminals()
         {
             self.keeper.snapshot(&list);
         }
-        if let Some(events) = host.events(0) {
-            for e in &events {
-                self.keeper.event(e);
-            }
+        let mut events = std::mem::take(&mut self.pending);
+        events.extend(host.events(0).unwrap_or_default());
+        for e in &events {
+            self.keeper.event(e, now);
         }
         let due = self.keeper.due(
             &view.goals,
@@ -186,7 +197,9 @@ impl Driver {
             if let Next::End(why) = self.pass(host) {
                 return why;
             }
-            host.events(PASS_MS);
+            // What arrives while waiting is kept for the next pass, never dropped.
+            let waited = host.events(PASS_MS).unwrap_or_default();
+            self.pending.extend(waited);
         }
     }
 }
@@ -213,6 +226,11 @@ mod tests {
         sent: Vec<Value>,
         /// The record as `send_checked` re-reads it (None: the same as `view`).
         under_lock: Option<View>,
+        /// Events that arrive while the loop waits between passes (`events` with a wait).
+        waited: Vec<Value>,
+        /// After a send is received, the goals are cleared from the record (so `run` ends).
+        clear_after_send: bool,
+        waits: u32,
     }
 
     impl Script {
@@ -231,6 +249,9 @@ mod tests {
                 replies: vec![],
                 sent: vec![],
                 under_lock: None,
+                waited: vec![],
+                clear_after_send: false,
+                waits: 0,
             }
         }
     }
@@ -248,7 +269,18 @@ mod tests {
         fn terminals(&mut self) -> Option<Vec<Value>> {
             Some(self.terminals.clone())
         }
-        fn events(&mut self, _wait_ms: u64) -> Option<Vec<Value>> {
+        fn events(&mut self, wait_ms: u64) -> Option<Vec<Value>> {
+            if wait_ms > 0 {
+                self.now += wait_ms;
+                self.waits += 1;
+                // A bound for `run` in a test: after 20 waits the core stops answering, so the keeper ends by its
+                // grace instead of hanging the test.
+                if self.waits > 20 {
+                    self.hello = None;
+                    self.now += GRACE;
+                }
+                return Some(std::mem::take(&mut self.waited));
+            }
             Some(std::mem::take(&mut self.events))
         }
         fn send_checked(
@@ -270,6 +302,9 @@ mod tests {
         fn received(&mut self, address: &str, got: Received) {
             if let Some(v) = &mut self.view {
                 v.received.insert(address.into(), got);
+                if self.clear_after_send {
+                    v.goals = Goals::new(CORE);
+                }
             }
         }
         fn nudged(&mut self, address: &str, period: Period) {
@@ -283,6 +318,47 @@ mod tests {
         let mut g = Goals::new(CORE);
         g.set(Some("t1"), text, 1).unwrap();
         g
+    }
+
+    // The events read while the loop waits between passes are kept: a client that starts during the wait (its
+    // `created` and `foreground` events) gets its goal on the next pass.
+    #[test]
+    fn events_read_while_waiting_are_kept() {
+        let mut host = Script::new(with_goal("ship it"));
+        host.terminals = vec![];
+        host.waited = vec![
+            json!({"seq": 2, "terminal": "t1", "type": "created", "data": {"address": "t1", "state": "live",
+                "labels": {"mux.managed": "1"}, "foreground": {"name": "claude"}}}),
+        ];
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        // Ends once the goal is received and then cleared from the record.
+        host.clear_after_send = true;
+        let why = d.run(&mut host);
+        assert_eq!(why, "no goals remain");
+        assert_eq!(host.sent.len(), 2, "{:?}", host.sent);
+        assert_eq!(host.sent[0]["params"]["text"], "/goal ship it");
+    }
+
+    // A status event as hc sends it (measured, hc 0.1.22): `data.status.state`, no time of its own; the keeper takes
+    // the time it read it as the idle period's start.
+    #[test]
+    fn a_status_event_as_hc_sends_it_starts_an_idle_period() {
+        let mut host = Script::new(with_goal("ship it"));
+        let mut d = Driver::new(CORE, 1_000);
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 1, "delivered");
+        host.events = vec![json!({"seq": 3, "terminal": "t1", "type": "status",
+            "data": {"records": {}, "reported": true, "status": {"app": "claude", "state": "idle"}}})];
+        host.now += 10;
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 1, "idle only just now");
+        host.now += 1_000;
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 2, "one nudge after the idle time");
+        assert_eq!(host.sent[1]["params"]["if"], "idle");
+        host.now += 5_000;
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 2, "one per idle period");
     }
 
     #[test]

@@ -96,8 +96,9 @@ impl Keeper {
             .collect();
     }
 
-    /// Takes one event's params (`{terminal, type, data}`).
-    pub fn event(&mut self, params: &Value) {
+    /// Takes one event's params (`{terminal, type, data}`), read at `now_ms`. A status event as hc sends it (measured,
+    /// hc 0.1.22) is `data.status.state` with no time of its own: a change of state starts its period at `now_ms`.
+    pub fn event(&mut self, params: &Value, now_ms: u64) {
         let Some(address) = params["terminal"].as_str() else {
             return;
         };
@@ -115,8 +116,15 @@ impl Keeper {
             }
             Some("status") => {
                 if let Some(f) = self.facts.get_mut(address) {
-                    f.status = data["state"].as_str().map(String::from);
-                    f.status_ms = data["status_ms"].as_u64().unwrap_or(f.status_ms);
+                    let state = data["status"]["state"]
+                        .as_str()
+                        .or(data["state"].as_str())
+                        .map(String::from);
+                    // The same state again (a record or title changed) keeps its period.
+                    if state != f.status {
+                        f.status = state;
+                        f.status_ms = data["status_ms"].as_u64().unwrap_or(now_ms);
+                    }
                 }
             }
             Some("turn") => {
@@ -369,8 +377,11 @@ mod tests {
             ["t1"]
         );
         // A member started later gets it too.
-        k.event(&json!({"terminal": "t3", "type": "created",
-                        "data": terminal("t3", "claude", member_labels("w3", "1"))}));
+        k.event(
+            &json!({"terminal": "t3", "type": "created",
+                        "data": terminal("t3", "claude", member_labels("w3", "1"))}),
+            0,
+        );
         let due = k.due(&g, &none(), &none(), &none(), 0, nudge::IDLE_MS);
         assert!(due.iter().any(|s| s.terminal == "t3"));
     }
@@ -382,7 +393,10 @@ mod tests {
             terminal("t1", "claude", member_labels("w1", "1")),
             terminal("t5", "claude", member_labels("w1", "2")),
         ]);
-        k.event(&json!({"terminal": "t1", "type": "finished", "data": {}}));
+        k.event(
+            &json!({"terminal": "t1", "type": "finished", "data": {}}),
+            0,
+        );
         let mut members = BTreeMap::new();
         members.insert("t1".to_string(), ("k:$3".into(), "w1".into(), "2".into()));
         let due = k.due(
@@ -407,7 +421,10 @@ mod tests {
             terminal("t1", "claude", kept),
             terminal("t2", "claude", member_labels("w2", "1")),
         ]);
-        k.event(&json!({"terminal": "t2", "type": "finished", "data": {}}));
+        k.event(
+            &json!({"terminal": "t2", "type": "finished", "data": {}}),
+            0,
+        );
         assert!(
             k.due(
                 &goals(&[("t1", "a"), ("t2", "b")], None),
@@ -442,7 +459,7 @@ mod tests {
     fn one_nudge_per_idle_period_after_the_goal_was_received() {
         let mut k = Keeper::default();
         k.snapshot(&[terminal("t1", "claude", member_labels("w1", "1"))]);
-        k.event(&json!({"terminal": "t1", "type": "status", "data": {"state": "idle", "status_ms": 1000}}));
+        k.event(&json!({"terminal": "t1", "type": "status", "data": {"state": "idle", "status_ms": 1000}}), 0);
         let mut received = BTreeMap::new();
         received.insert(
             "t1".to_string(),
@@ -465,7 +482,7 @@ mod tests {
                 .is_empty()
         );
         // Blocked: never.
-        k.event(&json!({"terminal": "t1", "type": "status", "data": {"state": "blocked", "status_ms": 9000}}));
+        k.event(&json!({"terminal": "t1", "type": "status", "data": {"state": "blocked", "status_ms": 9000}}), 0);
         assert!(
             k.due(
                 &g,
@@ -483,13 +500,20 @@ mod tests {
     fn events_keep_the_facts() {
         let mut k = Keeper::default();
         k.snapshot(&[terminal("t1", "zsh", member_labels("w1", "1"))]);
-        k.event(&json!({"terminal": "t1", "type": "foreground", "data": {"name": "claude"}}));
-        k.event(&json!({"terminal": "t1", "type": "turn", "data": {"turn": 7}}));
+        k.event(
+            &json!({"terminal": "t1", "type": "foreground", "data": {"name": "claude"}}),
+            0,
+        );
+        k.event(
+            &json!({"terminal": "t1", "type": "turn", "data": {"turn": 7}}),
+            0,
+        );
         let f = &k.facts["t1"];
         assert_eq!(f.term.client, Some(Client::Claude));
         assert_eq!(f.turn, 7);
         k.event(
             &json!({"terminal": "t1", "type": "labels", "data": {"labels": {"mux.kept": "k:$3"}}}),
+            0,
         );
         assert!(
             k.facts["t1"]
