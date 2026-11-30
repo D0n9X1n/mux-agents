@@ -349,8 +349,13 @@ impl Handle {
     pub fn path(&self) -> PathBuf {
         lock(&self.0).path.clone()
     }
+    /// Registers a core by its endpoint; a later link for the same endpoint replaces the earlier one, so each core
+    /// is asked once per release, by the newest link that speaks for it.
     pub fn core(&self, link: Arc<dyn CoreLink>) {
-        lock(&self.0).cores.push(link);
+        let mut inner = lock(&self.0);
+        let at = link.endpoint();
+        inner.cores.retain(|c| c.endpoint() != at);
+        inner.cores.push(link);
     }
     /// An endpoint that must refuse a connect before the root goes (a multiplexer server's socket).
     pub fn endpoint(&self, path: PathBuf) {
