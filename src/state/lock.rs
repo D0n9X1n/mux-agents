@@ -1288,7 +1288,43 @@ mod admission_tests {
             ctx.env = env;
             let e = root_of(&ctx).unwrap_err();
             assert_eq!((e.code, e.check), (1, "state"));
+            // Every lock refuses before its action, and nothing is written: not the relative folder, not the named one.
+            let ran = std::cell::Cell::new(false);
+            let run = || {
+                ran.set(true);
+                Ok(())
+            };
+            assert_eq!(admission(&ctx, "k", run).unwrap_err().check, "state");
+            #[cfg(unix)]
+            {
+                assert_eq!(with_lock(&ctx, "k", run).unwrap_err().check, "state");
+                assert_eq!(try_with_lock(&ctx, "k", run).unwrap_err().check, "state");
+            }
+            assert!(!ran.get());
+            assert!(!Path::new("relative").exists());
+            assert!(!named.exists());
         }
+    }
+
+    // Why a test names its lock root by its real path: a root reached through a link (macOS /tmp is one) is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_lock_root_through_a_link_is_refused() {
+        let tmp = TempDir::new();
+        std::fs::create_dir(tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let mut ctx = Fakes::default().ctx();
+        let through = tmp.path().join("link").join("locks");
+        ctx.env = Env::from_pairs([(TEST_LOCKS, through.to_str().unwrap())]);
+        let e = with_lock(&ctx, "k", || Ok(())).unwrap_err();
+        assert_eq!(
+            (e.code, e.check, e.message.as_str()),
+            (1, "state", "the state folder path has a link")
+        );
+        let real = tmp.path().join("real").join("locks");
+        ctx.env = Env::from_pairs([(TEST_LOCKS, real.to_str().unwrap())]);
+        assert_eq!(with_lock(&ctx, "k", || Ok(4)), Ok(4));
+        assert!(lock_path(&real, "k").is_file());
     }
 
     #[test]
