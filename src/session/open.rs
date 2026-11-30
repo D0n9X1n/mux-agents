@@ -625,7 +625,7 @@ mod tests {
                 "eng",
                 "sw-0123abcd",
                 &abs("/w"),
-                &abs("/s#1"),
+                &abs("/s#x"),
                 &inert(),
                 NONCE
             ),
