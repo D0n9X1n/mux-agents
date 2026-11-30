@@ -220,6 +220,11 @@ jobs:
       - name: Session registry on the real process table
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_session -- --nocapture
+      # The goal keeper on private cores: delivery once and in order, a session goal, one nudge per idle period, and
+      # a stopped core left stopped.
+      - name: Goal keeper on private cores
+        shell: bash
+        run: cargo test --features live,test-panic --locked --test live_goals -- --nocapture
       # A multiplexer the run cannot find fails the suite instead of skipping its tests; the preflight prints
       # each one's version and binary.
       - name: Live preflight
