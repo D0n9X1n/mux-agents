@@ -1074,47 +1074,64 @@ mod tests {
         }
     }
 
-    // Every value the create would refuse is refused before any core starts, anything is registered or the
-    // multiplexer is called: a state root tmux would read as a format, a separator or a control byte, a relative
-    // one, and a program path outside the launch allowlist. Before, each refused in the create, after the core started.
-    #[test]
-    fn a_state_root_or_program_that_cannot_reach_the_multiplexer_refuses_first() {
-        for (root, exe) in [
-            (Some("st#x"), EXE),
-            (Some("st;x"), EXE),
-            (Some("st\u{1}x"), EXE),
-            (None, "/x/mux(agent)"),
-        ] {
-            let mut w = world();
-            if let Some(rel) = root {
-                w.ctx.state_root = w.at(rel);
-                crate::testing::private_tree(w._dir.path(), &w.ctx.state_root);
-            }
-            let host = Fake::default();
-            made(&host);
-            let why = open_with(&w.ctx, &host, None, &w.at("x/app"), false, exe).unwrap_err();
-            assert_ne!(why.check, "", "{root:?} {exe}: {why:?}");
-            assert!(
-                host.started.borrow().is_empty(),
-                "{root:?} {exe}: a core started"
-            );
-            assert!(
-                host.calls.borrow().is_empty(),
-                "{root:?} {exe}: the multiplexer was called"
-            );
-            assert!(
-                crate::session::list(&w.ctx.state_root)
-                    .unwrap_or_default()
-                    .is_empty(),
-                "{root:?} {exe}: registered"
-            );
-        }
-        let mut w = world();
-        w.ctx.state_root = PathBuf::from("relative/state");
+    /// `open` of a new folder with `w`'s state root and program `exe`: refused, with no core started, no multiplexer
+    /// call and nothing registered (each value the create passes to the multiplexer is checked before any core starts).
+    fn refused_before_any_core(w: &World, exe: &str) {
         let host = Fake::default();
         made(&host);
-        assert!(open_with(&w.ctx, &host, None, &w.at("x/app"), false, EXE).is_err());
-        assert!(host.started.borrow().is_empty() && host.calls.borrow().is_empty());
+        let got = open_with(&w.ctx, &host, None, &w.at("x/app"), false, exe);
+        assert!(host.started.borrow().is_empty(), "a core started: {got:?}");
+        assert!(
+            host.calls.borrow().is_empty(),
+            "the multiplexer was called: {got:?}"
+        );
+        assert!(
+            crate::session::list(&w.ctx.state_root)
+                .unwrap_or_default()
+                .is_empty(),
+            "registered: {got:?}"
+        );
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    /// A world whose state root is `rel` inside its temp folder, made private.
+    fn world_rooted(rel: &str) -> World {
+        let mut w = world();
+        w.ctx.state_root = w.at(rel);
+        crate::testing::private_tree(w._dir.path(), &w.ctx.state_root);
+        w
+    }
+
+    // A state root with '#' (a tmux format in its `-e` value) refuses before any core starts.
+    #[test]
+    fn a_state_root_with_a_hash_refuses_before_any_core_starts() {
+        refused_before_any_core(&world_rooted("st#x"), EXE);
+    }
+
+    // A state root with ';' (a command separator) refuses before any core starts.
+    #[test]
+    fn a_state_root_with_a_semicolon_refuses_before_any_core_starts() {
+        refused_before_any_core(&world_rooted("st;x"), EXE);
+    }
+
+    // A state root with a control byte (U+0001, SOH) refuses before any core starts.
+    #[test]
+    fn a_state_root_with_a_control_byte_refuses_before_any_core_starts() {
+        refused_before_any_core(&world_rooted("st\u{1}x"), EXE);
+    }
+
+    // A program path outside the launch allowlist (parentheses) refuses before any core starts.
+    #[test]
+    fn a_program_outside_the_launch_allowlist_refuses_before_any_core_starts() {
+        refused_before_any_core(&world(), "/x/mux(agent)");
+    }
+
+    // A relative state root refuses before any core starts.
+    #[test]
+    fn a_relative_state_root_refuses_before_any_core_starts() {
+        let mut w = world();
+        w.ctx.state_root = PathBuf::from("relative/state");
+        refused_before_any_core(&w, EXE);
     }
 
     // Item 5: the core is checked before the multiplexer is touched: the binary's version gate (`ready`) and every
