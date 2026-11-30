@@ -747,3 +747,21 @@ fn reach_refuses_a_path_where_no_socket_can_listen() {
     assert_eq!(teardown::reach(&root.join("live.sock")), Reach::Refused);
     assert_eq!(root.release(), Verdict::Gone);
 }
+
+// One endpoint has one link: a second link registered for the same endpoint replaces the first, so a core is asked
+// once per release, by the newest link that speaks for it.
+#[test]
+fn a_second_link_for_an_endpoint_replaces_the_first() {
+    let w = World::new();
+    let root = w.root();
+    let first = FakeCore::new(&w.log, vec![status(7)]);
+    let second = FakeCore::new(&w.log, vec![status(7)]);
+    second.stop_fails.store(true, Ordering::SeqCst);
+    root.handle().core(first);
+    root.handle().core(second.clone());
+    let why = kept(&root.release());
+    assert!(why.contains("pid 7"), "{why}");
+    assert_eq!(said(&w.log).iter().filter(|l| *l == "stop").count(), 1, "{:?}", said(&w.log));
+    second.stop_fails.store(false, Ordering::SeqCst);
+    assert_eq!(root.release(), Verdict::Gone);
+}
