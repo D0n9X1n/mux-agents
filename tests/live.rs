@@ -262,6 +262,85 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// Spec B decision 3: the single retry respawns only a pane that shows the board's own launch and token and has no
+// process. A dead pane of the board's is respawned; a second marked job that took the pane during the delay (the same
+// launch and token, running) is left running; so is a dead pane showing another launch.
+#[cfg(unix)]
+#[test]
+fn the_retry_respawns_only_the_boards_own_dead_pane() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        // The board's program: exits at once the first time (a failed start), then stays.
+        let agent = dir.join("bin").join("agent");
+        let once = dir.join("once");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{o}' ]; then : > '{o}'; exit 3; fi\nexec sleep 60\n",
+                o = once.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let launched = quote::command(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        let other = quote::command(&["/bin/sh", "-c", "exit 4"], false).unwrap();
+        server.call(&["set-option", "-g", "remain-on-exit", "on"]);
+        let new_pane = |command: &str| -> String {
+            let pane = server
+                .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", command])
+                .trim()
+                .to_string();
+            server.call(&["set-option", "-p", "-t", &pane, "@swarm-nonce", &nonce]);
+            pane
+        };
+        let dead = |pane: &str| {
+            server
+                .call(&["display-message", "-p", "-t", pane, "#{pane_dead}"])
+                .trim()
+                == "1"
+        };
+        let retry = |pane: &str, launch: &str| {
+            let args = panes::retry(pane, launch, &nonce).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        // The board's pane, dead after a failed start: the retry brings it back.
+        let ours = new_pane(&launched);
+        server.wait("the failed start", || dead(&ours).then_some(()));
+        std::thread::sleep(std::time::Duration::from_millis(panes::RETRY_MS));
+        retry(&ours, &launched);
+        server.wait("the retried start", || (!dead(&ours)).then_some(()));
+        let pid = server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]);
+        // Running now (as a second marked job that took the pane would be): another retry leaves it as it is.
+        retry(&ours, &launched);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!dead(&ours), "{mux:?}");
+        assert_eq!(
+            server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]),
+            pid,
+            "{mux:?}: a running pane was respawned"
+        );
+        // Dead, but showing another launch: left dead.
+        let theirs = new_pane(&other);
+        server.wait("the other pane's end", || dead(&theirs).then_some(()));
+        retry(&theirs, &launched);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            dead(&theirs),
+            "{mux:?}: a pane of another launch was respawned"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]

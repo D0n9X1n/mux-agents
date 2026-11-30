@@ -22,6 +22,27 @@ pub fn refresh(pane: &str, launched: &str, nonce: &str, next: &str) -> Option<Ve
     ])
 }
 
+/// How long after a refresh the one retry waits (macOS tmux can fail a respawn's fork: `Device not configured`).
+pub const RETRY_MS: u64 = 300;
+
+/// The single retry of a refresh to `launched`: `respawn-pane -k` with the same launch again, only while the pane
+/// shows the board's own launch string and token and has no process (`#{pane_dead}`, which tmux and rmux both set;
+/// their `#{pane_pid}` differs). A pane running anything, the board's program included, is left alone.
+pub fn retry(pane: &str, launched: &str, nonce: &str) -> Option<Vec<String>> {
+    if !pane_id(pane) {
+        return None;
+    }
+    let guard = quote::guard(launched, nonce)?;
+    Some(vec![
+        "if-shell".into(),
+        "-F".into(),
+        "-t".into(),
+        pane.into(),
+        format!("#{{&&:{guard},#{{pane_dead}}}}"),
+        format!("respawn-pane -k -t {pane} {}", quoted_command(launched)?),
+    ])
+}
+
 /// `kill-pane` of `pane`, only while it is the board's pane launched as `launched` with `nonce`.
 pub fn kill(pane: &str, launched: &str, nonce: &str) -> Option<Vec<String>> {
     let guard = quote::guard(launched, nonce)?;
@@ -86,6 +107,25 @@ mod tests {
             ]
         );
         assert_eq!(refresh("%3", &launched, "swn-bad", &next), None);
+    }
+
+    #[test]
+    fn the_retry_needs_the_guard_and_a_pane_with_no_process() {
+        let n = nonce();
+        let launched = quote::command(&["/x/agent", "mark", &n], false).unwrap();
+        let guard = quote::guard(&launched, &n).unwrap();
+        assert_eq!(
+            retry("%5", &launched, &n).unwrap(),
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                "%5",
+                &format!("#{{&&:{guard},#{{pane_dead}}}}"),
+                &format!("respawn-pane -k -t %5 '{launched}'")
+            ]
+        );
+        assert_eq!(retry("t:0", &launched, &n), None);
     }
 
     #[test]
