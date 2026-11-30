@@ -40,8 +40,8 @@ fn standby_bound() -> std::time::Duration {
 /// absolute folder), with `MUX_AGENTS_STATE` the opener's state root (so `mark` in its panes reads the spec `open`
 /// wrote, whatever root the server's own environment names), its first pane the inert `standby` launch, in one sequence with the mark (`@swarm-session
 /// <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token (`@swarm-nonce`);
-/// `-P -F '#{pane_id}'` prints the first pane's id alone. None when the name, the core, the folder or the token is not
-/// one.
+/// `-P -F '#{pane_id}'` prints the first pane's id alone. Refused, with why, when the name, the core, the folder or the
+/// token is not one, or the folder or the state root fails `quote::mux_value`.
 pub fn create_first(
     name: &str,
     core: &str,
@@ -49,15 +49,19 @@ pub fn create_first(
     state_root: &str,
     standby: &Launch,
     nonce: &str,
-) -> Option<Vec<OsString>> {
+) -> Result<Vec<OsString>, &'static str> {
+    use crate::session::quote::mux_value;
     if crate::session::check_name(name).is_err()
         || !crate::session::is_core_name(core)
         || !crate::session::quote::is_nonce(nonce)
         || !crate::session::is_folder(std::path::Path::new(folder))
         || !crate::session::is_folder(std::path::Path::new(state_root))
     {
-        return None;
+        return Err("the session cannot be made from these values");
     }
+    // The free values reach tmux, which reads `-c` and `-e` values as formats: each passes the one value check.
+    let folder = mux_value(folder)?;
+    let state_root = mux_value(state_root)?;
     let target = format!("={name}:");
     let env = format!("HC_SESSION={core}");
     let state = format!("MUX_AGENTS_STATE={state_root}");
@@ -103,7 +107,7 @@ pub fn create_first(
         "@swarm-nonce",
         nonce,
     ];
-    Some(args.iter().map(OsString::from).collect())
+    Ok(args.iter().map(OsString::from).collect())
 }
 
 /// The first pane's id from `create_first`'s output: one line holding `%` and digits, or None.
@@ -581,7 +585,7 @@ mod tests {
                 &inert(),
                 "swn-x"
             )
-            .is_none()
+            .is_err()
         );
         assert!(
             create_first(
@@ -592,11 +596,42 @@ mod tests {
                 &inert(),
                 NONCE
             )
-            .is_none()
+            .is_err()
         );
-        assert!(create_first("eng", "sw-1", &abs("/w"), &abs("/s"), &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-0123abcd", "w/x", &abs("/s"), &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-0123abcd", &abs("/w"), "s", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-1", &abs("/w"), &abs("/s"), &inert(), NONCE).is_err());
+        assert!(create_first("eng", "sw-0123abcd", "w/x", &abs("/s"), &inert(), NONCE).is_err());
+        assert!(create_first("eng", "sw-0123abcd", &abs("/w"), "s", &inert(), NONCE).is_err());
+    }
+
+    // The folder and the state root are free values: each goes through `quote::mux_value`, so a `#` (a tmux format),
+    // a `;` or a control byte refuses the whole sequence, with that value's reason, before anything is built.
+    #[test]
+    fn a_folder_tmux_would_read_as_a_format_refuses_the_create() {
+        let st = abs("/s");
+        for (bad, why) in [
+            ("/w/#{pid}", crate::session::quote::HAS_HASH),
+            ("/w/#(echo x)", crate::session::quote::HAS_HASH),
+            ("/w/a;b", crate::session::quote::HAS_SEMICOLON),
+            ("/w/a\nb", crate::session::quote::HAS_CONTROL),
+        ] {
+            assert_eq!(
+                create_first("eng", "sw-0123abcd", &abs(bad), &st, &inert(), NONCE),
+                Err(why),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            create_first(
+                "eng",
+                "sw-0123abcd",
+                &abs("/w"),
+                &abs("/s#1"),
+                &inert(),
+                NONCE
+            ),
+            Err(crate::session::quote::HAS_HASH)
+        );
+        assert!(create_first("eng", "sw-0123abcd", &abs("/w/a b"), &st, &inert(), NONCE).is_ok());
     }
 
     // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.

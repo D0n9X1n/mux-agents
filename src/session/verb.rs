@@ -83,6 +83,14 @@ pub fn open_with(
     if !registry::is_folder(folder) {
         return refuse(2, "usage", "the folder is not a canonical absolute path");
     }
+    // The folder reaches tmux as `-c`, which it reads as a format: refused here, before any core starts or anything is
+    // registered.
+    let Some(text) = folder.to_str() else {
+        return refuse(2, "usage", "the folder is not UTF-8");
+    };
+    if let Err(why) = crate::session::quote::mux_value(text) {
+        return refuse(2, "usage", why);
+    }
     let root = ctx.state_root.clone();
     let registered = registry::list(&root)?;
     let known: Vec<Known<'_>> = registered
@@ -215,9 +223,8 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
     };
     let standby =
         Launch::new(&[exe, "standby"], windows).or_else(|why| refuse(1, "session", &why))?;
-    let Some(made) = open::create_first(name, core, &cwd, &state, &standby, &nonce) else {
-        return refuse(1, "session", "the session cannot be made from these values");
-    };
+    let made = open::create_first(name, core, &cwd, &state, &standby, &nonce)
+        .or_else(|why| refuse(2, "usage", why))?;
     let pane = host
         .mux(&made, true)
         .filter(|(c, _)| *c == 0)
@@ -870,6 +877,26 @@ mod tests {
             op,
             format!("session|{}|web-app", w.ctx.state_root.display())
         );
+    }
+
+    // A folder whose name tmux would read as a format (or a separator, or with a control byte) is refused before any
+    // core starts or anything is registered, naming why.
+    #[test]
+    fn a_folder_that_cannot_reach_the_multiplexer_safely_refuses_first() {
+        for bad in ["x/#{pid}", "x/#(echo x)", "x/a;b"] {
+            let w = world();
+            let host = Fake::default();
+            made(&host);
+            let why = open(&w, &host, None, bad, false).unwrap_err();
+            assert_eq!(why.check, "usage", "{bad}: {why:?}");
+            assert!(why.message.contains("rename it"), "{why:?}");
+            assert!(host.started.borrow().is_empty(), "{bad}: a core started");
+            assert!(
+                host.calls.borrow().is_empty(),
+                "{bad}: the multiplexer was called"
+            );
+            assert!(crate::session::list(&w.ctx.state_root).unwrap().is_empty());
+        }
     }
 
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
