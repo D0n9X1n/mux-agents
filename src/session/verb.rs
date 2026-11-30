@@ -187,6 +187,10 @@ fn lookup(host: &dyn Host, name: &str, core: &str) -> Res<(bool, bool)> {
         .or_else(|why| refuse(1, "session", why))
 }
 
+/// How many times the swap's check is read, and how long apart: at most a few seconds in all.
+pub const SWAP_READS: u64 = 20;
+pub const SWAP_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 const REPLACED: &str =
     "the session's first pane was replaced before the board started in it; nothing was overwritten";
 
@@ -250,10 +254,26 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
         return refuse(1, "session", "the swap to the board cannot be built");
     };
     let swap: Vec<OsString> = swap.into_iter().map(OsString::from).collect();
-    let took = host.mux(&swap, false).is_some_and(|(c, _)| c == 0)
-        && open::took(&pane, &board, &nonce)
-            .and_then(|check| host.mux(&check, false))
-            .is_some_and(|(c, out)| c == 0 && open::swap_took(&out, windows));
+    let Some(check) = open::took(&pane, &board, &nonce) else {
+        return refuse(1, "session", "the swap check cannot be built");
+    };
+    // The swap runs once. Its check is read again, `SWAP_EVERY` apart, until it reads `1` or `SWAP_READS` reads have
+    // all said no: a respawn can show a moment after the command that made it returns.
+    let mut took = false;
+    if host.mux(&swap, false).is_some_and(|(c, _)| c == 0) {
+        for read in 0..SWAP_READS {
+            if read > 0 {
+                ctx.clock.sleep(SWAP_EVERY);
+            }
+            if host
+                .mux(&check, false)
+                .is_some_and(|(c, out)| c == 0 && open::swap_took(&out, windows))
+            {
+                took = true;
+                break;
+            }
+        }
+    }
     if !took {
         return refuse(1, "session", REPLACED);
     }
@@ -648,6 +668,8 @@ mod tests {
     struct Fake {
         calls: RefCell<Vec<(String, bool)>>,
         answers: RefCell<Vec<(String, i32, Vec<u8>)>>,
+        /// Answers used once each, before `answers`.
+        once: RefCell<Vec<(String, i32, Vec<u8>)>>,
         started: RefCell<Vec<String>>,
         specs: RefCell<Vec<crate::session::mark::Spec>>,
         socket_up: std::cell::Cell<bool>,
@@ -658,6 +680,11 @@ mod tests {
     impl Fake {
         fn answer(&self, key: &str, code: i32, out: &str) {
             self.answers
+                .borrow_mut()
+                .push((key.into(), code, out.as_bytes().to_vec()));
+        }
+        fn answer_once(&self, key: &str, code: i32, out: &str) {
+            self.once
                 .borrow_mut()
                 .push((key.into(), code, out.as_bytes().to_vec()));
         }
@@ -681,12 +708,23 @@ mod tests {
                 .collect();
             let line = line.join(" ");
             self.calls.borrow_mut().push((line.clone(), start));
-            let found = self
-                .answers
-                .borrow()
-                .iter()
-                .find(|(k, _, _)| line.contains(k.as_str()))
-                .map(|(_, c, o)| (*c, o.clone()));
+            let found = {
+                let mut once = self.once.borrow_mut();
+                match once.iter().position(|(k, _, _)| line.contains(k.as_str())) {
+                    Some(at) => {
+                        let (_, c, o) = once.remove(at);
+                        Some((c, o))
+                    }
+                    None => None,
+                }
+            }
+            .or_else(|| {
+                self.answers
+                    .borrow()
+                    .iter()
+                    .find(|(k, _, _)| line.contains(k.as_str()))
+                    .map(|(_, c, o)| (*c, o.clone()))
+            });
             Some(found.unwrap_or((0, Vec::new())))
         }
         fn server_up(&self) -> bool {
@@ -821,6 +859,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rec.ui_pane, None);
+    }
+
+    // A swap that shows a moment later still took: the check is read again, a bounded number of times on the clock,
+    // until it reads `1`; a pane that was replaced never does, and is refused after the last read.
+    #[test]
+    fn the_swap_check_is_read_again_until_it_holds() {
+        let w = world();
+        let host = Fake::default();
+        host.answer("new-session", 0, "%7\n");
+        host.answer_once("display-message -p -t %7", 0, "0\n");
+        host.answer_once("display-message -p -t %7", 0, "0\n");
+        host.answer("display-message -p -t %7", 0, "1\n");
+        let r = open(&w, &host, None, "/x/app", false).unwrap();
+        assert!(r.created);
+        assert_eq!(w.fakes.slept().len(), 2, "slept between reads only");
+        let w = world();
+        let host = Fake::default();
+        host.answer("new-session", 0, "%7\n");
+        host.answer("display-message -p -t %7", 0, "0\n");
+        assert!(open(&w, &host, None, "/x/app", false).is_err());
+        assert_eq!(w.fakes.slept().len() as u64, SWAP_READS - 1);
+        assert!(SWAP_READS * SWAP_EVERY.as_millis() as u64 <= 5_000);
     }
 
     // The same folder again, its session up and ours: attached, nothing made, its core started (or found) and checked.
