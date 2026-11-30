@@ -63,6 +63,35 @@ fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// How young a core `new` started must be: a core that reports more uptime was already running under that name.
+pub const FRESH_MS: u64 = 10_000;
+
+/// `new`'s check of the core it just started (the plan's R1): a fresh start (uptime under 10 s), no terminals yet
+/// (`live` and `finished` both 0), and an id no registration has. The id, or why the core is not a new one (and it
+/// is then never stopped: it may be someone's).
+pub fn check_fresh(status: Option<&str>, registered: &[Session]) -> Result<String, &'static str> {
+    let v = status
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok())
+        .ok_or("the new core does not answer")?;
+    let id = v["core"]["id"]
+        .as_str()
+        .filter(|i| !i.is_empty())
+        .ok_or("the new core has no id")?;
+    let uptime = v["uptime_ms"]
+        .as_u64()
+        .ok_or("the new core does not say its uptime")?;
+    if uptime >= FRESH_MS {
+        return Err("a core of that name was already running");
+    }
+    if v["live"].as_u64() != Some(0) || v["finished"].as_u64() != Some(0) {
+        return Err("the new core already has terminals");
+    }
+    if registered.iter().any(|s| s.core_id == id) {
+        return Err("the new core's id belongs to another session");
+    }
+    Ok(id.to_string())
+}
+
 /// `default` aliases a named session when its core id is one of theirs (an exported `HC_SOCKET` reaching it).
 pub fn aliases<'a>(default_id: &str, registered: &'a [Session]) -> Option<&'a Session> {
     registered
@@ -169,6 +198,51 @@ mod tests {
         );
         assert!(check_core(&s, Some("{}")).is_err());
         assert!(check_core(&s, Some("not json")).is_err());
+    }
+
+    #[test]
+    fn only_a_fresh_empty_core_with_a_new_id_is_a_new_session() {
+        let st = |id: &str, up: u64, live: u64, fin: u64| {
+            format!(
+                r#"{{"core":{{"id":"{id}"}},"uptime_ms":{up},"live":{live},"finished":{fin},"pid":3}}"#
+            )
+        };
+        let registered = [named()];
+        assert_eq!(
+            check_fresh(Some(&st("new1", 12, 0, 0)), &registered),
+            Ok("new1".into())
+        );
+        assert_eq!(
+            check_fresh(Some(&st("new1", 10_000, 0, 0)), &registered),
+            Err("a core of that name was already running")
+        );
+        assert_eq!(
+            check_fresh(Some(&st("new1", 5, 1, 0)), &registered),
+            Err("the new core already has terminals")
+        );
+        assert_eq!(
+            check_fresh(Some(&st("new1", 5, 0, 2)), &registered),
+            Err("the new core already has terminals")
+        );
+        assert_eq!(
+            check_fresh(Some(&st("aaaa1111bbbb2222", 5, 0, 0)), &registered),
+            Err("the new core's id belongs to another session")
+        );
+        assert!(check_fresh(None, &registered).is_err());
+        assert!(
+            check_fresh(
+                Some(r#"{"core":{"id":""},"uptime_ms":1,"live":0,"finished":0}"#),
+                &registered
+            )
+            .is_err()
+        );
+        assert!(
+            check_fresh(
+                Some(r#"{"core":{"id":"x"},"live":0,"finished":0}"#),
+                &registered
+            )
+            .is_err()
+        );
     }
 
     #[test]
