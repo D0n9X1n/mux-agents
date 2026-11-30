@@ -271,7 +271,7 @@ pub fn main_with(
 /// multiplexer reports it. None outside a pane.
 pub fn pane_socket(env: &crate::ctx::Env) -> Option<String> {
     crate::mux::endpoint(env, crate::state::root::HOST)
-        .map(|e| crate::session::verb::canonical_socket(&e.socket))
+        .and_then(|e| crate::session::verb::canonical_socket(&e.socket).ok())
 }
 
 /// The process entry: `mark <nonce> <spec>` in this pane, on this pane's server, under this user's state root; its

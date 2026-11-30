@@ -111,7 +111,21 @@ pub fn plan(name: Option<&str>, folder: &Path, known: &[Known<'_>]) -> Result<Pl
 
 /// The notice `open` prints for `OpenElsewhere`.
 pub fn elsewhere(name: &str, folder: &str) -> String {
-    format!("session {name} is recorded for {folder}")
+    format!("session {name} is recorded for {}", printable(folder))
+}
+
+/// `text` with every control character written as its escape (`\\n`, `\\u{1b}`): a newline never starts a line, an
+/// escape sequence never reaches the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_debug().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// The state of one workspace in `open -List`: its multiplexer session up or down, or its recorded folder gone.
@@ -177,9 +191,9 @@ pub fn text(rows: &[serde_json::Value]) -> String {
         .map(|r| {
             format!(
                 "{:width$}  {:7}  {}",
-                r["name"].as_str().unwrap_or(""),
-                r["state"].as_str().unwrap_or(""),
-                r["folder"].as_str().unwrap_or("(no folder)"),
+                printable(r["name"].as_str().unwrap_or("")),
+                printable(r["state"].as_str().unwrap_or("")),
+                printable(r["folder"].as_str().unwrap_or("(no folder)")),
             )
         })
         .collect::<Vec<_>>()
@@ -317,6 +331,25 @@ mod tests {
         assert_eq!(state(Some(true), true), State::Up);
         assert_eq!(state(None, false), State::Down, "no folder recorded");
         assert_eq!(MISSING, "the workspace folder is missing");
+    }
+
+    // A folder is printed with every control byte escaped: a newline never fakes a row, an escape never reaches the
+    // terminal; JSON keeps it as it is.
+    #[test]
+    fn text_output_escapes_control_bytes() {
+        let rows = vec![row(
+            "web",
+            Some(Path::new("/w/a\nb  up  /x\u{1b}[31m")),
+            Some("sw-0"),
+            State::Up,
+        )];
+        let t = text(&rows);
+        assert_eq!(t.lines().count(), 1, "{t:?}");
+        assert!(!t.contains('\u{1b}'), "{t:?}");
+        assert!(t.contains("\\n") && t.contains("\\u{1b}"), "{t:?}");
+        assert_eq!(rows[0]["folder"], "/w/a\nb  up  /x\u{1b}[31m");
+        let n = elsewhere("web", "/w/a\nb");
+        assert_eq!(n.lines().count(), 1, "{n:?}");
     }
 
     #[test]

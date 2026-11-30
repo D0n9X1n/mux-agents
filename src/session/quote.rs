@@ -16,6 +16,28 @@ pub fn allowed(value: &str, windows: bool) -> bool {
     })
 }
 
+/// Why a value is refused before it reaches tmux or rmux (`mux_value`).
+pub const HAS_HASH: &str = "this folder or name has '#', which tmux would read as a format: rename it or open another folder";
+pub const HAS_SEMICOLON: &str = "this folder or name has ';', which tmux would read as a command separator: rename it or open another folder";
+pub const HAS_CONTROL: &str = "this folder or name has a newline or another control character: rename it or open another folder";
+
+/// The one check every value `open` passes to tmux or rmux goes through (a folder, a session name, an option value, a
+/// target): it is passed as it is, or refused. tmux expands formats in `-c` and other values even when they are their
+/// own argument, and reads `;` as a command separator, so a `#`, a `;`, a newline or any other control byte refuses,
+/// with a named reason. Nothing is escaped.
+pub fn mux_value(value: &str) -> Result<&str, &'static str> {
+    if value.contains('#') {
+        return Err(HAS_HASH);
+    }
+    if value.contains(';') {
+        return Err(HAS_SEMICOLON);
+    }
+    if value.chars().any(char::is_control) {
+        return Err(HAS_CONTROL);
+    }
+    Ok(value)
+}
+
 /// The values as one command string, each its own double-quoted argument; refused (with the first value that is
 /// not allowed) when any one is not.
 pub fn command<S: AsRef<str>>(values: &[S], windows: bool) -> Result<String, String> {
@@ -89,6 +111,29 @@ pub fn spec_path(state: &std::path::Path, nonce: &str) -> Option<std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The one check every value `open` passes to tmux or rmux goes through (a folder, a session name, an option value):
+    // a `#` (tmux reads `-c` and other values as formats, even as their own argument), a `;` (a command separator),
+    // a newline or any other control byte refuses, with a named reason. Nothing is escaped.
+    #[test]
+    fn a_multiplexer_value_with_a_format_separator_or_control_byte_refuses() {
+        for ok in ["/w/web app", "eng", "sw-0123abcd", "/x/é", "a,b", "a'b\"c"] {
+            assert_eq!(mux_value(ok), Ok(ok), "{ok:?}");
+        }
+        assert_eq!(mux_value("/w/#{pid}"), Err(HAS_HASH));
+        assert_eq!(mux_value("/w/#(echo x)"), Err(HAS_HASH));
+        assert_eq!(mux_value("/w/a;b"), Err(HAS_SEMICOLON));
+        for bad in [
+            "/w/a\nb",
+            "/w/a\rb",
+            "/w/a\tb",
+            "/w/\u{1b}[31m",
+            "/w/a\u{7f}",
+        ] {
+            assert_eq!(mux_value(bad), Err(HAS_CONTROL), "{bad:?}");
+        }
+        assert!(HAS_HASH.contains("'#'") && HAS_HASH.contains("format"));
+    }
 
     #[test]
     fn only_the_allowlist_goes_into_a_command() {

@@ -344,7 +344,7 @@ impl Host for Real<'_> {
     }
 
     fn socket(&self) -> String {
-        canonical_socket(&self.socket)
+        self.socket.clone()
     }
 
     fn start_core(&self, core: &str) -> Option<String> {
@@ -403,11 +403,14 @@ impl Host for Real<'_> {
 }
 
 /// `folder` as a canonical absolute path (Windows: without the `\\?\` canonicalize adds), or refused when it is not
-/// there.
+/// there or not a folder.
 fn canonical(folder: &Path) -> Res<PathBuf> {
     let Ok(real) = std::fs::canonicalize(folder) else {
         return refuse(2, "usage", "the folder does not exist");
     };
+    if !real.is_dir() {
+        return refuse(2, "usage", "-Cwd is not a folder");
+    }
     #[cfg(windows)]
     if let Some(plain) = real.to_str().and_then(|r| r.strip_prefix(r"\\?\"))
         && !plain.starts_with(r"UNC\")
@@ -490,14 +493,15 @@ pub fn open(
             outside_person(ctx)?;
             let (bin, kind) = outside_binary(ctx)?;
             let socket = match request.value("Socket") {
-                Some(s) => canonical_socket(s),
-                None => canonical_socket(&default_for(kind, ctx)?),
+                Some(s) => s.to_string(),
+                None => default_for(kind, ctx)?,
             };
             (bin, kind, socket, false)
         }
     };
     let version = crate::spawn::captured(&bin, &["-V"], std::time::Duration::from_secs(5)).ok();
     crate::mux::gate(kind, version.as_ref())?;
+    let socket = canonical_socket(&socket).or_else(|why| refuse(2, "usage", why))?;
     let host = Real {
         ctx,
         bin: bin.clone(),
@@ -591,13 +595,15 @@ pub fn open_text(reply: &serde_json::Map<String, serde_json::Value>, _color: boo
 }
 
 /// `socket` with its longest existing folder resolved and the rest kept: the socket path a server reports to its
-/// panes (rmux resolves its `-S` path; tmux keeps it as given, so a resolved one is what both then agree on). A relative
-/// path, or one with no existing folder, is kept as it is.
-pub fn canonical_socket(socket: &str) -> String {
+/// panes (rmux resolves its `-S` path; tmux keeps it as given, so a resolved one is what both then agree on). A
+/// Windows endpoint is a `\\.\pipe\` name, kept as given. A relative path, or one with no existing folder, refuses.
+pub fn canonical_socket(socket: &str) -> Result<String, &'static str> {
+    if cfg!(windows) {
+        return Ok(socket.to_string());
+    }
     let path = Path::new(socket);
-    // A Windows endpoint is a `\\.\pipe\` name, never a file path: kept as given.
-    if cfg!(windows) || !path.is_absolute() {
-        return socket.to_string();
+    if !path.is_absolute() {
+        return Err("the socket is not an absolute path");
     }
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut at = path;
@@ -610,11 +616,14 @@ pub fn canonical_socket(socket: &str) -> String {
             for part in rest.iter().rev() {
                 out.push(part);
             }
-            return out.to_string_lossy().into_owned();
+            return out
+                .to_str()
+                .map(str::to_string)
+                .ok_or("the socket path is not UTF-8");
         }
         at = parent;
     }
-    socket.to_string()
+    Err("no folder of the socket exists")
 }
 
 /// The platform multiplexer's default server socket, as that multiplexer finds it (measured on tmux 3.8, tmux 3.2a
@@ -632,27 +641,37 @@ pub fn default_socket(kind: crate::mux::Kind, env: &crate::ctx::Env, uid: u32) -
         .join("default")
 }
 
-/// The caller outside any pane is a person only when no process above it, up to the first one that cannot be read, is
-/// an agent's client: refused 2 `tagged` when one is, and 1 `caller` when the caller's own row cannot be read.
+/// How many processes the person walk reads at most before it refuses.
+pub const MAX_WALK: usize = 64;
+
+/// The caller outside any pane is a person only when no process from it up to the child of pid 1 (or 0) is an agent's
+/// client: refused 2 `tagged` when one is. Fail closed: the caller's own row, or any parent before that, unreadable
+/// (or not older than its child, a reused pid), or a chain longer than `MAX_WALK`, refuses 1 `caller`.
 pub fn outside_person(ctx: &Ctx) -> Res<()> {
     let Some(mut row) = ctx.os.row(ctx.pid).filter(|r| r.start.is_some()) else {
         return refuse(1, "caller", "the caller's process cannot be read");
     };
-    for _ in 0..64 {
+    for _ in 0..MAX_WALK {
         if ctx.os.client_of(&row).is_some() {
             return refuse(2, "tagged", "an agent cannot open a session");
         }
-        // Only a parent no younger than its child is the child's parent: a reused pid is not.
+        if row.ppid <= 1 {
+            return Ok(());
+        }
         match ctx
             .os
             .row(row.ppid)
             .filter(|p| p.pid != row.pid && p.start.is_some() && p.start <= row.start)
         {
             Some(parent) => row = parent,
-            None => break,
+            None => return refuse(1, "caller", "a parent of the caller cannot be read"),
         }
     }
-    Ok(())
+    refuse(
+        1,
+        "caller",
+        "the caller's ancestry is longer than the walk reads",
+    )
 }
 
 #[cfg(test)]
@@ -1069,10 +1088,11 @@ mod tests {
         std::os::unix::fs::symlink(&real, d.path().join("lnk")).unwrap();
         let given = d.path().join("lnk/tmux-501/default");
         assert_eq!(
-            canonical_socket(given.to_str().unwrap()),
+            canonical_socket(given.to_str().unwrap()).unwrap(),
             real.join("tmux-501/default").to_string_lossy()
         );
-        assert_eq!(canonical_socket("relative/s"), "relative/s");
+        // A relative socket is refused, never kept as given.
+        assert!(canonical_socket("relative/s").is_err());
     }
 
     // The socket the real host names, records and writes into a spec is canonical whichever way it was given (a pane's
@@ -1089,9 +1109,47 @@ mod tests {
         let host = Real {
             ctx: &ctx,
             bin: PathBuf::from("/x/tmux"),
-            socket: d.path().join("lnk/s").to_string_lossy().into_owned(),
+            socket: canonical_socket(d.path().join("lnk/s").to_str().unwrap()).unwrap(),
         };
         assert_eq!(host.socket(), real.join("s").to_string_lossy());
+    }
+
+    // -Cwd must name a folder: a file, or nothing, refuses before anything starts.
+    #[test]
+    fn a_cwd_that_is_not_a_folder_refuses() {
+        let d = crate::testing::TempDir::new();
+        let file = d.path().join("f");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(canonical(&file).unwrap_err().check, "usage");
+        assert!(canonical(&d.path().join("none")).is_err());
+        assert!(canonical(d.path()).is_ok());
+    }
+
+    // The walk ends in proof only at a process whose parent is pid 1 (or 0): an unreadable parent before that, or a
+    // chain longer than the cap, refuses; it is never taken as "no agent".
+    #[test]
+    fn the_ancestor_walk_fails_closed() {
+        let fakes = crate::testing::Fakes::default();
+        let ctx = fakes.ctx();
+        // 4242 > 170 > 150, and 150's parent 99 is not readable.
+        fakes.process(crate::testing::row(150, 99, 10));
+        fakes.process(crate::testing::row(170, 150, 20));
+        fakes.process(crate::testing::row(4242, 170, 30));
+        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("caller"));
+        // With 99 readable and a child of pid 1: proven.
+        fakes.process(crate::testing::row(99, 1, 5));
+        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Ok(()));
+        // A chain past the cap: refused.
+        let deep = crate::testing::Fakes::default();
+        let ctx = deep.ctx();
+        let top = MAX_WALK as u32 + 3;
+        for pid in 2..=top {
+            let ppid = if pid == top { 1 } else { pid + 1 };
+            deep.process(crate::testing::row(pid, ppid, 1_000_000 - i64::from(pid)));
+        }
+        let mut c = ctx;
+        c.pid = 2;
+        assert_eq!(outside_person(&c).map_err(|r| r.check), Err("caller"));
     }
 
     // -List: every registered workspace with its folder and state, from the lookup alone; nothing is made or started.
