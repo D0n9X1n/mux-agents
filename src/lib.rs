@@ -10,6 +10,7 @@ pub mod checks;
 pub mod cli;
 pub mod ctx;
 pub mod error;
+pub mod goals;
 pub mod hc;
 pub mod hold;
 pub mod json;
