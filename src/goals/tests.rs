@@ -609,3 +609,220 @@ fn a_failed_flush_says_the_change_may_have_landed() {
         e.message
     );
 }
+
+// The first goal makes the state root as well as goals/: each folder it made is flushed into its parent, up the whole
+// path, before it reports success.
+#[test]
+fn the_first_goal_flushes_every_folder_it_made_into_its_parent() {
+    let fakes = crate::testing::Fakes::default();
+    let mut ctx = fakes.ctx();
+    let base = crate::testing::TempDir::new();
+    let made = base.path().join("made");
+    ctx.state_root = made.join("state");
+    let (got, syncs) = crate::state::fs::record_syncs(|| {
+        crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
+    });
+    got.unwrap().unwrap();
+    for dir in [
+        ctx.state_root.join("goals"),
+        ctx.state_root.clone(),
+        made,
+        base.path().to_path_buf(),
+    ] {
+        assert!(
+            syncs.contains(&dir),
+            "{} was not flushed: {syncs:?}",
+            dir.display()
+        );
+    }
+}
+
+// A retry of the same goal, after a write whose flush failed once the new record was in place, flushes the record and
+// its folders again before it says recorded: success means on disk.
+#[test]
+fn an_identical_retry_flushes_before_it_reports_success() {
+    let (_fakes, ctx, _w) = goal_world();
+    let dir = ctx.state_root.join("goals");
+    let path = dir.join("core-a.json");
+    let set = || crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1));
+    crate::state::fs::fail_durable_flush(Some(0));
+    assert!(set().is_err(), "the injected flush failure");
+    crate::state::fs::fail_durable_flush(None);
+    crate::state::fs::fail_sync_dir(Some(&dir));
+    let got = set();
+    crate::state::fs::fail_sync_dir(None);
+    assert!(got.is_err(), "an unflushed folder was reported recorded");
+    crate::state::fs::fail_sync_file(Some(&path));
+    let got = set();
+    crate::state::fs::fail_sync_file(None);
+    assert!(got.is_err(), "an unflushed record was reported recorded");
+    let (got, syncs) = crate::state::fs::record_syncs(set);
+    got.unwrap().unwrap();
+    assert!(
+        syncs.contains(&dir) && syncs.contains(&ctx.state_root),
+        "{syncs:?}"
+    );
+}
+
+// A state root or goals folder that another user may write is refused on a read too, as on a write: the record read
+// is never one someone else put there.
+#[cfg(unix)]
+#[test]
+fn a_goals_folder_others_may_write_is_refused_on_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "mine", 1))
+        .unwrap()
+        .unwrap();
+    let dir = ctx.state_root.join("goals");
+    for (folder, mode) in [(&dir, 0o770), (&dir, 0o702), (&ctx.state_root, 0o707)] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let got = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()));
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            got.map(|_| ()).map_err(|e| e.check),
+            Err("state"),
+            "{} at {mode:o} was read",
+            folder.display()
+        );
+    }
+}
+
+// A record from an earlier revision may hold text or an address the verb now refuses. The whole record is refused:
+// never listed, never written back when another goal changes, never changed in place.
+#[test]
+fn a_stored_goal_the_verb_would_refuse_refuses_the_whole_record() {
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "two", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let good = json!({"text": "two", "setMs": 1});
+    let long = "x".repeat(MAX_TEXT + 1);
+    for bad in [
+        json!({"coreId": "core-a", "agents": {"t1": {"text": "\u{FEFF}STOP\u{FEFF}", "setMs": 1}, "t2": good}}),
+        json!({"coreId": "core-a", "session": {"text": "two\nlines", "setMs": 1}, "agents": {"t2": good}}),
+        json!({"coreId": "core-a", "agents": {"t1": {"text": long, "setMs": 1}, "t2": good}}),
+        json!({"coreId": "core-a", "agents": {"-t1": {"text": "x", "setMs": 1}, "t2": good}}),
+        json!({"coreId": "core-a", "agents": {"t1": {"text": "clear", "setMs": 1}, "t2": good}}),
+    ] {
+        assert_eq!(Goals::from_json(&bad), None, "{bad}");
+        std::fs::write(&path, bad.to_string()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let list = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()));
+        assert!(list.is_err(), "{bad} was listed");
+        let other =
+            crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "other", 2));
+        assert!(other.is_err(), "{bad} was written back");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{bad} changed");
+    }
+}
+
+// The cap boundary, exactly: a change that makes the record 524,288 bytes is written byte for byte; one that makes it
+// 524,289 is refused and the file stays as it was.
+#[test]
+fn the_cap_boundary_is_exact() {
+    let (_fakes, ctx, _w) = goal_world();
+    let max = crate::agents::team_state::GOALS_MAX;
+    assert_eq!(max, 524_288);
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let size = |g: &Goals| g.to_json().to_string().len();
+    // Filler goals of 2000 characters, up to within one filler of the cap.
+    let filler = "x".repeat(2000);
+    let mut full = Goals::new("core-a");
+    for i in 0.. {
+        let mut next = full.clone();
+        next.set(Some(&format!("f{i:03}")), &filler, 1).unwrap();
+        if size(&next) > max - 100 {
+            break;
+        }
+        full = next;
+    }
+    // The last goal's length that lands on the cap: the record with a one-character goal, plus what is missing.
+    let mut probe = full.clone();
+    probe.set(Some("z"), "y", 7).unwrap();
+    let fits = max - size(&probe) + 1;
+    assert!((2..MAX_TEXT).contains(&fits), "{fits}");
+    // The goals folder, made private by a first write, then the filled record in place.
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("a"), "a goal", 1))
+        .unwrap()
+        .unwrap();
+    for (len, accepted) in [(fits, true), (fits + 1, false)] {
+        let seeded = full.to_json().to_string();
+        std::fs::write(&path, &seeded).unwrap();
+        let text = "y".repeat(len);
+        let got = crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("z"), &text, 7))
+            .unwrap();
+        let mut want = full.clone();
+        want.set(Some("z"), &text, 7).unwrap();
+        assert_eq!(size(&want), max + usize::from(!accepted));
+        if accepted {
+            got.unwrap();
+            let kept = std::fs::read(&path).unwrap();
+            assert_eq!(kept.len(), max);
+            assert_eq!(kept, want.to_json().to_string().into_bytes(), "bytes kept");
+        } else {
+            assert!(got.unwrap_err().contains("too many goals"));
+            assert_eq!(std::fs::read(&path).unwrap(), seeded.into_bytes());
+        }
+    }
+}
+
+// Windows: the goals lock is a lock file in the goals folder (LockFileEx through `admission_in`), so every logon
+// session that reaches the record takes the same lock; a holder of it keeps any other writer out.
+#[cfg(windows)]
+#[test]
+fn the_goals_lock_is_a_lock_file_of_the_record() {
+    let (_fakes, ctx, _w) = goal_world();
+    let dir = ctx.state_root.join("goals");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let at = dir.clone();
+    let holder = std::thread::spawn(move || {
+        let fakes = crate::testing::Fakes::default();
+        let ctx = fakes.ctx();
+        crate::state::lock::admission_in(
+            &ctx,
+            &at,
+            "goals-core-a",
+            crate::state::lock::LOCK_WAIT,
+            || {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+    });
+    held_rx.recv().unwrap();
+    let got = crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "x", 1));
+    assert_eq!(got.map(|_| ()).map_err(|e| e.check), Err("lock"));
+    go_tx.send(()).unwrap();
+    holder.join().unwrap();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "x", 1))
+        .unwrap()
+        .unwrap();
+}
+
+// `goal -List` only reads: it flushes nothing and writes nothing, so a record whose flush would fail still lists, and
+// a list never says a change may have been recorded.
+#[test]
+fn listing_only_reads() {
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+    fakes.hc_expect(
+        &["server", "status", "--json"],
+        ok(r#"{"core":{"id":"core-a"}}"#),
+    );
+    crate::state::fs::fail_sync_file(Some(&path));
+    let (reply, syncs) =
+        crate::state::fs::record_syncs(|| super::verb::goal(&ctx, &request(&[], &["List"])));
+    crate::state::fs::fail_sync_file(None);
+    assert_eq!(reply.unwrap()["agents"]["t1"]["text"], "one");
+    assert!(syncs.is_empty(), "a list flushed {syncs:?}");
+    fakes.hc_done().unwrap();
+}

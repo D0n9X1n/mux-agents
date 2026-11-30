@@ -44,6 +44,105 @@ pub fn socket_path(env: &crate::ctx::Env, session: Option<&str>) -> Option<std::
 /// the connect and nothing starts. None when it does not answer.
 #[cfg(unix)]
 pub fn hello(socket: &std::path::Path, timeout: std::time::Duration) -> Option<String> {
+    hello_with(socket, timeout, &mut connect_within)
+}
+
+/// One non-blocking connect to `socket`, waited on with poll for at most `wait`: a core whose accept queue is full
+/// never holds the caller past its deadline. A connect the kernel answers would-block at once (Linux, a full queue)
+/// is `WouldBlock`, for `hello_with` to try again. The stream is blocking again when returned.
+#[cfg(unix)]
+fn connect_within(
+    socket: &std::path::Path,
+    wait: std::time::Duration,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a zeroed sockaddr_un is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path = socket.as_os_str().as_bytes();
+    if path.is_empty() || path.contains(&0) || path.len() >= addr.sun_path.len() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in addr.sun_path.iter_mut().zip(path) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: plain socket creation; a failure is -1.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns; dropping it closes it on every path below.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: fcntl on a live descriptor.
+    let set = unsafe {
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) == 0
+    };
+    if !set {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `addr` is a valid sockaddr_un of the size given.
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected != 0 {
+        let e = Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(e);
+        }
+        let mut item = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: one live pollfd.
+        match unsafe { libc::poll(&mut item, 1, ms) } {
+            0 => return Err(ErrorKind::TimedOut.into()),
+            n if n < 0 => return Err(Error::last_os_error()),
+            _ => {}
+        }
+        let mut err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_ERROR into a c_int of the length given.
+        let got = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut err).cast(),
+                &mut len,
+            )
+        };
+        if got != 0 {
+            return Err(Error::last_os_error());
+        }
+        if err != 0 {
+            return Err(Error::from_raw_os_error(err));
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// `hello` with its connect attempt given: `attempt(socket, wait)` makes one connect, waiting at most `wait`. A
+/// would-block is tried again, briefly apart, until the deadline.
+#[cfg(unix)]
+fn hello_with(
+    socket: &std::path::Path,
+    timeout: std::time::Duration,
+    attempt: &mut dyn FnMut(
+        &std::path::Path,
+        std::time::Duration,
+    ) -> std::io::Result<std::os::unix::net::UnixStream>,
+) -> Option<String> {
     use std::io::{Read, Write};
     let deadline = std::time::Instant::now() + timeout;
     let left = || {
@@ -51,7 +150,15 @@ pub fn hello(socket: &std::path::Path, timeout: std::time::Duration) -> Option<S
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
     };
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut stream = loop {
+        match attempt(socket, left()?) {
+            Ok(stream) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(left()?.min(std::time::Duration::from_millis(20)));
+            }
+            Err(_) => return None,
+        }
+    };
     stream.set_write_timeout(left()).ok()?;
     stream
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
@@ -69,8 +176,13 @@ pub fn hello(socket: &std::path::Path, timeout: std::time::Duration) -> Option<S
     }
     let end = line.iter().position(|&b| b == b'\n')?;
     let v: serde_json::Value = serde_json::from_slice(&line[..end]).ok()?;
-    // The response to this request: JSON-RPC 2.0, id 1, a result.
-    if v["jsonrpc"] != "2.0" || v["id"] != 1 {
+    // The response to this request: JSON-RPC 2.0, id 1, a result and no error (a reply with both, or with
+    // neither, is no hello).
+    if v["jsonrpc"] != "2.0"
+        || v["id"] != 1
+        || v.get("error").is_some()
+        || v.get("result").is_none()
+    {
         return None;
     }
     v["result"]["core"]["id"]
@@ -193,6 +305,10 @@ mod tests {
         for reply in [
             &b"{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"core\":{\"id\":\"core-a\"}}}\n"[..],
             b"{\"id\":1,\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
+            // An error beside a result is an error reply, never a hello; so is a reply with neither.
+            b"{\"id\":1,\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"x\"},\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
+            b"{\"id\":1,\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
+            b"{\"id\":1,\"jsonrpc\":\"2.0\"}\n",
         ] {
             let sock = dir.join("c.sock");
             let _ = std::fs::remove_file(&sock);
@@ -225,5 +341,93 @@ mod tests {
             started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A core whose accept queue is full and which never accepts: the connect itself is bounded by the deadline. A
+    // listener with a backlog of 0 is filled by connects that are never accepted; then hello gives up at its deadline.
+    // (Linux blocks a connect to a full queue; macOS refuses it at once. Either way hello answers None in time.)
+    #[cfg(unix)]
+    #[test]
+    fn hello_gives_up_on_a_full_accept_queue_at_its_deadline() {
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("full.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // SAFETY: a live listening socket; listen may be called again to change its backlog.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // Fill the queue with connects that are never accepted, until one is refused or would block.
+        let mut queued = Vec::new();
+        while queued.len() < 512 {
+            match connect_within(&sock, std::time::Duration::from_millis(50)) {
+                Ok(stream) => queued.push(stream),
+                Err(_) => break,
+            }
+        }
+        assert!(!queued.is_empty(), "no connect was queued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = sock.clone();
+        let started = std::time::Instant::now();
+        // On a thread, so a hello that blocks past its deadline fails this test instead of hanging it.
+        std::thread::spawn(move || {
+            let _ = tx.send(hello(&at, std::time::Duration::from_secs(1)));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(got, Ok(None), "hello did not answer within 5 s");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1800),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(queued);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A connect that would block (a full accept queue, as Linux answers a non-blocking connect) is tried again until
+    // the deadline: a queue that drains in time still gets its hello; one that never does is given up at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn hello_retries_a_connect_that_would_block_until_its_deadline() {
+        use std::io::Write;
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs
+            .write_all(
+                b"{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
+            )
+            .unwrap();
+        let mut ours = Some(ours);
+        let mut tries = 0;
+        let got = hello_with(
+            std::path::Path::new("unused.sock"),
+            std::time::Duration::from_secs(2),
+            &mut |_, _| {
+                tries += 1;
+                if tries < 3 {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(ours.take().unwrap())
+                }
+            },
+        );
+        assert_eq!((got.as_deref(), tries), (Some("core-a"), 3));
+        let started = std::time::Instant::now();
+        let mut tries = 0;
+        let got = hello_with(
+            std::path::Path::new("unused.sock"),
+            std::time::Duration::from_secs(1),
+            &mut |_, _| {
+                tries += 1;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            },
+        );
+        let took = started.elapsed();
+        assert_eq!(got, None);
+        assert!(tries > 1, "never tried again");
+        assert!(
+            took >= std::time::Duration::from_millis(900)
+                && took < std::time::Duration::from_millis(1800),
+            "{took:?}"
+        );
     }
 }

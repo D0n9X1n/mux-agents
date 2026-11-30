@@ -90,9 +90,7 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     let now = now_ms(ctx);
     let changes = match form {
         Form::List => {
-            let goals =
-                crate::agents::team_state::goals(ctx, &core_id, |g| Ok::<_, &str>(g.clone()))?
-                    .unwrap_or_default();
+            let goals = crate::agents::team_state::goals_read(ctx, &core_id)?;
             reply.insert(
                 "session".into(),
                 goals.session.as_ref().map(goal_json).into(),

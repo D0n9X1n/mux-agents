@@ -140,11 +140,15 @@ impl Goals {
         })
     }
 
-    /// A record as written, or None when it is not one (no core id, or a goal that is not).
+    /// A record as written, or None when it is not one: no core id, a goal that is not one, or a goal or address the
+    /// verb would refuse now (`check_text`, `check_address`), such as one a previous revision stored. One bad entry
+    /// refuses the whole record, so it is never listed, never delivered, and never written back by another change.
     pub fn from_json(v: &Value) -> Option<Goals> {
         let goal = |v: &Value| -> Option<Goal> {
+            let text = v.get("text")?.as_str()?;
+            check_text(text).ok()?;
             Some(Goal {
-                text: v.get("text")?.as_str()?.to_string(),
+                text: text.to_string(),
                 set_ms: v.get("setMs")?.as_u64()?,
             })
         };
@@ -160,6 +164,7 @@ impl Goals {
         let mut agents = BTreeMap::new();
         if let Some(map) = v.get("agents") {
             for (a, g) in map.as_object()? {
+                check_address(a).ok()?;
                 agents.insert(a.clone(), goal(g)?);
             }
         }

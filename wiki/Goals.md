@@ -20,7 +20,7 @@ An agent's own goal wins over the session goal. A goal is one line of text, at m
 
 ## Where it is kept
 
-Each core has one goals record, `<state root>/goals/<core id>.json` (the id in lowercase), changed only under that core's lock: read (as a regular file only), changed, written durably. A change that would make it larger than 512 KB is refused, so it always reads back. `-List` reads it. The core is the one `hc server status` reports for you, so goals never cross to another core.
+Each core has one goals record, `<state root>/goals/<core id>.json` (the id in lowercase), changed only under that record's lock (on Windows a lock file in the goals folder, shared by every logon session of your account): read, changed, written durably. A read, `-List` included, is refused unless the state root and the goals folder are private to you; the record is read as a regular file only. A record that holds a goal or address `goal` would refuse now (one an earlier version stored) is refused whole: it is not listed and no change is written over it. A change that would make it larger than 512 KB (524,288 bytes) is refused, so it always reads back. A success is on disk when it is answered, a repeat of the same goal included. `-List` reads it. The core is the one `hc server status` reports for you, so goals never cross to another core.
 
 ## How an agent will get it
 

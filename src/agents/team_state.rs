@@ -32,10 +32,11 @@ pub fn canonical_core_id(core_id: &str) -> Result<String, &'static str> {
 /// The largest goals record written: well under the state reader's 1 MB, so a written record always reads back.
 pub const GOALS_MAX: usize = 512 * 1024;
 
-/// The goals record of hc core `core_id` (R11), `<state root>/goals/<core id>.json`: under the core's goals lock, read
-/// as a regular file only (a FIFO or a link is refused unopened; a new empty record when none), changed by `f`, and
-/// written durably only when `f` succeeds and changes it, and only while it stays within `GOALS_MAX`. The outer `Res`
-/// is the lock and the files; the inner `Result` is `f`'s own answer.
+/// The goals record of hc core `core_id` (R11), `<state root>/goals/<core id>.json`: under the record's lock, read
+/// (`read_goals`), changed by `f`, and on success on disk before it returns. A change is written durably, only while
+/// it stays within `GOALS_MAX`, after every folder on its path is flushed into its parent. A success that changes
+/// nothing (the same goal again, a retry after a flush failed) flushes the record and those folders again, so success
+/// always means on disk. The outer `Res` is the lock and the files; the inner `Result` is `f`'s own answer.
 pub fn goals<T, E: From<&'static str>>(
     ctx: &Ctx,
     core_id: &str,
@@ -44,25 +45,21 @@ pub fn goals<T, E: From<&'static str>>(
     let core_id = canonical_core_id(core_id).map_err(Refusal::internal)?;
     let dir = ctx.state_root.join("goals");
     let path = dir.join(format!("{core_id}.json"));
-    super::lock(ctx, &format!("goals-{core_id}"), || {
-        // The folder is a real folder of the state root, never a link to one elsewhere: checked before any read.
-        if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
-            return Err(Refusal::internal(
-                "the goals folder is not a folder of the state root",
-            ));
-        }
-        let mut goals = match evidence::read(&path) {
-            evidence::Evidence::Absent => crate::goals::Goals::new(&core_id),
-            evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
-                .filter(|g| g.core_id == core_id)
-                .ok_or_else(|| Refusal::internal("the goals record is not readable"))?,
-            evidence::Evidence::Unreadable => {
-                return Err(Refusal::internal("the goals record is not readable"));
-            }
-        };
+    goals_lock(ctx, &dir, &core_id, || {
+        let (mut goals, present) = read_goals(ctx, &dir, &path, &core_id)?;
         let before = goals.clone();
         let out = f(&mut goals);
-        if out.is_ok() && goals != before {
+        if out.is_err() {
+            return Ok(out);
+        }
+        // A flush that fails after the record is in place: the change may stand. Said so, so the person lists before
+        // retrying, never told that nothing happened.
+        let unconfirmed = || {
+            Refusal::internal(
+                "the goals record may have been recorded but was not confirmed on disk; check with goal -List",
+            )
+        };
+        if goals != before {
             let json = goals.to_json();
             if json.to_string().len() > GOALS_MAX {
                 return Ok(Err(E::from(
@@ -73,18 +70,98 @@ pub fn goals<T, E: From<&'static str>>(
             crate::state::private_unix::private_dirs(&ctx.state_root, &[&dir])?;
             #[cfg(windows)]
             crate::state::private_windows::private_dirs(&[&dir])?;
-            // A folder made just now is durable in the state root too, before the first record in it.
-            crate::state::fs::durable_dir(&dir, &ctx.state_root)?;
-            // A flush that fails after the new record is in place: the change may stand. Said so, so the person
-            // lists before retrying, never told that nothing happened.
-            write_json_durable(&path, &json).map_err(|_| {
-                Refusal::internal(
-                    "the goals record may have been recorded but was not confirmed on disk; check with goal -List",
-                )
-            })?;
+            // Every folder on the path, made just now or by an earlier call, is in its parent before the record.
+            flush_goals_path(&dir, &ctx.state_root)?;
+            write_json_durable(&path, &json).map_err(|_| unconfirmed())?;
+        } else if present {
+            crate::state::fs::sync_file(&path)
+                .and_then(|()| flush_goals_path(&dir, &ctx.state_root))
+                .map_err(|_| unconfirmed())?;
         }
         Ok(out)
     })
+}
+
+/// The goals record of hc core `core_id` as it is, under the record's lock (`read_goals`): nothing is written or
+/// flushed, so a list never reports a flush failure. For `goal -List`.
+pub fn goals_read(ctx: &Ctx, core_id: &str) -> Res<crate::goals::Goals> {
+    let core_id = canonical_core_id(core_id).map_err(Refusal::internal)?;
+    let dir = ctx.state_root.join("goals");
+    let path = dir.join(format!("{core_id}.json"));
+    goals_lock(ctx, &dir, &core_id, || {
+        read_goals(ctx, &dir, &path, &core_id).map(|(g, _)| g)
+    })
+}
+
+/// The record's lock. Unix: the per-user lock of the core id. Windows: a lock file in the goals folder itself
+/// (`state::lock::admission_in`: a private folder, LockFileEx through `File::try_lock`), so every logon session of
+/// the account that reaches this record takes the same lock; a `Local\` mutex is one logon session's only.
+fn goals_lock<T>(ctx: &Ctx, dir: &Path, core_id: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
+    let key = format!("goals-{core_id}");
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        super::lock(ctx, &key, f)
+    }
+    #[cfg(windows)]
+    {
+        let held =
+            || crate::state::lock::admission_in(ctx, dir, &key, crate::state::lock::LOCK_WAIT, f);
+        #[cfg(test)]
+        return crate::testing::locked(&key, held);
+        #[cfg(not(test))]
+        return held();
+    }
+}
+
+/// The record as stored, and whether a file is there. The goals folder, when there, gets the write's own privacy
+/// check, the state root's too (Unix: owned by the user at 0700, no link; Windows: no junction or link and a private
+/// ACL), else the read is refused and nothing is read: no record someone else may have put there is ever listed. No
+/// folder: a new empty record, nothing read. The file is read as a regular file only (a FIFO or a link is refused
+/// unopened), and every goal in it must pass the verb's own rules (`Goals::from_json`), else the whole record is
+/// refused.
+fn read_goals(
+    ctx: &Ctx,
+    dir: &Path,
+    path: &Path,
+    core_id: &str,
+) -> Res<(crate::goals::Goals, bool)> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok((crate::goals::Goals::new(core_id), false));
+    }
+    #[cfg(unix)]
+    crate::state::private_unix::private_dirs(&ctx.state_root, &[dir])?;
+    #[cfg(windows)]
+    crate::state::private_windows::private_dirs(&[&ctx.state_root, dir])?;
+    match evidence::read(path) {
+        evidence::Evidence::Absent => Ok((crate::goals::Goals::new(core_id), false)),
+        evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
+            .filter(|g| g.core_id == core_id)
+            .map(|g| (g, true))
+            .ok_or_else(|| {
+                Refusal::internal(
+                    "the goals record is not readable, or holds a goal this version refuses",
+                )
+            }),
+        evidence::Evidence::Unreadable => {
+            Err(Refusal::internal("the goals record is not readable"))
+        }
+    }
+}
+
+/// Flushes the goals folder, the state root, and every folder above it (`sync_ancestor`, skipped only where this user
+/// cannot add an entry), so each folder a goal write made, now or in a call whose flush failed, is in its parent.
+fn flush_goals_path(dir: &Path, root: &Path) -> std::io::Result<()> {
+    crate::state::fs::sync_dir(dir)?;
+    crate::state::fs::sync_dir(root)?;
+    for d in root
+        .ancestors()
+        .skip(1)
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        crate::state::fs::sync_ancestor(d)?;
+    }
+    Ok(())
 }
 
 /// S1: a team is its anchor server key and session.

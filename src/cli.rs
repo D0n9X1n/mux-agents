@@ -388,6 +388,10 @@ pub fn parse(args: &[String]) -> Res<(&'static VerbDef, Request)> {
                 return refuse(2, "usage", def.usage);
             }
         } else if flag(&["Text"], token).is_some() {
+            if request.text && def.name == "goal" {
+                // `-Text` too: every goal switch said twice is a mistake (`-Clear -Session -Text -Text`).
+                return refuse(2, "usage", def.usage);
+            }
             request.text = true;
         } else if def.name == "goal" && token == "--" {
             // After `--`, every token is an address or a goal text, a text that starts with `-` included.
@@ -437,8 +441,9 @@ fn report_form(r: &Request) -> bool {
 fn wants_text(def: &VerbDef, tokens: &[String]) -> bool {
     let mut tokens = tokens.iter();
     while let Some(token) = tokens.next() {
-        if def.name == "up" && token == "--" {
-            return false; // as `parse`: every later token is the client's
+        if matches!(def.name, "up" | "goal") && token == "--" {
+            // As `parse`: every later token is the client's (`up`) or an address or goal text (`goal`).
+            return false;
         } else if flag(def.values, token).is_some() {
             tokens.next();
         } else if flag(&["Text"], token).is_some() {
@@ -1197,6 +1202,41 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(parsed.positional, ["t1", "- finish the parser"]);
+    }
+
+    // `goal`: every switch said twice, `-Text` included and in any case, is the usage refusal; the record is never
+    // read or changed.
+    #[test]
+    fn every_goal_switch_said_twice_is_a_usage_error() {
+        for tokens in [
+            &["goal", "-Clear", "-Session", "-Text", "-Text"][..],
+            &["goal", "-Clear", "-Session", "-text", "-TEXT"],
+            &["goal", "-List", "-Text", "-Text"],
+            &["goal", "t1", "ship", "-Text", "-Text"],
+            &["goal", "-Session", "-Session", "ship"],
+            &["goal", "-Clear", "-Clear", "t1"],
+            &["goal", "-List", "-List"],
+        ] {
+            assert_eq!(usage_of(tokens), (2, "usage"), "{tokens:?}");
+            let w = World::human("");
+            let (code, _) = call(&w, tokens);
+            assert_eq!(code, 2, "{tokens:?}");
+            assert!(w.fakes.hc_calls().is_empty(), "{tokens:?} reached hc");
+        }
+    }
+
+    // `goal`'s usage refusal reads `--` as `parse` does: a goal text after it is never the `-Text` switch, so the
+    // refusal is JSON.
+    #[test]
+    fn a_goal_usage_refusal_honours_a_double_dash() {
+        let w = World::human("");
+        let (code, out) = call(&w, &["goal", "t1", "--", "-Text", "extra"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.starts_with(r#"{"ok":false,"verb":"goal""#), "{out}");
+        assert!(out.contains(r#""check":"usage""#), "{out}");
+        let def = VERBS.iter().find(|d| d.name == "goal").unwrap();
+        assert!(!wants_text(def, &args(&["t1", "--", "-Text"])));
+        assert!(wants_text(def, &args(&["-Text", "t1", "--", "x"])));
     }
 
     #[test]
