@@ -15,7 +15,7 @@ set -u
 # The two lists, each the one source of truth: tests/repo.rs reads both lines and fails when a fixture in src/ or
 # tests/ names a folder by a prefix missing from `prefixes`, or makes it under a root missing from `roots`.
 # The fixture folder prefixes.
-prefixes='mxb- mxc- mxe- mxg- mxh- mxit- mxk- mxl- mxm- mxo- mxr- mxs- mxt- mxv-'
+prefixes='mxb- mxc- mxe- mxf- mxg- mxh- mxit- mxk- mxl- mxm- mxo- mxr- mxs- mxt- mxv-'
 # The temp roots the fixtures make those folders under: /tmp; temp_dir, std::env::temp_dir (TMPDIR; on macOS with
 # TMPDIR unset, the user temp folder getconf names; TMP or TEMP on Windows); RUNNER_TEMP, where CI points TMP and TEMP
 # on Windows.
