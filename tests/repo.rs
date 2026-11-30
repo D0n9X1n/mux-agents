@@ -4884,6 +4884,49 @@ fn leftover_list(script: &str, name: &str) -> Vec<String> {
 // component that starts `mx<letters>-`, and the roots the code around it (8 lines before, 5 after) makes it under:
 // `/tmp`, and `temp_dir` for `std::env::temp_dir`. Comments are not code: one naming a fixture is not a fixture.
 fn fixture_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
+    let mut out = format_folders(src);
+    out.extend(maker_folders(src));
+    out
+}
+
+/// The roots the code around line `line` (0-based) of `code` makes a folder under: 8 lines before, 5 after.
+fn roots_near(code: &str, line: usize) -> Vec<&'static str> {
+    let lines: Vec<&str> = code.lines().collect();
+    let near = lines[line.saturating_sub(8)..(line + 6).min(lines.len())].join("\n");
+    [("\"/tmp", "/tmp"), ("temp_dir()", "temp_dir")]
+        .into_iter()
+        .filter(|(code, _)| near.contains(code))
+        .map(|(_, root)| root)
+        .collect()
+}
+
+/// The fixture folders named by the one maker, `fixture_name("<prefix>")` (src/util.rs), each with the roots near it.
+fn maker_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
+    let code = blanked(src, false);
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("fixture_name(") {
+        let quote = at + "fixture_name(".len();
+        if b.get(quote) != Some(&b'"') {
+            continue;
+        }
+        let end = literal_end(b, quote).expect("a string starts at its quote");
+        let body = &code[quote + 1..end.saturating_sub(1)];
+        let Some(letters) = body.strip_prefix("mx") else {
+            continue;
+        };
+        let len = letters.bytes().take_while(u8::is_ascii_lowercase).count();
+        if letters[len..] != *"-" {
+            continue;
+        }
+        let line = code[..quote].matches('\n').count();
+        out.push((line + 1, body.to_string(), roots_near(&code, line)));
+    }
+    out
+}
+
+/// The fixture folders a `format!` names itself, past the one maker: each is a pin finding.
+fn format_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
     let code = blanked(src, false);
     let b = code.as_bytes();
     let lines: Vec<&str> = code.lines().collect();
@@ -4947,6 +4990,34 @@ fn leftover_drift(
         }
     }
     drift
+}
+
+// One maker: every fixture folder in src/ and tests/ is named by `mux_agent::util::fixture_name`, which tags it with the
+// gate's id under a gate, so a gate's leftover check sees only its own folders. A `format!` that names an `mx<x>-`
+// folder itself is refused.
+#[test]
+fn every_fixture_folder_is_named_by_the_one_tagged_maker() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = Vec::new();
+    rust_files(&root.join("src"), &mut paths);
+    rust_files(&root.join("tests"), &mut paths);
+    let mut found = Vec::new();
+    for p in paths {
+        let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        // This file's own samples are planted on purpose.
+        if name == "tests/repo.rs" {
+            continue;
+        }
+        let src = std::fs::read_to_string(&p).unwrap();
+        for (line, prefix, _) in format_folders(&src) {
+            found.push(format!("{name}:{line}: {prefix} named past fixture_name"));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    let made = "let d = std::env::temp_dir().join(mux_agent::util::fixture_name(\"mxb-\"));";
+    let past = "let d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
+    assert_eq!((format_folders(made).len(), maker_folders(made).len()), (0, 1));
+    assert_eq!((format_folders(past).len(), maker_folders(past).len()), (1, 0));
 }
 
 // The leftover check scans every fixture folder: each prefix and each root a fixture in src/ or tests/ uses is on the
