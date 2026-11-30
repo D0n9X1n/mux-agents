@@ -5636,6 +5636,7 @@ const MUX_BUILDERS: &[(&str, &str)] = &[
     ("src/session/open.rs", "took"),
     ("src/session/open.rs", "attach"),
     ("src/session/open.rs", "switch"),
+    ("src/session/open.rs", "socket_path"),
     ("src/session/panes.rs", "refresh"),
     ("src/session/panes.rs", "retry"),
     ("src/session/panes.rs", "kill"),
@@ -5722,5 +5723,32 @@ fn the_slice_argv_scan_sees_a_stray_call() {
         mux_word_sites(quiet).is_empty(),
         "{:?}",
         mux_word_sites(quiet)
+    );
+}
+
+// Slice 3a, item 2: `open` names the default server by its label (`-L default`) and builds no socket path of its own:
+// no `default_socket`, no `tmux-<uid>` or `rmux-<uid>` folder, no TMUX_TMPDIR or RMUX_TMPDIR read or set.
+#[test]
+fn open_builds_no_default_socket_path() {
+    let code = without_tests(&repo_file("src/session/verb.rs"));
+    let kept = {
+        let src = repo_file("src/session/verb.rs");
+        let mut b = blanked(&src, false).into_bytes();
+        blank_spans(&mut b, &test_spans(mask(&src).as_bytes()));
+        String::from_utf8(b).unwrap()
+    };
+    assert!(
+        !code.contains("fn default_socket"),
+        "the constructed default path is back"
+    );
+    for word in ["TMUX_TMPDIR", "RMUX_TMPDIR", "tmux-{", "rmux-{", "geteuid"] {
+        assert!(
+            !kept.contains(word),
+            "src/session/verb.rs builds a default socket path: {word}"
+        );
+    }
+    assert!(
+        kept.contains(r#""-L".to_string(), "default".to_string()"#),
+        "the default label is gone"
     );
 }

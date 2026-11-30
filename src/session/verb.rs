@@ -19,8 +19,11 @@ pub trait Host {
     fn mux(&self, args: &[OsString], start: bool) -> Option<(i32, Vec<u8>)>;
     /// Whether the server's socket is there (a server that was killed removes it).
     fn server_up(&self) -> bool;
-    /// The server's socket, as every call names it and as its panes see it.
-    fn socket(&self) -> String;
+    /// The server's socket, as its panes see it: the path given, or for a default server named by label the path that
+    /// server reports once it runs; None while it cannot be read.
+    fn socket(&self) -> Option<String>;
+    /// Whether a server answers at the recorded `socket`.
+    fn server_up_at(&self, socket: &str) -> bool;
     /// One bounded `hc server start --json` of `core` with only that core's environment: its output.
     fn start_core(&self, core: &str) -> Option<String>;
     /// Whether no hc state folder and no socket of `core` exists.
@@ -147,10 +150,13 @@ pub fn open_with(
         // The core is checked; only now is the multiplexer touched.
         host.ready()?;
         let found = lookup(host, &name, &core)?;
-        let same = session
-            .mux_socket
-            .as_deref()
-            .is_none_or(|recorded| same_socket(recorded, &host.socket()));
+        // The recorded server, or none recorded. A host whose socket cannot be read yet (a default server that is not
+        // running) is the recorded one only when the recorded server is down too: one that still runs holds it.
+        let same = match (session.mux_socket.as_deref(), host.socket()) {
+            (None, _) => true,
+            (Some(recorded), Some(here)) => same_socket(recorded, &here),
+            (Some(recorded), None) => !host.server_up_at(recorded),
+        };
         let created = match open::found(found, same) {
             Found::Refused(why) => return refuse(1, "session", why),
             Found::Ours => false,
@@ -236,8 +242,11 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
     let Some(pane) = pane else {
         return refuse(1, "session", "the multiplexer did not make the session");
     };
+    let Some(socket) = host.socket() else {
+        return refuse(1, "session", "the server's socket cannot be read");
+    };
     let mut record = session.clone();
-    record.mux_socket = Some(host.socket());
+    record.mux_socket = Some(socket.clone());
     registry::update(&ctx.state_root, &record)?;
     let run = |args: &[OsString]| host.mux(args, false);
     for scope in [None, Some((name.as_str(), core))] {
@@ -250,7 +259,7 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
     let spec = Spec {
         nonce: nonce.clone(),
         pane: pane.clone(),
-        socket: host.socket(),
+        socket,
         core: Some(core.to_string()),
         hc_socket: None,
         argv: vec![exe.to_string(), "board".to_string(), name.clone()],
@@ -315,6 +324,28 @@ pub fn list_with(ctx: &Ctx, host: &dyn Host) -> Res<Vec<serde_json::Value>> {
 
 pub const USAGE: &str = "usage: mux-agent open [<name>] [-Cwd <folder>] [-Socket <path>] [-Text] | open -List [-Socket <path>] [-Text]";
 
+/// The one server `open` works on: a socket path (a pane's own, or `-Socket`), or the platform multiplexer's default
+/// server named by its label, so the multiplexer resolves and checks its own socket folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Server {
+    Path(String),
+    Label,
+}
+
+/// The server arguments of every call: `-u`, the server (`-S <path>` or `-L default`), then `-N` unless the call may
+/// start the server.
+pub fn server_args(server: &Server, start: bool) -> Vec<String> {
+    let mut out = vec!["-u".to_string()];
+    match server {
+        Server::Path(p) => out.extend(["-S".to_string(), p.clone()]),
+        Server::Label => out.extend(["-L".to_string(), "default".to_string()]),
+    }
+    if !start {
+        out.push("-N".into());
+    }
+    out
+}
+
 /// How long one multiplexer call, and one hc call, may take; an hc start keeps a longer budget.
 const CALL: std::time::Duration = std::time::Duration::from_secs(15);
 const START: std::time::Duration = std::time::Duration::from_secs(30);
@@ -325,7 +356,7 @@ struct Real<'a> {
     ctx: &'a Ctx,
     bin: PathBuf,
     kind: crate::mux::Kind,
-    socket: String,
+    server: Server,
 }
 
 /// The process environment without any `HC_*`.
@@ -337,10 +368,8 @@ fn no_hc() -> Vec<(OsString, OsString)> {
 
 impl Host for Real<'_> {
     fn mux(&self, args: &[OsString], start: bool) -> Option<(i32, Vec<u8>)> {
-        let mut argv: Vec<&str> = vec!["-u", "-S", &self.socket];
-        if !start {
-            argv.push("-N");
-        }
+        let head = server_args(&self.server, start);
+        let mut argv: Vec<&str> = head.iter().map(String::as_str).collect();
         for a in args {
             argv.push(a.to_str()?);
         }
@@ -356,8 +385,27 @@ impl Host for Real<'_> {
         )
     }
 
-    fn socket(&self) -> String {
-        self.socket.clone()
+    fn socket(&self) -> Option<String> {
+        match &self.server {
+            Server::Path(p) => Some(p.clone()),
+            Server::Label => {
+                let (code, out) = self.mux(&open::socket_path(), false)?;
+                let line = std::str::from_utf8(&out).ok()?.strip_suffix('\n')?;
+                (code == 0 && !line.contains('\n'))
+                    .then(|| canonical_socket(line).ok())
+                    .flatten()
+            }
+        }
+    }
+
+    fn server_up_at(&self, socket: &str) -> bool {
+        let at = Real {
+            ctx: self.ctx,
+            bin: self.bin.clone(),
+            kind: self.kind,
+            server: Server::Path(socket.to_string()),
+        };
+        at.server_up()
     }
 
     fn start_core(&self, core: &str) -> Option<String> {
@@ -457,30 +505,13 @@ fn outside_binary(ctx: &Ctx) -> Res<(PathBuf, crate::mux::Kind)> {
 pub const NEEDS_SOCKET: &str =
     "outside a pane on Windows, open needs -Socket: the default rmux pipe name is not measured";
 
-/// The default server outside a pane, as `open` uses it without `-Socket`: `default_socket` on Unix; on Windows
-/// (`windows`) refused with `NEEDS_SOCKET`.
-pub fn default_server(
-    kind: crate::mux::Kind,
-    env: &crate::ctx::Env,
-    uid: u32,
-    windows: bool,
-) -> Result<String, &'static str> {
+/// The default server outside a pane, as `open` uses it without `-Socket`: the platform multiplexer's own, by label;
+/// on Windows (`windows`) refused with `NEEDS_SOCKET`.
+pub fn default_server(_kind: crate::mux::Kind, windows: bool) -> Result<Server, &'static str> {
     if windows {
         return Err(NEEDS_SOCKET);
     }
-    Ok(default_socket(kind, env, uid)
-        .to_string_lossy()
-        .into_owned())
-}
-
-/// The default server's socket outside a pane, for this process's user.
-fn default_for(kind: crate::mux::Kind, ctx: &Ctx) -> Res<String> {
-    #[cfg(unix)]
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    #[cfg(windows)]
-    let uid = 0;
-    default_server(kind, &ctx.env, uid, cfg!(windows)).or_else(|why| refuse(1, "endpoint", why))
+    Ok(Server::Label)
 }
 
 /// `mux-agent open`: only a person. Inside a pane, the pane's own server (a `-Socket` naming another is refused);
@@ -501,7 +532,7 @@ pub fn open(
     let in_pane = set("TMUX") || set("RMUX") || set("TMUX_PANE");
     let pane = ctx.env.get("TMUX_PANE").is_some_and(crate::agents::pane_id);
     let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST).filter(|_| pane);
-    let (bin, kind, socket, inside) = match endpoint {
+    let (bin, kind, server, inside) = match endpoint {
         None if in_pane => return refuse(1, "endpoint", UNREADABLE_PANE),
         Some(e) => {
             if let Some(given) = request.value("Socket")
@@ -512,23 +543,27 @@ pub fn open(
             let image = ctx.os.row(e.server_pid).and_then(|r| r.path);
             let rmux = set("RMUX");
             let (bin, kind) = crate::mux::binary(image.as_deref(), rmux, ctx.env.get("PATH"))?;
-            (bin, kind, e.socket, true)
+            let socket = canonical_socket(&e.socket).or_else(|why| refuse(1, "endpoint", why))?;
+            (bin, kind, Server::Path(socket), true)
         }
         None => {
             let (bin, kind) = outside_binary(ctx)?;
-            let socket = match request.value("Socket") {
-                Some(s) => s.to_string(),
-                None => default_for(kind, ctx)?,
+            let server = match request.value("Socket") {
+                Some(s) => {
+                    Server::Path(canonical_socket(s).or_else(|why| refuse(2, "usage", why))?)
+                }
+                None => {
+                    default_server(kind, cfg!(windows)).or_else(|why| refuse(1, "endpoint", why))?
+                }
             };
-            (bin, kind, socket, false)
+            (bin, kind, server, false)
         }
     };
-    let socket = canonical_socket(&socket).or_else(|why| refuse(2, "usage", why))?;
     let host = Real {
         ctx,
         bin: bin.clone(),
         kind,
-        socket: socket.clone(),
+        server: server.clone(),
     };
     let mut reply = Map::new();
     if list {
@@ -565,7 +600,8 @@ pub fn open(
             if let Some(notice) = &done.notice {
                 eprintln!("mux-agent: {notice}");
             }
-            let mut argv = vec!["-u".to_string(), "-S".to_string(), socket];
+            // The same server every other call named (`-S <path>` or `-L default`); attach starts none.
+            let mut argv = server_args(&server, true);
             argv.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
             attach(&bin, &argv, reply)
         }
@@ -649,21 +685,6 @@ pub fn canonical_socket(socket: &str) -> Result<String, &'static str> {
     Err("no folder of the socket exists")
 }
 
-/// The platform multiplexer's default server socket, as that multiplexer finds it (measured on tmux 3.8, tmux 3.2a
-/// and rmux 0.10): tmux `$TMUX_TMPDIR/tmux-<uid>/default`, rmux `$RMUX_TMPDIR` (else `$TMUX_TMPDIR`)
-/// `/rmux-<uid>/default`; `/tmp` when the variable is unset or empty. tmux never reads `RMUX_TMPDIR`.
-pub fn default_socket(kind: crate::mux::Kind, env: &crate::ctx::Env, uid: u32) -> PathBuf {
-    use crate::mux::Kind;
-    let set = |k: &str| env.get(k).filter(|v| !v.is_empty());
-    let dir = match kind {
-        Kind::Tmux => set("TMUX_TMPDIR"),
-        Kind::Rmux => set("RMUX_TMPDIR").or_else(|| set("TMUX_TMPDIR")),
-    };
-    PathBuf::from(dir.unwrap_or("/tmp"))
-        .join(format!("{}-{uid}", kind.name()))
-        .join("default")
-}
-
 /// How many processes the person walk reads at most before it refuses.
 pub const MAX_WALK: usize = 64;
 
@@ -716,6 +737,10 @@ mod tests {
         answers: RefCell<Vec<(String, i32, Vec<u8>)>>,
         /// Answers used once each, before `answers`.
         once: RefCell<Vec<(String, i32, Vec<u8>)>>,
+        /// The host's socket is not known until its server runs (a default server named by label).
+        unknown_socket: std::cell::Cell<bool>,
+        /// Whether the server at a recorded socket runs.
+        recorded_up: std::cell::Cell<bool>,
         /// What ran, in order: `core` (a start), `ready` (the gate), `mux` (a call).
         order: RefCell<Vec<&'static str>>,
         started: RefCell<Vec<String>>,
@@ -779,8 +804,12 @@ mod tests {
         fn server_up(&self) -> bool {
             self.socket_up.get()
         }
-        fn socket(&self) -> String {
-            "/run/u/tmux-501/default".into()
+        fn socket(&self) -> Option<String> {
+            let made = self.called("new-session");
+            (!self.unknown_socket.get() || made).then(|| "/run/u/tmux-501/default".into())
+        }
+        fn server_up_at(&self, _socket: &str) -> bool {
+            self.recorded_up.get()
         }
         fn start_core(&self, core: &str) -> Option<String> {
             self.order.borrow_mut().push("core");
@@ -960,6 +989,31 @@ mod tests {
         assert_eq!(list.order.borrow().first(), Some(&"ready"));
     }
 
+    // A session recorded on a server whose path this host cannot read yet (its default server is not running): rebuilt
+    // here only when the recorded server is down too; a recorded server still running holds it, and open refuses.
+    #[test]
+    fn a_session_whose_recorded_server_still_runs_is_never_rebuilt_elsewhere() {
+        let w = world();
+        let host = Fake::default();
+        made(&host);
+        open(&w, &host, None, "x/app", false).unwrap();
+        let label = Fake::default();
+        made(&label);
+        label.unknown_socket.set(true);
+        label.recorded_up.set(true);
+        let why = open(&w, &label, Some("app"), "x/app", false).unwrap_err();
+        assert!(
+            why.message.contains("another multiplexer server"),
+            "{why:?}"
+        );
+        assert!(!label.called("new-session"));
+        let down = Fake::default();
+        made(&down);
+        down.unknown_socket.set(true);
+        let r = open(&w, &down, Some("app"), "x/app", false).unwrap();
+        assert!(r.created);
+    }
+
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
     // refuses without recording a board pane.
     #[test]
@@ -1100,41 +1154,19 @@ mod tests {
         assert!(changed.calls.borrow().is_empty());
     }
 
-    // Outside a pane, `open` without -Socket reaches the platform multiplexer's default server, at the path that server
-    // uses (measured): tmux `$TMUX_TMPDIR/tmux-<uid>/default`, rmux `$RMUX_TMPDIR` (else `$TMUX_TMPDIR`)
-    // `/rmux-<uid>/default`, `/tmp` when unset or empty.
+    // Item 2: outside a pane, `open` without -Socket names the platform multiplexer's own default server by its label
+    // (`-L default`), so the multiplexer resolves and checks its socket folder itself; `-Socket` is `-S <path>`. `open`
+    // builds no socket path of its own. Every call but the create carries `-N`.
     #[test]
-    fn the_default_server_is_the_one_the_multiplexer_uses() {
-        use crate::mux::Kind;
-        let env = |pairs: &[(&str, &str)]| crate::ctx::Env::from_pairs(pairs.iter().copied());
+    fn the_default_server_is_named_by_its_label() {
         assert_eq!(
-            default_socket(Kind::Tmux, &env(&[]), 501),
-            PathBuf::from("/tmp/tmux-501/default")
+            server_args(&Server::Label, false),
+            ["-u", "-L", "default", "-N"]
         );
+        assert_eq!(server_args(&Server::Label, true), ["-u", "-L", "default"]);
         assert_eq!(
-            default_socket(
-                Kind::Tmux,
-                &env(&[("TMUX_TMPDIR", "/t"), ("RMUX_TMPDIR", "/r")]),
-                501
-            ),
-            PathBuf::from("/t/tmux-501/default"),
-            "tmux ignores RMUX_TMPDIR"
-        );
-        assert_eq!(
-            default_socket(
-                Kind::Rmux,
-                &env(&[("TMUX_TMPDIR", "/t"), ("RMUX_TMPDIR", "/r")]),
-                501
-            ),
-            PathBuf::from("/r/rmux-501/default")
-        );
-        assert_eq!(
-            default_socket(Kind::Rmux, &env(&[("TMUX_TMPDIR", "/t")]), 501),
-            PathBuf::from("/t/rmux-501/default")
-        );
-        assert_eq!(
-            default_socket(Kind::Tmux, &env(&[("TMUX_TMPDIR", "")]), 0),
-            PathBuf::from("/tmp/tmux-0/default")
+            server_args(&Server::Path("/p/s".into()), false),
+            ["-u", "-S", "/p/s", "-N"]
         );
     }
 
@@ -1143,13 +1175,9 @@ mod tests {
     #[test]
     fn outside_a_pane_windows_needs_a_socket() {
         use crate::mux::Kind;
-        let env = crate::ctx::Env::default();
+        assert_eq!(default_server(Kind::Tmux, false), Ok(Server::Label));
         assert_eq!(
-            default_server(Kind::Tmux, &env, 501, false).map(PathBuf::from),
-            Ok(PathBuf::from("/tmp/tmux-501/default"))
-        );
-        assert_eq!(
-            default_server(Kind::Rmux, &env, 0, true),
+            default_server(Kind::Rmux, true),
             Err(
                 "outside a pane on Windows, open needs -Socket: the default rmux pipe name is not measured"
             )
@@ -1206,9 +1234,14 @@ mod tests {
             ctx: &ctx,
             bin: PathBuf::from("/x/tmux"),
             kind: crate::mux::Kind::Tmux,
-            socket: canonical_socket(d.path().join("lnk/s").to_str().unwrap()).unwrap(),
+            server: Server::Path(
+                canonical_socket(d.path().join("lnk/s").to_str().unwrap()).unwrap(),
+            ),
         };
-        assert_eq!(host.socket(), real.join("s").to_string_lossy());
+        assert_eq!(
+            host.socket(),
+            Some(real.join("s").to_string_lossy().into_owned())
+        );
     }
 
     // The folder `open` records is what `canonical` returns on every OS (on Windows, canonicalize's `\\?\C:\...` with the

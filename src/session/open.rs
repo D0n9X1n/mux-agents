@@ -164,6 +164,15 @@ pub fn switch(name: &str) -> Vec<OsString> {
         .collect()
 }
 
+/// The running server's own socket path (`#{socket_path}`): for a default server named by label, the path written into
+/// its board's spec, which `mark` then compares with what its pane was given.
+pub fn socket_path() -> Vec<OsString> {
+    ["display-message", "-p", "#{socket_path}"]
+        .iter()
+        .map(OsString::from)
+        .collect()
+}
+
 /// The probe of one session, compared inside the server: two bytes, whether a session is named exactly `name`
 /// (`#{session_name}` against the literal, so `=en:` never answers for `eng` and a client's name never does) and
 /// whether its effective `@swarm-session` is exactly `core`. Nothing the client prints is compared here: a C-locale
