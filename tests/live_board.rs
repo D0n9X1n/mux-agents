@@ -193,7 +193,7 @@ mod pty {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
     // How long `server start` may take: a slow runner must not turn a start that is still binding into a core that
@@ -441,7 +441,9 @@ mod pty {
     struct Pty {
         master: std::fs::File,
         out: Arc<Mutex<Vec<u8>>>,
-        child: Child,
+        // The board, this test's own child: None once reaped, so it is never signalled after.
+        child: Option<bounded::Spawned>,
+        pid: u32,
     }
 
     impl Pty {
@@ -489,6 +491,7 @@ mod pty {
                 });
             }
             let child = bounded::start(&mut command).unwrap();
+            let pid = child.id();
             drop(command);
             let out = Arc::new(Mutex::new(Vec::new()));
             let (mut reader, sink) = (master.try_clone().unwrap(), out.clone());
@@ -501,7 +504,26 @@ mod pty {
                     sink.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
             });
-            Pty { master, out, child }
+            Pty {
+                master,
+                out,
+                child: Some(child),
+                pid,
+            }
+        }
+
+        // Whether the board has exited (reaped here, so nothing is sent to its pid again).
+        fn ended(&mut self) -> bool {
+            let Some(child) = self.child.take() else {
+                return true;
+            };
+            match child.try_wait() {
+                Ok(bounded::Waited::Exited(_)) => true,
+                Ok(bounded::Waited::Running(c)) | Err((c, _)) => {
+                    self.child = Some(c);
+                    false
+                }
+            }
         }
 
         fn screen(&self) -> String {
@@ -533,8 +555,9 @@ mod pty {
 
     impl Drop for Pty {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if let Some(child) = self.child.take() {
+                let _ = child.end();
+            }
         }
     }
 
@@ -556,7 +579,7 @@ mod pty {
         let (core_pid, _) = core.pid.unwrap();
         let board = Pty::board(&core.env, &core.dir);
         board.wait("the board", |f| f.contains("live"));
-        let board_pid = board.child.id();
+        let board_pid = board.pid;
         let table = mux_agent::proc::host().table().unwrap();
         let child_of = |table: &[mux_agent::proc::Row], parent: u32, word: &str| {
             table
@@ -644,7 +667,7 @@ mod pty {
 
         // Enter takes over; the attach killed outright comes back to the board, and the agent lives on.
         board.type_(b"\r");
-        let board_pid = board.child.id();
+        let board_pid = board.pid;
         let end = Instant::now() + Duration::from_secs(20);
         let attach = loop {
             let table = mux_agent::proc::host().table().unwrap();
@@ -679,7 +702,7 @@ mod pty {
         assert_eq!(labels(&core), before, "the board wrote a label");
         board.type_(b"q");
         let end = Instant::now() + Duration::from_secs(10);
-        while board.child.try_wait().unwrap().is_none() {
+        while !board.ended() {
             assert!(Instant::now() < end, "q did not end the board");
             std::thread::sleep(Duration::from_millis(50));
         }

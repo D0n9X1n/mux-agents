@@ -96,20 +96,9 @@ impl OpenCores {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&out).map_err(|e| e.to_string())?)
             .stderr(std::fs::File::create(&err).map_err(|e| e.to_string())?);
-        let mut child = crate::bounded::start(&mut command).map_err(|e| e.to_string())?;
-        let end = Instant::now() + CALL;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    // This hc client only, never the core it reached.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("hc {args:?} did not finish within {CALL:?}"));
-                }
-            }
-        };
+        let child = crate::bounded::start(&mut command).map_err(|e| e.to_string())?;
+        // This hc client only, never the core it reached.
+        let status = crate::bounded::finish(child, CALL).map_err(|e| format!("hc {args:?}: {e}"))?;
         let text = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
         if !status.success() {
             return Err(format!("hc {args:?}: {status}: {}", text(&err)));

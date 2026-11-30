@@ -308,32 +308,12 @@ pub fn run(mut c: Command, dir: &Path) -> io::Result<Value> {
     let out = dir.join(format!("core-{n}.out"));
     let err = dir.join(format!("core-{n}.err"));
     // Under the harness's start lock: the core's supervisor lives on, so it must not start inside a pipe window.
-    let mut child = super::bounded::start(
+    let child = super::bounded::start(
         c.stdin(Stdio::null())
             .stdout(fs::File::create(&out)?)
             .stderr(fs::File::create(&err)?),
     )?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "private core command",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = super::bounded::finish(child, Duration::from_secs(30))?;
     if !status.success() {
         return Err(io::Error::other(fs::read_to_string(err)?));
     }

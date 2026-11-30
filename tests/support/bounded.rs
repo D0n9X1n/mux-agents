@@ -38,6 +38,27 @@ pub fn start(command: &mut Command) -> io::Result<Spawned> {
     Spawned::start(command)
 }
 
+/// Waits for `child` up to `limit`: its exit, or `TimedOut` once it has been killed and reaped (it was still unreaped,
+/// so its pid was still its own).
+pub fn finish(mut child: Spawned, limit: Duration) -> io::Result<ExitStatus> {
+    let end = Instant::now() + limit;
+    loop {
+        child = match child.try_wait() {
+            Ok(Waited::Exited(status)) => return Ok(status),
+            Ok(Waited::Running(c)) if Instant::now() < end => c,
+            Ok(Waited::Running(c)) => {
+                let _ = c.end();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("ran past {limit:?}")));
+            }
+            Err((c, e)) => {
+                let _ = c.end();
+                return Err(e);
+            }
+        };
+        std::thread::sleep(TICK);
+    }
+}
+
 /// The lock `start` holds. A start that does not go through `start` holds it itself: `PrivateCore::installed` holds it
 /// across its library `hc --version` probe, its two tries included. A test holds it to prove a start waits for it.
 pub fn spawning() -> MutexGuard<'static, ()> {
