@@ -36,6 +36,8 @@ pub fn fixture_dir(prefix: &str) -> PathBuf {
     };
     let dir = base.join(name);
     std::fs::create_dir(&dir).unwrap();
+    // The real path (macOS /tmp is a link): the lock walk refuses a root reached through one.
+    let dir = resolved(&dir);
     MADE.with(|made| made.borrow_mut().push(FixtureDir(dir.clone())));
     dir
 }
@@ -44,8 +46,19 @@ pub fn fixture_dir(prefix: &str) -> PathBuf {
 /// for its whole run), else `<dir>/locks` with `dir` resolved, since the lock walk refuses a root reached through a link
 /// (macOS /tmp). `dir` must exist.
 pub fn locks_for(inherited: Option<&OsStr>, dir: &Path) -> PathBuf {
-    let _ = inherited;
-    dir.join("locks")
+    match inherited.map(Path::new).filter(|r| r.is_absolute()) {
+        Some(root) => root.to_path_buf(),
+        None => resolved(dir).join("locks"),
+    }
+}
+
+/// `dir` without links on Unix; on Windows as it is (a canonical path there has the `\\?\` prefix).
+fn resolved(dir: &Path) -> PathBuf {
+    if cfg!(unix) {
+        std::fs::canonicalize(dir).unwrap()
+    } else {
+        dir.to_path_buf()
+    }
 }
 
 /// `locks_for` with this process's own MUX_AGENTS_TEST_LOCKS.
@@ -67,8 +80,8 @@ const REMOVED: [&str; 5] = [
 
 /// Gives `cmd` a private environment under the fixture folder `dir`: every HC_* it would inherit or was given is
 /// removed by name (any case: Windows names ignore it), and so are `REMOVED`; HOME (on Windows also USERPROFILE,
-/// APPDATA and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh folders under `dir`, and HC_SESSION is a random
-/// `mt-<hex>`. Nothing else is cleared.
+/// APPDATA and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh folders under `dir`, HC_SESSION is a random `mt-<hex>`, and
+/// MUX_AGENTS_TEST_LOCKS (the only lock root a test build takes) is `test_locks(dir)`. Nothing else is cleared.
 pub fn private_env(cmd: &mut Command, dir: &Path) {
     let given: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
     for name in std::env::vars_os().map(|(k, _)| k).chain(given) {
@@ -104,5 +117,6 @@ pub fn private_env(cmd: &mut Command, dir: &Path) {
     cmd.env(
         "HC_SESSION",
         format!("mt-{}", mux_agent::util::hex_id().unwrap()),
-    );
+    )
+    .env(mux_agent::state::lock::TEST_LOCKS, test_locks(dir));
 }
