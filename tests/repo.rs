@@ -349,20 +349,19 @@ fn scanner_flags_every_command_import() {
     }
 }
 
-// Issue 224: on Windows every captured call starts in its own process group (CREATE_NEW_PROCESS_GROUP, which starts
-// with Ctrl-C ignored), so a Ctrl-C at the console never ends take's hc checks. A live check would have to send a
-// console Ctrl-C, which can reach the test runner itself; so it is pinned here, as the board's job list is: the
-// Windows `own_group` sets the flag, and every captured spawn calls `own_group` before it spawns. The live proof is
-// its own issue, on a console of its own.
+// On Windows every captured call starts in its own process group (CREATE_NEW_PROCESS_GROUP, which starts with Ctrl-C
+// ignored), so a Ctrl-C at the console never ends take's hc checks. A live check would have to send a console Ctrl-C,
+// which can reach the test runner itself; so it is pinned here, as the board's job list is. The Windows `own_group`
+// sets the flag. `captured_kill` (every captured call) and the Unix stream's `start` each call it on a line of their
+// own, at the function's top level (never under a condition), before they spawn. Either function missing fails too.
 #[test]
 fn every_captured_call_starts_in_its_own_process_group_on_windows() {
     let text = repo_file("src/spawn.rs");
-    let code: String = text
+    let code: Vec<String> = text
         .lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let squashed: String = code.split_whitespace().collect();
+        .map(|l| l.split("//").next().unwrap_or("").trim_end().to_string())
+        .collect();
+    let squashed: String = code.join("\n").split_whitespace().collect();
     let windows = squashed
         .find("#[cfg(windows)]fnown_group(command:&mutCommand){")
         .expect("the Windows own_group takes the command");
@@ -378,26 +377,32 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
         ),
         "OWN_GROUP is not CREATE_NEW_PROCESS_GROUP"
     );
-    // Each std spawn of a captured call names own_group first; none spawns without it.
-    let fns = [
-        "fncaptured_kill(",
-        "fnstart(path:&Path,args:&[&str],env:&[(OsString,OsString)])",
-    ];
-    for f in fns {
-        let Some(at) = squashed.find(f) else {
-            continue;
-        };
-        let rest = &squashed[at..];
-        let spawn = rest.find("command.spawn()").expect("a spawn");
+    // The body of the function that starts at the line `start` (by its indentation: up to the line that closes it).
+    let body_of = |start: &str| -> Vec<String> {
+        let at = code
+            .iter()
+            .position(|l| l == start)
+            .unwrap_or_else(|| panic!("no function starts with {start:?}"));
+        let indent = start.len() - start.trim_start().len();
+        let close = format!("{}}}", " ".repeat(indent));
+        code[at + 1..]
+            .iter()
+            .take_while(|l| **l != close)
+            .cloned()
+            .collect()
+    };
+    for (start, inner) in [("fn captured_kill(", 4), ("    fn start(", 8)] {
+        let body = body_of(start);
+        let call = format!("{}own_group(&mut command);", " ".repeat(inner));
+        let spawn = body
+            .iter()
+            .position(|l| l.contains("command.spawn()"))
+            .unwrap_or_else(|| panic!("{start} spawns nothing"));
         assert!(
-            rest[..spawn].contains("own_group(&mutcommand);"),
-            "{f} spawns without own_group"
+            body[..spawn].contains(&call),
+            "{start} does not call own_group at its top level before it spawns"
         );
     }
-    assert!(
-        squashed.matches("own_group(&mutcommand);").count() >= 2,
-        "own_group is not called where captured calls are made"
-    );
 }
 
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That
