@@ -1963,6 +1963,35 @@ impl Live {
     }
 }
 
+// `run_at` timing out names its step (the caller's args), the exact line it typed and the pane's screen: a pane whose
+// program reads no input (`ping`) never runs the typed line, so no reply comes.
+#[test]
+fn run_at_names_its_step_its_command_and_the_screen_when_it_times_out() {
+    let Some(live) = Live::start() else {
+        return;
+    };
+    let pane = live.pane_in(&live.root);
+    live.line(&pane, "ping -n 200 127.0.0.1");
+    live.wait("ping to run", || {
+        live.screen(&pane)
+            .contains("Pinging 127.0.0.1")
+            .then_some(())
+    });
+    let dir = live.dir.join("at");
+    let args = ["list", "-All"];
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        live.run_at(&pane, &dir, &args)
+    }));
+    let payload = failed.expect_err("a reply came from a pane running ping");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains(r#"["list", "-All"]"#), "{message}");
+    assert!(message.contains(&live.at_line(&dir, &args)), "{message}");
+    assert!(message.contains("Pinging 127.0.0.1"), "{message}");
+}
+
 /// Phase 7a on rmux for Windows: as `live.rs`'s scenario of the same name. No client attaches here, so client
 /// selection is observed as `list-clients` answers it (checklist 14); every pane is inventoried after the bars
 /// close (9), each member's client is proven raw by a canary byte (10) and then receives no byte (8).
