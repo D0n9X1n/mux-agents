@@ -5022,3 +5022,575 @@ fn the_leftover_drift_check_sees_a_missing_prefix_or_root() {
     let clean = "// format!(\"mxz-{}\")\nlet s = \"mxz-1\";\nlet d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
     assert_eq!(drift(clean, &prefixes, &roots), Vec::<String>::new());
 }
+
+// The multiplexer rule: no tmux or rmux call in tests/ or scripts/ may reach a server it did not name. A server is named
+// by `-S <socket>` or `-L <name>` on the call itself, before its command; TMUX_TMPDIR or RMUX_TMPDIR alone names none,
+// and a call without either reaches the user's own default server. `kill-server` is only ever sent on such a call, and
+// no tmux or rmux call in a script starts from `env -i` (it drops the endpoint fallbacks and the TMUX scrub at once),
+// except the one named below.
+
+/// What is wrong with one call in a script: its line number (the first of a continued line), the line, and why.
+type ShFinding = (usize, String, &'static str);
+
+/// Every tmux or rmux call in sh `text` that names no server (`-S` or `-L` before its command; `-V` alone asks only for
+/// the version), every `kill-server` outside such a call, and every tmux or rmux call that `env -i` starts.
+fn sh_mux_findings(text: &str) -> Vec<ShFinding> {
+    let mut found = Vec::new();
+    for (line, logical) in sh_logical_lines(text) {
+        let mut why = Vec::new();
+        for segment in sh_segments(&logical) {
+            sh_segment_findings(&segment, &mut why);
+        }
+        found.extend(
+            why.into_iter()
+                .map(|w| (line, logical.trim().to_string(), w)),
+        );
+    }
+    found
+}
+
+/// The lines of sh `text` with comments stripped and each `\` continuation joined to its next line, each with the
+/// number of its first line.
+fn sh_logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<(usize, String)> = None;
+    for (n, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim_end();
+        let (body, continued) = match line.strip_suffix('\\') {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        let entry = current.get_or_insert_with(|| (n + 1, String::new()));
+        entry.1.push_str(body);
+        entry.1.push(' ');
+        if !continued {
+            out.extend(current.take());
+        }
+    }
+    out.extend(current);
+    out
+}
+
+/// The simple commands of one sh line: split at `;`, `&`, `|`, `(` and `)` outside quotes, with each `$( … )` and
+/// backtick substitution its own command (its place in the outer command kept as one word).
+fn sh_segments(line: &str) -> Vec<String> {
+    let mut done = Vec::new();
+    // The outer command, its double-quote state and whether a backtick opened the substitution.
+    let mut outer: Vec<(String, bool, bool)> = Vec::new();
+    let (mut current, mut single, mut double) = (String::new(), false, false);
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if single {
+            current.push(c);
+            single = c != '\'';
+            i += 1;
+            continue;
+        }
+        let tick = outer.last().is_some_and(|o| o.2);
+        match c {
+            '\\' => {
+                current.push(c);
+                current.extend(chars.get(i + 1));
+                i += 2;
+                continue;
+            }
+            '\'' if !double => {
+                single = true;
+                current.push(c);
+            }
+            '"' => {
+                double = !double;
+                current.push(c);
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                outer.push((std::mem::take(&mut current), double, false));
+                double = false;
+                i += 2;
+                continue;
+            }
+            '`' if !tick => {
+                outer.push((std::mem::take(&mut current), double, true));
+                double = false;
+            }
+            '`' => {
+                done.push(std::mem::take(&mut current));
+                let (text, quoted, _) = outer.pop().unwrap();
+                (current, double) = (text, quoted);
+                current.push('X');
+            }
+            ')' if !double && !tick && !outer.is_empty() => {
+                done.push(std::mem::take(&mut current));
+                let (text, quoted, _) = outer.pop().unwrap();
+                (current, double) = (text, quoted);
+                current.push('X');
+            }
+            ';' | '&' | '|' | '(' | ')' if !double => done.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+        i += 1;
+    }
+    done.push(current);
+    done.extend(outer.into_iter().rev().map(|o| o.0));
+    done
+}
+
+/// The words of one sh command, quotes kept: split at blanks outside quotes.
+fn sh_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let (mut word, mut single, mut double, mut escaped) = (String::new(), false, false, false);
+    for c in command.chars() {
+        if escaped {
+            word.push(c);
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if !single => {
+                word.push(c);
+                escaped = true;
+            }
+            '\'' if !double => {
+                single = !single;
+                word.push(c);
+            }
+            '"' if !single => {
+                double = !double;
+                word.push(c);
+            }
+            c if c.is_whitespace() && !single && !double => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// `word` with its quote characters dropped.
+fn unquote(word: &str) -> String {
+    word.chars().filter(|c| !matches!(c, '"' | '\'')).collect()
+}
+
+/// Whether sh `word` is a variable assignment (`NAME=value`).
+fn sh_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.bytes().next().is_some_and(|c| !c.is_ascii_digit()) && name.bytes().all(ident)
+    })
+}
+
+/// What is wrong with one simple sh command, pushed to `why`; shell text after `-c` is checked as its own commands.
+/// The command word comes after any assignments, keywords and the prefix commands `env` (its options, assignments
+/// and `"$@"`) and `timeout` (its options and duration).
+fn sh_segment_findings(command: &str, why: &mut Vec<&'static str>) {
+    let words = sh_words(command);
+    for pair in words.windows(2) {
+        let quoted = pair[1].len() >= 2 && (pair[1].starts_with('\'') || pair[1].starts_with('"'));
+        if pair[0] == "-c" && quoted {
+            for inner in sh_segments(&pair[1][1..pair[1].len() - 1]) {
+                sh_segment_findings(&inner, why);
+            }
+        }
+    }
+    const PREFIXES: [&str; 14] = [
+        "if", "then", "do", "else", "elif", "while", "until", "!", "{", "exec", "command", "nohup",
+        "time", "sudo",
+    ];
+    let (mut at, mut cleared) = (0, false);
+    while let Some(word) = words.get(at) {
+        if sh_assignment(word) || PREFIXES.contains(&word.as_str()) {
+            at += 1;
+        } else if word == "env" {
+            at += 1;
+            while let Some(arg) = words.get(at) {
+                match arg.as_str() {
+                    "-i" | "-" | "--ignore-environment" => {
+                        cleared = true;
+                        at += 1;
+                    }
+                    "-u" | "--unset" | "-C" | "--chdir" => at += 2,
+                    "\"$@\"" | "$@" => at += 1,
+                    arg if arg.starts_with('-') || sh_assignment(arg) => at += 1,
+                    _ => break,
+                }
+            }
+        } else if word == "timeout" {
+            at += 1;
+            while words.get(at).is_some_and(|w| w.starts_with('-')) {
+                at += 1;
+            }
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    let program = words.get(at).map(|w| unquote(w)).unwrap_or_default();
+    if matches!(program.rsplit('/').next(), Some("tmux" | "rmux")) {
+        if cleared {
+            why.push("env -i on a tmux or rmux call");
+        }
+        let (mut k, mut named, mut version) = (at + 1, false, false);
+        while let Some(flag) = words.get(k).filter(|w| w.starts_with('-')) {
+            named |= flag.starts_with("-S") || flag.starts_with("-L");
+            version |= flag == "-V";
+            k += if matches!(flag.as_str(), "-c" | "-f" | "-L" | "-S" | "-T") {
+                2
+            } else {
+                1
+            };
+        }
+        if !named && !version {
+            why.push("a tmux or rmux call that names no server (-S or -L)");
+        }
+    } else if words.iter().any(|w| unquote(w) == "kill-server") {
+        why.push("kill-server on a call that names no server (-S or -L)");
+    }
+}
+
+/// The Rust sites in tests/ that start the multiplexer binary, by file and enclosing function, with the argument on that
+/// same command that names its server; `-V` asks only for the version and reaches no server.
+const MUX_SITES: [(&str, &str, &str); 6] = [
+    ("tests/support/mod.rs", "binary", r#".arg("-V")"#),
+    ("tests/support/mod.rs", "boot", r#".arg("-S")"#),
+    ("tests/support/mod.rs", "try_call", r#".arg("-S")"#),
+    ("tests/live_windows.rs", "rmux", r#".arg("-L")"#),
+    (
+        "tests/live.rs",
+        "tagged_pane_cannot_spawn_and_gone_pane_vs_dead_socket",
+        r#".arg("-S")"#,
+    ),
+    ("tests/live.rs", "attach", r#".arg("-S")"#),
+];
+
+/// The one `env -i` on a tmux call in scripts/: tmux copies its global environment from the client that starts its
+/// server, and every pane the bench's agents open inherits it, so only a cleared start keeps the caller's own session
+/// (TMUX, its state, CLAUDE_*) out of them. Its `-S` names the bench's private socket on the same command.
+const CLEARED_MUX_START: (&str, &str) = (
+    "scripts/dev/bench-list.sh",
+    r#"env -i "$@" tmux -S "$socket" -f /dev/null new-session"#,
+);
+
+/// In Rust `src` (file `file`): every `Command::new` of the multiplexer binary outside `sites`, or without its site's
+/// argument, and every string literal holding `kill-server` that is neither the argument of a named helper
+/// (`try_call(&[`, `rmux().arg(`) nor shell text naming its server (` -S ` or ` -L `). Also the enclosing functions of
+/// the sites it found, so a site that is gone is seen.
+fn rust_mux_findings(
+    file: &str,
+    src: &str,
+    sites: &[(&str, &str, &str)],
+) -> (Vec<String>, Vec<String>) {
+    // Structure from the masked code (strings blank, so a brace in a string is no brace), text from the code with its
+    // strings kept; both keep every byte position.
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let b = code.as_bytes();
+    let fns = fn_bodies(&code);
+    let enclosing = |at: usize| {
+        fns.iter()
+            .filter(|f| f.1 < at && at < f.2)
+            .max_by_key(|f| f.1)
+    };
+    let close_of = |open: usize| {
+        let mut depth = 0;
+        (open..b.len())
+            .find(|&k| {
+                depth += match b[k] {
+                    b'(' => 1,
+                    b')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .unwrap_or(b.len())
+    };
+    const NEW: &str = "Command::new(";
+    let starts: Vec<(usize, String)> = code
+        .match_indices(NEW)
+        .map(|(at, _)| {
+            let open = at + NEW.len() - 1;
+            (at, kept[open + 1..close_of(open)].trim().to_string())
+        })
+        .filter(|(_, binary)| mux_binary(file, binary))
+        .collect();
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    for (n, (at, binary)) in starts.iter().enumerate() {
+        let Some((name, _, end)) = enclosing(*at) else {
+            found.push(format!("{file}: Command::new({binary}) outside a function"));
+            continue;
+        };
+        let Some(&(_, _, names)) = sites.iter().find(|s| s.0 == file && s.1 == name) else {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({binary}) outside the named multiplexer helpers"
+            ));
+            continue;
+        };
+        seen.push(name.clone());
+        // This command runs to the next multiplexer start in the same function, or the function's end.
+        let until = starts.get(n + 1).map_or(*end, |next| next.0.min(*end));
+        if !kept[*at..until].contains(names) {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({binary}) without {names} on the same command"
+            ));
+        }
+    }
+    found.extend(kill_server_literals(file, src, &code, &kept));
+    (found, seen)
+}
+
+/// Whether the argument of a `Command::new` in `file` is the multiplexer binary: it names tmux or rmux, is a
+/// fixture's `binary()`, or is one of the support harness's own names for it (`Server`'s `bin` and the `bin` that
+/// `Mux::binary` asks for its version). A binary held under any other name is not seen.
+fn mux_binary(file: &str, binary: &str) -> bool {
+    binary.contains("tmux")
+        || binary.contains("rmux")
+        || binary.contains("binary()")
+        || (file == "tests/support/mod.rs" && matches!(binary, "&self.bin" | "&bin"))
+}
+
+/// The functions with a body in masked `code`: name, opening brace and the byte after the closing one.
+fn fn_bodies(code: &str) -> Vec<(String, usize, usize)> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        if at > 0 && ident(b[at - 1]) {
+            continue;
+        }
+        let name: String = code[at + 3..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut open = None;
+        for (k, &c) in b.iter().enumerate().skip(at) {
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'{' if depth == 0 => {
+                    open = Some(k);
+                    break;
+                }
+                b';' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        let Some(open) = open else { continue };
+        let mut depth = 0;
+        let close = (open..b.len())
+            .find(|&k| {
+                depth += match b[k] {
+                    b'{' => 1,
+                    b'}' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .map_or(b.len(), |k| k + 1);
+        out.push((name, open, close));
+    }
+    out
+}
+
+/// The helpers that send their arguments to a server they name: `Server::try_call` (`-S`) and the Windows `rmux()`
+/// (`-L`). A `"kill-server"` literal is allowed as their argument.
+const KILL_SERVER_HELPERS: [&str; 2] = ["try_call(&[", "rmux().arg("];
+
+/// Each string literal of `src` holding `kill-server` that is neither exactly `"kill-server"` given to one of
+/// `KILL_SERVER_HELPERS` nor shell text naming its server (` -S ` or ` -L ` before it). `code` is `src` masked and
+/// `kept` is `src` with only its comments blank.
+fn kill_server_literals(file: &str, src: &str, code: &str, kept: &str) -> Vec<String> {
+    let (b, masked) = (kept.as_bytes(), code.as_bytes());
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let literal = (masked[i] == b' ' && b[i] != b' ')
+            .then(|| literal_end(b, i))
+            .flatten();
+        let Some(end) = literal else {
+            i += 1;
+            continue;
+        };
+        let text = &kept[i..end];
+        if let Some(at) = text.find("kill-server") {
+            let before = kept[..i].trim_end();
+            let helper = text == "\"kill-server\""
+                && KILL_SERVER_HELPERS.iter().any(|h| before.ends_with(h));
+            let named = text[..at].contains(" -S ") || text[..at].contains(" -L ");
+            if !helper && !named {
+                let line = src[..i].matches('\n').count() + 1;
+                found.push(format!(
+                    "{file}:{line}: {text}: kill-server outside a helper that names its server"
+                ));
+            }
+        }
+        i = end;
+    }
+    found
+}
+
+#[test]
+fn the_multiplexer_pin_refuses_a_script_call_that_names_no_server() {
+    for bad in [
+        "tmux kill-server",
+        "rmux kill-server",
+        "env -u TMUX tmux kill-server",
+        "TMUX_TMPDIR=/tmp/x tmux kill-server",
+        "RMUX_TMPDIR=/tmp/x rmux kill-server",
+        "x=$(tmux display-message -p '#{pid}')",
+        "/opt/homebrew/bin/tmux ls",
+        "\"$bin\" kill-server",
+        "sh -c 'tmux kill-server'",
+        "tmux wait-for -S hold",
+        "tmux \\\n    kill-server",
+        "timeout 5 tmux ls; tmux -S \"$s\" ls",
+    ] {
+        let found = sh_mux_findings(bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    for good in [
+        "tmux -S \"$socket\" -N kill-server >/dev/null 2>&1 || :",
+        "server_pid=$(tmux -S \"$socket\" -N display-message -p '#{pid}' 2>/dev/null || :)",
+        "rmux -L \"$name\" ls",
+        "env -u TMUX -u TMUX_PANE tmux -S \"$s\" ls",
+        "tmux -V",
+        "test \"$(\"$bin\" -V)\" = \"tmux $version\"",
+        "for tool in cargo hyperfine jq tmux; do",
+        "echo \"building tmux $version in $src\" >&2",
+        "bin=\"$out/bin/tmux\"",
+        "# tmux kill-server",
+        "tmux -S \"$socket\" -N send-keys -t \"$pane\" -l \\\n    \"$1 >$run.out\"",
+    ] {
+        assert_eq!(sh_mux_findings(good), Vec::new(), "{good:?}");
+    }
+}
+
+#[test]
+fn the_multiplexer_pin_refuses_env_i_on_a_script_call() {
+    for bad in [
+        "env -i \"$@\" tmux -S \"$socket\" new-session -d sh",
+        "env - rmux -L x ls",
+        "env --ignore-environment HOME=/x tmux -S \"$s\" ls",
+    ] {
+        let found = sh_mux_findings(bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+        assert!(found[0].2.contains("env -i"), "{bad:?}: {found:?}");
+    }
+    for good in ["env -i \"$@\" sh", "env -u RMUX rmux -L x ls"] {
+        assert_eq!(sh_mux_findings(good), Vec::new(), "{good:?}");
+    }
+}
+
+#[test]
+fn the_multiplexer_pin_refuses_a_rust_call_outside_its_helpers() {
+    let sites = [
+        ("f.rs", "call", r#".arg("-L")"#),
+        ("f.rs", "boot", r#".arg("-S")"#),
+    ];
+    let findings = |src: &str| rust_mux_findings("f.rs", src, &sites).0;
+    for bad in [
+        // Outside every named site.
+        "fn helper() {\n    let c = Command::new(\"tmux\");\n}\n",
+        "fn other() {\n    run(Command::new(live.server.binary()).args([\"-N\", \"ls\"]));\n}\n",
+        // A named site without its argument, or a second command in it after the first.
+        "fn call() {\n    Command::new(\"rmux\").arg(\"ls\");\n}\n",
+        "fn call() {\n    Command::new(\"rmux\").arg(\"-L\").arg(&s);\n    Command::new(\"rmux\").arg(\"ls\");\n}\n",
+        // `kill-server` outside a named helper, or in shell text that names no server.
+        "fn x() {\n    run(Command::new(\"sh\").args([\"kill-server\"]));\n}\n",
+        "fn x() {\n    run(Command::new(\"sh\").args([\"-c\", \"tmux kill-server\"]));\n}\n",
+    ] {
+        let found = findings(bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    let good = "fn call() {\n    let mut c = Command::new(\"rmux\");\n    c.arg(\"-L\").arg(&s);\n}\n\
+        fn boot() {\n    let mut start = Command::new(live.server.binary());\n    start\n        .arg(\"-S\");\n}\n\
+        fn drop() {\n    let _ = self.try_call(&[\"kill-server\"]);\n    let _ = output(self.rmux().arg(\"kill-server\"), LIMIT);\n}\n\
+        fn hook() {\n    let line = format!(\"{tmux} -S '{socket}' kill-server\");\n    Command::new(\"sh\");\n}\n\
+        // Command::new(\"tmux\") kill-server, in a comment\n";
+    let (found, sites_seen) = rust_mux_findings("f.rs", good, &sites);
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(sites_seen, ["call", "boot"]);
+    // The same text in another file is outside every site.
+    assert_eq!(rust_mux_findings("g.rs", good, &sites).0.len(), 2);
+}
+
+/// The tracked sh scripts of tests/ and scripts/: every `.sh` file and the entry shim `scripts/mux-agent`.
+fn sh_scripts() -> Vec<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "sh") {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = vec!["scripts/mux-agent".to_string()];
+    walk(&root.join("tests"), root, &mut out);
+    walk(&root.join("scripts"), root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn every_multiplexer_call_in_tests_and_scripts_names_its_server() {
+    let mut findings = Vec::new();
+    let mut cleared = 0;
+    for file in sh_scripts() {
+        for (line, text, why) in sh_mux_findings(&repo_file(&file)) {
+            if why.contains("env -i")
+                && file == CLEARED_MUX_START.0
+                && text.contains(CLEARED_MUX_START.1)
+            {
+                cleared += 1;
+                continue;
+            }
+            findings.push(format!("{file}:{line}: {why}: {text}"));
+        }
+    }
+    assert_eq!(
+        cleared, 1,
+        "the named env -i exception {CLEARED_MUX_START:?} is gone or doubled"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let mut seen = Vec::new();
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // This file's own samples are planted on purpose.
+        if file == "tests/repo.rs" {
+            continue;
+        }
+        let (found, sites) = rust_mux_findings(&file, &repo_file(&file), &MUX_SITES);
+        findings.extend(found);
+        seen.extend(sites.into_iter().map(|s| (file.clone(), s)));
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    for (file, name, _) in MUX_SITES {
+        let count = seen.iter().filter(|(f, n)| f == file && n == name).count();
+        assert_eq!(
+            count, 1,
+            "{file}: fn {name}: the named site is gone or doubled"
+        );
+    }
+}
