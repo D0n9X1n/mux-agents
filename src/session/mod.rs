@@ -74,6 +74,8 @@ pub struct Session {
     pub ui_pid: Option<u32>,
     /// `default` only: the `HC_SOCKET` the user exported when it was first opened.
     pub hc_socket: Option<String>,
+    /// The folder the session was made for (`open` with no name finds it by this), canonical and absolute.
+    pub folder: Option<PathBuf>,
 }
 
 impl Session {
@@ -89,6 +91,7 @@ impl Session {
             "uiPane": self.ui_pane,
             "uiPid": self.ui_pid,
             "hcSocket": self.hc_socket,
+            "folder": self.folder.as_ref().map(|f| f.to_string_lossy().into_owned()),
         })
     }
 
@@ -119,6 +122,11 @@ impl Session {
         if !fits {
             return None;
         }
+        let folder = match text("folder")? {
+            None => None,
+            Some(f) if is_folder(Path::new(&f)) => Some(PathBuf::from(f)),
+            Some(_) => return None,
+        };
         Some(Session {
             name,
             core,
@@ -130,8 +138,24 @@ impl Session {
             ui_pane: text("uiPane")?,
             ui_pid: pid("uiPid")?,
             hc_socket,
+            folder,
         })
     }
+}
+
+/// A folder a record may hold: absolute, UTF-8, and written as its own components alone, so no `.`, `..`, doubled or
+/// trailing separator; what `canonicalize` gives. It need not exist (a removed folder stays recorded: `missing`).
+pub fn is_folder(folder: &Path) -> bool {
+    use std::path::Component;
+    folder.is_absolute()
+        && folder.to_str().is_some()
+        && folder.components().all(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
+        && folder.components().collect::<PathBuf>().as_os_str() == folder.as_os_str()
 }
 
 /// `sw-` and 8 lowercase hex: a core this registry made.

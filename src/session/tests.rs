@@ -518,3 +518,47 @@ fn a_first_claim_under_a_relative_root_registers_and_flushes_the_folder_holding_
     );
     assert!(!syncs.iter().any(|p| p.as_os_str().is_empty()), "{syncs:?}");
 }
+
+// A session records the folder it was made for: a canonical absolute path, kept exactly (a space included). A relative
+// or non-canonical folder (`.`, `..`, a doubled or trailing separator) is never written and never read back.
+#[cfg(unix)]
+#[test]
+fn a_session_records_its_canonical_folder() {
+    let d = Dir(temp());
+    let mut s = session("eng", "sw-0123abcd");
+    s.folder = Some(PathBuf::from("/w/web app"));
+    assert_eq!(s.to_json()["folder"], "/w/web app");
+    assert!(claim(&d.0, &s).unwrap());
+    assert_eq!(read(&d.0, "eng").unwrap(), Some(s.clone()));
+    // No folder: none recorded, as before.
+    let bare = session("ops", "sw-89abcdef");
+    assert!(claim(&d.0, &bare).unwrap());
+    assert_eq!(read(&d.0, "ops").unwrap().unwrap().folder, None);
+    for bad in ["w/x", "", "/w/./x", "/w/../x", "/w//x", "/w/x/", "./x"] {
+        let mut b = session("bad", "sw-0123abcd");
+        b.folder = Some(PathBuf::from(bad));
+        assert_eq!(claim(&d.0, &b).unwrap_err(), unreadable("bad"), "{bad:?}");
+        assert!(!path(&d.0, "bad").exists(), "{bad:?} was written");
+        let mut v = session("bad", "sw-0123abcd").to_json();
+        v["folder"] = bad.into();
+        std::fs::write(path(&d.0, "bad"), v.to_string()).unwrap();
+        assert!(read(&d.0, "bad").is_err(), "{bad:?} was read");
+        std::fs::remove_file(path(&d.0, "bad")).unwrap();
+    }
+    let mut v = session("num", "sw-0123abcd").to_json();
+    v["folder"] = 3.into();
+    std::fs::write(path(&d.0, "num"), v.to_string()).unwrap();
+    assert!(read(&d.0, "num").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_session_records_its_canonical_windows_folder() {
+    let mut s = session("eng", "sw-0123abcd");
+    s.folder = Some(PathBuf::from(r"C:\w\web app"));
+    assert_eq!(Session::from_json(&s.to_json()), Some(s.clone()));
+    for bad in [r"w\x", r"C:\w\..\x", r"C:\w\.\x", "C:x"] {
+        s.folder = Some(PathBuf::from(bad));
+        assert_eq!(Session::from_json(&s.to_json()), None, "{bad:?}");
+    }
+}
