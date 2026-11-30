@@ -179,13 +179,20 @@ fn a_test_run_locks_nothing_under_the_real_lock_root() {
     let dir = fixture_dir("mxit-");
     let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     private_env(&mut c, &dir);
+    // The root the child is given (the inherited gate root, else `<dir>/locks`): both halves check this one.
+    let private = c
+        .get_envs()
+        .find(|(k, _)| *k == mux_agent::state::lock::TEST_LOCKS)
+        .and_then(|(_, v)| v)
+        .map(std::path::PathBuf::from)
+        .expect("private_env names the lock root");
+    assert!(private.is_absolute(), "{private:?}");
     let out = c
         .args(["goal-keeper", &core])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let private = dir.join("locks");
     let lock = |root: &std::path::Path, key: &str| mux_agent::state::lock::lock_path(root, key);
     assert!(
         lock(&private, &keeper).is_file(),
