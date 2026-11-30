@@ -59,6 +59,60 @@ impl Drop for Stop {
     }
 }
 
+/// Stops `core` and removes its folder `dir`, that exact folder, only once the stop is confirmed: hc's stop succeeded
+/// and the core's pid, read with its start before the stop, has left the process table. `guard` (the test's own stop
+/// guard, if any) is dropped first, so nothing runs hc in the folder after it goes. A core that did not stop is left
+/// running and its folder kept, and the test fails naming the pid and the folder.
+fn stop_then_remove(
+    mut core: PrivateCore,
+    guard: Option<Stop>,
+    hc: &Path,
+    env: &OsEnv,
+    dir: &Path,
+) {
+    let pid = status(hc, env)["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "the core names no pid; its folder {} is kept",
+                dir.display()
+            )
+        });
+    let start = mux_agent::proc::host()
+        .row(pid)
+        .and_then(|r| r.start)
+        .unwrap_or_else(|| {
+            panic!(
+                "the core {pid}'s start cannot be read; its folder {} is kept",
+                dir.display()
+            )
+        });
+    assert!(
+        core.stop(),
+        "the core {pid} did not stop; its folder {} is kept",
+        dir.display()
+    );
+    drop(core);
+    drop(guard);
+    // Waited on the condition; the bound only catches a core that never exits.
+    let end = Instant::now() + Duration::from_secs(30);
+    while private_core::listed(pid, Some(start)) {
+        assert!(
+            Instant::now() < end,
+            "the core {pid} still runs after its stop; its folder {} is kept",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_dir_all(dir).unwrap_or_else(|e| {
+        panic!(
+            "the folder {} of the stopped core {pid}: {e}",
+            dir.display()
+        )
+    });
+}
+
 fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
     let end = Instant::now() + within;
     loop {
@@ -86,7 +140,7 @@ fn captured_calls_reach_a_core_the_fixture_started() {
     let first = status(&hc, &env);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(status(&hc, &env)["pid"], first["pid"]);
-    assert!(core.stop());
+    stop_then_remove(core, None, &hc, &env, &dir);
 }
 
 // Decision 2: the core `captured` started (its kill-on-close job closed since) and a feed run and cancelled leave the
@@ -99,7 +153,7 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
     let env = env_of(&core);
     // From the first start on, the core is stopped however this test ends; the fixture's own stop follows.
-    let _stop = Stop(hc.clone(), env.clone());
+    let guard = Stop(hc.clone(), env.clone());
     // The board's start step, as the board runs it.
     let started =
         spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
@@ -166,7 +220,7 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
         "{kinds:?}"
     );
     assert!(feed.contained(), "a feed process outside its job");
-    let guard = feed.pid();
+    let feed_guard = feed.pid();
     let at = Instant::now();
     feed.cancel();
     assert!(at.elapsed() <= Duration::from_secs(2), "{:?}", at.elapsed());
@@ -181,10 +235,10 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     );
     let table = mux_agent::proc::host().table().unwrap();
     assert!(
-        !table.iter().any(|r| r.pid == guard),
-        "the guard {guard} survived"
+        !table.iter().any(|r| r.pid == feed_guard),
+        "the guard {feed_guard} survived"
     );
-    assert!(core.stop());
+    stop_then_remove(core, Some(guard), &hc, &env, &dir);
 }
 
 #[cfg(unix)]
