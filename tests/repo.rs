@@ -357,10 +357,7 @@ fn scanner_flags_every_command_import() {
 #[test]
 fn every_captured_call_starts_in_its_own_process_group_on_windows() {
     let text = repo_file("src/spawn.rs");
-    let code: Vec<String> = text
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or("").trim_end().to_string())
-        .collect();
+    let code = rust_code_lines(&text);
     let squashed: String = code.join("\n").split_whitespace().collect();
     let windows = squashed
         .find("#[cfg(windows)]fnown_group(command:&mutCommand){")
@@ -379,40 +376,82 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
         ),
         "OWN_GROUP is not CREATE_NEW_PROCESS_GROUP"
     );
-    // The body of the function that starts at the line `start` (by its indentation: up to the line that closes it).
-    let body_of = |start: &str| -> Vec<String> {
-        let at = code
-            .iter()
-            .position(|l| l == start)
-            .unwrap_or_else(|| panic!("no function starts with {start:?}"));
-        let indent = start.len() - start.trim_start().len();
-        let close = format!("{}}}", " ".repeat(indent));
-        code[at + 1..]
-            .iter()
-            .take_while(|l| **l != close)
-            .cloned()
-            .collect()
-    };
     for (start, inner) in [("fn captured_kill(", 4), ("    fn start(", 8)] {
-        let body = body_of(start);
-        let call = format!("{}own_group(&mut command);", " ".repeat(inner));
-        let spawn = body
-            .iter()
-            .position(|l| l.contains("command.spawn()"))
-            .unwrap_or_else(|| panic!("{start} spawns nothing"));
-        let at = body[..spawn]
-            .iter()
-            .position(|l| *l == call)
-            .unwrap_or_else(|| {
-                panic!("{start} does not call own_group at its top level before it spawns")
-            });
-        // No attribute takes the call away on some target (`#[cfg(unix)]` above it).
-        assert!(
-            at == 0 || !body[at - 1].trim_start().starts_with("#["),
+        if let Err(e) = own_group_pin(&text, start, inner) {
+            panic!("{e}");
+        }
+    }
+}
+
+// The lines of `text` without their `//` comments (doc comments included) and trailing blanks.
+fn rust_code_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim_end().to_string())
+        .collect()
+}
+
+// The pin of one function of `text`: the function that starts at the line `start` calls `own_group(&mut command);` on a
+// line of its own, indented `inner` (its top level), before it spawns, and no attribute takes the call away.
+fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
+    let code = rust_code_lines(text);
+    // The body of the function, by its indentation: up to the line that closes it.
+    let at = code
+        .iter()
+        .position(|l| l == start)
+        .ok_or_else(|| format!("no function starts with {start:?}"))?;
+    let indent = start.len() - start.trim_start().len();
+    let close = format!("{}}}", " ".repeat(indent));
+    let body: Vec<&String> = code[at + 1..].iter().take_while(|l| **l != close).collect();
+    let call = format!("{}own_group(&mut command);", " ".repeat(inner));
+    let spawn = body
+        .iter()
+        .position(|l| l.contains("command.spawn()"))
+        .ok_or_else(|| format!("{start} spawns nothing"))?;
+    let at = body[..spawn]
+        .iter()
+        .position(|l| **l == call)
+        .ok_or_else(|| {
+            format!("{start} does not call own_group at its top level before it spawns")
+        })?;
+    // No attribute takes the call away on some target (`#[cfg(unix)]` above it). Rust applies an attribute across
+    // comment and blank lines (comments are blank here), so the line checked is the first code line above the call.
+    let above = body[..at].iter().rev().find(|l| !l.trim().is_empty());
+    match above {
+        Some(l) if l.trim_start().starts_with("#[") => Err(format!(
             "{start}'s own_group call has an attribute: {}",
-            body[at - 1]
+            l.trim()
+        )),
+        _ => Ok(()),
+    }
+}
+
+// The pin refuses an attribute above the call however far up it is: Rust applies it across comment and blank lines, so
+// `#[cfg(unix)]`, then a comment or a doc comment, then the call still takes the call away on Windows.
+#[test]
+fn the_own_group_pin_refuses_an_attribute_above_comment_lines() {
+    let source = |between: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n    #[cfg(unix)]\n{between}    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    assert_eq!(
+        own_group_pin(&source(""), "fn captured_kill(", 4).map_err(|_| ()),
+        Err(())
+    );
+    for between in [
+        "    // Its own group.\n",
+        "    /// Its own group.\n",
+        "\n",
+        "    // One.\n\n    //! Two.\n",
+    ] {
+        let refused = own_group_pin(&source(between), "fn captured_kill(", 4);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("attribute")),
+            "an attribute above {between:?} was let through: {refused:?}"
         );
     }
+    let plain = "fn captured_kill(\n    let mut command = Command::new(path);\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(plain, "fn captured_kill(", 4), Ok(()));
 }
 
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That

@@ -278,8 +278,13 @@ impl PrivateCore {
                     host.kill(opened);
                 }
             }
-            let gone =
-                |&(pid, start): &(u32, Option<i64>)| host.open(pid).map(|o| o.start) != start;
+            let gone = |&(pid, start): &(u32, Option<i64>)| {
+                exited(
+                    host.open(pid).map(|o| o.start),
+                    || host.table().ok(),
+                    (pid, start),
+                )
+            };
             let end = Instant::now() + Duration::from_secs(10);
             while !left.iter().all(gone) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(50));
@@ -379,6 +384,21 @@ pub fn still_listed(
                 .any(|r| r.pid == pid && (r.start.is_none() || r.start == start))
         })
         .collect()
+}
+
+/// Whether `process` (pid and start, read before a kill) is gone, given the start its pid opens with now (`opened`)
+/// and a process table read only when it does not open. A pid that opens with another start is another process; one
+/// that does not open is gone only when a table was read and does not list it (`still_listed`: a row of that pid
+/// whose start cannot be read is still that process). A failed table read proves nothing.
+pub fn exited(
+    opened: Option<i64>,
+    table: impl FnOnce() -> Option<Vec<mux_agent::proc::Row>>,
+    process: (u32, Option<i64>),
+) -> bool {
+    match opened {
+        Some(start) => Some(start) != process.1,
+        None => table().is_some_and(|t| still_listed(&t, &[process]).is_empty()),
+    }
 }
 
 /// Whether `pid` with `start` is in the process table now. Not whether the pid opens: on Windows a process that

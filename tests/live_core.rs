@@ -331,6 +331,48 @@ fn still_listed_decides_by_pid_and_start() {
     assert!(private_core::still_listed(&[], &killed).is_empty());
 }
 
+// The sweep's `exited` decides a holder gone only on proof: its pid opens as another process, or it does not open and a
+// table that was read lists neither that process nor that pid without a start. A pid that does not open while the table
+// still lists it (its start unreadable, or the same start) is still there, and so is one whose table read failed.
+#[test]
+fn a_holder_that_does_not_open_but_is_still_listed_has_not_exited() {
+    use mux_agent::proc::Row;
+    let row = |pid, start| Row {
+        pid,
+        ppid: 1,
+        start,
+        path: None,
+        argv: None,
+        image: None,
+    };
+    let held = (7, Some(100));
+    assert!(
+        !private_core::exited(None, || Some(vec![row(7, None)]), held),
+        "a listed pid whose start is unreadable was taken as exited"
+    );
+    assert!(!private_core::exited(
+        None,
+        || Some(vec![row(7, Some(100))]),
+        held
+    ));
+    assert!(
+        !private_core::exited(None, || None, held),
+        "a failed table read was taken as proof"
+    );
+    assert!(private_core::exited(
+        None,
+        || Some(vec![row(7, Some(200))]),
+        held
+    ));
+    assert!(private_core::exited(
+        None,
+        || Some(vec![row(8, Some(100))]),
+        held
+    ));
+    assert!(private_core::exited(Some(200), || None, held));
+    assert!(!private_core::exited(Some(100), || None, held));
+}
+
 // `wait_gone_in` reads the table again until it lists none of the processes, and returns at its bound with those it
 // still lists: never sooner, and never long after.
 #[test]
