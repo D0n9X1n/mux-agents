@@ -228,7 +228,8 @@ mod pty {
         pid: Option<(u32, Option<i64>)>,
         // The socket was found under this fixture's runtime folder: only then is the core it reached its own.
         proven: bool,
-        // How long one hc call may take.
+        // How long one hc call after the start may take. The start keeps the full budget: a slow runner must not
+        // turn a start that is still binding into a core that never bound.
         call: Duration,
     }
 
@@ -271,7 +272,12 @@ mod pty {
         }
 
         fn try_hc(&self, args: &[&str]) -> std::io::Result<spawn::Out> {
-            spawn::captured_env(&self.hc, args, self.call, &self.env)
+            let within = if args == ["server", "start"] {
+                Duration::from_secs(30)
+            } else {
+                self.call
+            };
+            spawn::captured_env(&self.hc, args, within, &self.env)
         }
 
         fn start(&mut self) {
