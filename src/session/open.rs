@@ -501,7 +501,15 @@ mod tests {
             strs(&mark("eng")),
             ["show-options", "-q", "-v", "-t", "=eng:", "@swarm-session"]
         );
-        let c = create_first("eng", "sw-0123abcd", "/w", "/s", &inert(), NONCE).unwrap();
+        let c = create_first(
+            "eng",
+            "sw-0123abcd",
+            &abs("/w"),
+            &abs("/s"),
+            &inert(),
+            NONCE,
+        )
+        .unwrap();
         assert!(
             strs(&c)
                 .windows(5)
@@ -512,6 +520,15 @@ mod tests {
 
     const NONCE: &str = "swn-0123456789abcdef0123456789abcdef";
 
+    /// An absolute folder on this OS: `/w` on Unix, `C:\w` on Windows.
+    fn abs(unix: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{}", unix.replace('/', "\\"))
+        } else {
+            unix.to_string()
+        }
+    }
+
     fn inert() -> Launch {
         Launch::new(&["/x/mux-agent", "standby"], false).unwrap()
     }
@@ -520,7 +537,9 @@ mod tests {
     // `remain-on-exit off` and the pane's token are set in one sequence, which reports the pane id alone.
     #[test]
     fn the_first_pane_is_an_inert_standby_with_its_token_in_one_sequence() {
-        let c = create_first("eng", "sw-0123abcd", "/w/web app", "/s", &inert(), NONCE).unwrap();
+        let (folder, state) = (abs("/w/web app"), abs("/s"));
+        let state_env = format!("MUX_AGENTS_STATE={state}");
+        let c = create_first("eng", "sw-0123abcd", &folder, &state, &inert(), NONCE).unwrap();
         let c = strs(&c);
         assert_eq!(
             &c[..15],
@@ -533,11 +552,11 @@ mod tests {
                 "-s",
                 "eng",
                 "-c",
-                "/w/web app",
+                folder.as_str(),
                 "-e",
                 "HC_SESSION=sw-0123abcd",
                 "-e",
-                "MUX_AGENTS_STATE=/s",
+                state_env.as_str(),
                 inert().line(),
                 ";"
             ]
@@ -553,11 +572,31 @@ mod tests {
                 "{want:?} in {c:?}"
             );
         }
-        assert!(create_first("eng", "sw-0123abcd", "/w", "/s", &inert(), "swn-x").is_none());
-        assert!(create_first("Eng", "sw-0123abcd", "/w", "/s", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-1", "/w", "/s", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-0123abcd", "w/x", "/s", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-0123abcd", "/w", "s", &inert(), NONCE).is_none());
+        assert!(
+            create_first(
+                "eng",
+                "sw-0123abcd",
+                &abs("/w"),
+                &abs("/s"),
+                &inert(),
+                "swn-x"
+            )
+            .is_none()
+        );
+        assert!(
+            create_first(
+                "Eng",
+                "sw-0123abcd",
+                &abs("/w"),
+                &abs("/s"),
+                &inert(),
+                NONCE
+            )
+            .is_none()
+        );
+        assert!(create_first("eng", "sw-1", &abs("/w"), &abs("/s"), &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "w/x", &abs("/s"), &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", &abs("/w"), "s", &inert(), NONCE).is_none());
     }
 
     // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.

@@ -802,8 +802,16 @@ mod tests {
         host.answer("display-message -p -t %7", 0, "1\n");
     }
 
+    impl World {
+        /// `rel` inside this world's temp folder: a canonical absolute path on every OS (it need not exist).
+        fn at(&self, rel: &str) -> PathBuf {
+            rel.split('/')
+                .fold(self._dir.path().to_path_buf(), |p, part| p.join(part))
+        }
+    }
+
     fn open(w: &World, host: &Fake, name: Option<&str>, folder: &str, inside: bool) -> Res<Reply> {
-        open_with(&w.ctx, host, name, Path::new(folder), inside, EXE)
+        open_with(&w.ctx, host, name, &w.at(folder), inside, EXE)
     }
 
     // A new folder: a session named after it, registered with the folder and a fresh core, made on the server with
@@ -813,12 +821,12 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        let r = open(&w, &host, None, "/x/web app", false).unwrap();
+        let r = open(&w, &host, None, "x/web app", false).unwrap();
         assert_eq!((r.name.as_str(), r.created), ("web-app", true));
         let rec = crate::session::read(&w.ctx.state_root, "web-app")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.folder.as_deref(), Some(Path::new("/x/web app")));
+        assert_eq!(rec.folder, Some(w.at("x/web app")));
         assert_eq!(rec.ui_pane.as_deref(), Some("%7"));
         assert_eq!(rec.mux_socket.as_deref(), Some("/run/u/tmux-501/default"));
         let core = rec.core.clone().unwrap();
@@ -872,7 +880,7 @@ mod tests {
         let host = Fake::default();
         host.answer("new-session", 0, "%7\n");
         host.answer("display-message -p -t %7", 0, "0\n");
-        let why = open(&w, &host, None, "/x/app", false).unwrap_err();
+        let why = open(&w, &host, None, "x/app", false).unwrap_err();
         assert!(why.message.contains("replaced"), "{why:?}");
         let rec = crate::session::read(&w.ctx.state_root, "app")
             .unwrap()
@@ -890,14 +898,14 @@ mod tests {
         host.answer_once("display-message -p -t %7", 0, "0\n");
         host.answer_once("display-message -p -t %7", 0, "0\n");
         host.answer("display-message -p -t %7", 0, "1\n");
-        let r = open(&w, &host, None, "/x/app", false).unwrap();
+        let r = open(&w, &host, None, "x/app", false).unwrap();
         assert!(r.created);
         assert_eq!(w.fakes.slept().len(), 2, "slept between reads only");
         let w = world();
         let host = Fake::default();
         host.answer("new-session", 0, "%7\n");
         host.answer("display-message -p -t %7", 0, "0\n");
-        assert!(open(&w, &host, None, "/x/app", false).is_err());
+        assert!(open(&w, &host, None, "x/app", false).is_err());
         assert_eq!(w.fakes.slept().len() as u64, SWAP_READS - 1);
         assert!(SWAP_READS * SWAP_EVERY.as_millis() as u64 <= 5_000);
     }
@@ -908,7 +916,7 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let core = crate::session::read(&w.ctx.state_root, "app")
             .unwrap()
             .unwrap()
@@ -918,7 +926,7 @@ mod tests {
         again.socket_up.set(true);
         again.answer("#{==:#{session_name},app}", 0, "11\n");
         again.answer("show-options -q -v -t =app:", 0, &format!("{core}\n"));
-        let r = open(&w, &again, None, "/x/app", false).unwrap();
+        let r = open(&w, &again, None, "x/app", false).unwrap();
         assert_eq!((r.name.as_str(), r.created), ("app", false));
         assert!(!again.called("new-session"));
         assert_eq!(*again.started.borrow(), [core]);
@@ -926,7 +934,7 @@ mod tests {
         let other = Fake::default();
         made(&other);
         assert_eq!(
-            open(&w, &other, None, "/y/app", false).unwrap().name,
+            open(&w, &other, None, "y/app", false).unwrap().name,
             "app-2"
         );
     }
@@ -937,13 +945,13 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let foreign = Fake::default();
         foreign.socket_up.set(true);
         // Named exactly, the core matched only by a global mark: no local mark.
         foreign.answer("#{==:#{session_name},app}", 0, "11\n");
         foreign.answer("show-options -q -v -t =app:", 0, "");
-        let why = open(&w, &foreign, None, "/x/app", false).unwrap_err();
+        let why = open(&w, &foreign, None, "x/app", false).unwrap_err();
         assert!(why.message.contains("not one of ours"), "{why:?}");
         assert!(!foreign.called("new-session"));
     }
@@ -954,10 +962,10 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let after = Fake::default();
         made(&after);
-        let r = open(&w, &after, Some("app"), "/x/app", false).unwrap();
+        let r = open(&w, &after, Some("app"), "x/app", false).unwrap();
         assert!(r.created);
         assert!(after.called("new-session"));
     }
@@ -968,7 +976,7 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        let r = open(&w, &host, None, "/x/app", true).unwrap();
+        let r = open(&w, &host, None, "x/app", true).unwrap();
         assert!(matches!(r.opened, Opened::Switched));
         assert!(host.called("switch-client -t =app"));
     }
@@ -979,13 +987,13 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let again = Fake::default();
         made(&again);
-        let r = open(&w, &again, Some("app"), "/y/other", false).unwrap();
+        let r = open(&w, &again, Some("app"), "y/other", false).unwrap();
         assert_eq!(
             r.notice.as_deref(),
-            Some("session app is recorded for /x/app")
+            Some(format!("session app is recorded for {}", w.at("x/app").display()).as_str())
         );
         assert_eq!(r.name, "app");
     }
@@ -996,10 +1004,10 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let changed = Fake::default();
         changed.other_id.set(true);
-        let why = open(&w, &changed, None, "/x/app", false).unwrap_err();
+        let why = open(&w, &changed, None, "x/app", false).unwrap_err();
         assert!(why.message.contains("another core"), "{why:?}");
         assert!(changed.calls.borrow().is_empty());
     }
@@ -1049,8 +1057,8 @@ mod tests {
         use crate::mux::Kind;
         let env = crate::ctx::Env::default();
         assert_eq!(
-            default_server(Kind::Tmux, &env, 501, false).as_deref(),
-            Ok("/tmp/tmux-501/default")
+            default_server(Kind::Tmux, &env, 501, false).map(PathBuf::from),
+            Ok(PathBuf::from("/tmp/tmux-501/default"))
         );
         assert_eq!(
             default_server(Kind::Rmux, &env, 0, true),
@@ -1114,6 +1122,36 @@ mod tests {
         assert_eq!(host.socket(), real.join("s").to_string_lossy());
     }
 
+    // The folder `open` records is what `canonical` returns on every OS (on Windows, canonicalize's `\\?\C:\...` with the
+    // verbatim prefix dropped). It passes the record's check and round-trips through the registry, and so does a
+    // path exactly as canonicalize returns it (the tests' temp folders keep the verbatim form on Windows).
+    #[test]
+    fn a_canonical_folder_passes_the_check_and_round_trips() {
+        let w = world();
+        let raw = std::fs::canonicalize(w._dir.path()).unwrap();
+        let folder = canonical(w._dir.path()).unwrap();
+        #[cfg(windows)]
+        assert!(!folder.to_string_lossy().starts_with(r"\\?\"), "{folder:?}");
+        for (n, f) in [raw, folder].into_iter().enumerate() {
+            assert!(registry::is_folder(&f), "{f:?}");
+            let name = format!("rt-{n}");
+            let s = Session {
+                name: name.clone(),
+                core: Some(format!("sw-0123abc{n}")),
+                core_id: format!("id-{n}"),
+                created_ms: 1,
+                folder: Some(f.clone()),
+                ..Session::default()
+            };
+            assert!(registry::claim(&w.ctx.state_root, &s).unwrap(), "{f:?}");
+            assert_eq!(
+                registry::read(&w.ctx.state_root, &name).unwrap(),
+                Some(s),
+                "{f:?}"
+            );
+        }
+    }
+
     // -Cwd must name a folder: a file, or nothing, refuses before anything starts.
     #[test]
     fn a_cwd_that_is_not_a_folder_refuses() {
@@ -1158,7 +1196,7 @@ mod tests {
         let w = world();
         let host = Fake::default();
         made(&host);
-        open(&w, &host, None, "/x/app", false).unwrap();
+        open(&w, &host, None, "x/app", false).unwrap();
         let core = crate::session::read(&w.ctx.state_root, "app")
             .unwrap()
             .unwrap()
@@ -1171,7 +1209,7 @@ mod tests {
         let rows = list_with(&w.ctx, &list).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["name"], "app");
-        assert_eq!(rows[0]["folder"], "/x/app");
+        assert_eq!(rows[0]["folder"], w.at("x/app").to_str().unwrap());
         // The folder /x/app does not exist on this host: missing, whatever its session.
         assert_eq!(rows[0]["state"], "missing");
         assert!(list.started.borrow().is_empty());
