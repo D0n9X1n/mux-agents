@@ -141,11 +141,9 @@ fn the_goal_verb_is_registered_with_its_forms() {
 fn the_goals_of_a_core_are_changed_under_its_lock_and_kept() {
     let fakes = crate::testing::Fakes::default();
     let mut ctx = fakes.ctx();
-    let root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("mxg-{}", crate::util::hex_id().unwrap()));
-    std::fs::create_dir_all(&root).unwrap();
+    // Removed on drop, a failed assert's too: no core runs here, only fakes.
+    let tmp = crate::testing::TempDir::new();
+    let root = tmp.path().to_path_buf();
     #[cfg(unix)]
     std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     ctx.state_root = root.clone();
@@ -175,7 +173,7 @@ fn the_goals_of_a_core_are_changed_under_its_lock_and_kept() {
         .unwrap()
         .unwrap();
     assert_eq!(after.agents["t1"].set_ms, 5);
-    drop(root);
+    drop(tmp);
 }
 
 // A person in pane %1 (the agents fixture), with a fake hc on its PATH.

@@ -416,6 +416,8 @@ fn an_exited_child_still_held_is_not_listed() {
         "an exited child is not listed while it is still held"
     );
     drop(child);
+    // The child exited and was waited for, and no core ever ran here: its folder goes, as its siblings' do.
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 // On the real process table, on every OS: a child running this binary's `hold` is listed until it exits (its
