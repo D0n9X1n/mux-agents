@@ -76,6 +76,29 @@ pub fn scrub(names: &[String], session: Option<&str>) -> Vec<String> {
     out
 }
 
+/// What `open` does with the multiplexer session of a registered name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// None of that name: make it.
+    Create,
+    /// Ours, on this server: attach or switch to it.
+    Ours,
+    /// Refused, with why: a session of that name that is not marked ours, or ours on another server.
+    Refused(&'static str),
+}
+
+/// From `has-session -t =<name>` (`exists`), the session's `@swarm-session` (`marked`), and whether this server is the
+/// one the registry records for it (`same_server`; true when nothing is recorded yet).
+pub fn found(exists: bool, marked: Option<&str>, same_server: bool) -> Found {
+    match (exists, marked == Some("1"), same_server) {
+        (false, _, true) => Found::Create,
+        (false, _, false) => Found::Refused("that session lives on another multiplexer server"),
+        (true, false, _) => Found::Refused("a session of that name is not one of ours"),
+        (true, true, false) => Found::Refused("that session lives on another multiplexer server"),
+        (true, true, true) => Found::Ours,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +162,19 @@ mod tests {
         assert!(!s.contains(&"HC_SESSION".to_string()));
         assert!(s.windows(4).any(|w| w == ["-t", "=eng:", "-u", "HC_SCOPE"]));
         assert!(scrub(&[], None).is_empty());
+    }
+
+    #[test]
+    fn open_takes_only_its_own_session_on_its_own_server() {
+        assert_eq!(found(false, None, true), Found::Create);
+        assert_eq!(found(true, Some("1"), true), Found::Ours);
+        assert!(
+            matches!(found(true, None, true), Found::Refused(w) if w.contains("not one of ours"))
+        );
+        assert!(matches!(found(true, Some("0"), true), Found::Refused(_)));
+        assert!(
+            matches!(found(true, Some("1"), false), Found::Refused(w) if w.contains("another"))
+        );
+        assert!(matches!(found(false, None, false), Found::Refused(w) if w.contains("another")));
     }
 }

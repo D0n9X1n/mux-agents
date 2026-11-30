@@ -409,6 +409,52 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// Spec B decision 1: `open` finds its session by exact name and mark. `=<name>` never matches a longer name by
+// prefix; a session of that name the user made (no `@swarm-session`) is refused; ours is found.
+#[cfg(unix)]
+#[test]
+fn open_finds_only_its_own_marked_session_by_exact_name() {
+    use mux_agent::session::open::{self, Found};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let look = |name: &str| {
+            let exists = server
+                .try_call(&["has-session", "-t", &format!("={name}")])
+                .status
+                .success();
+            let marked = exists.then(|| {
+                server
+                    .call(&[
+                        "show-options",
+                        "-qv",
+                        "-t",
+                        &format!("={name}:"),
+                        "@swarm-session",
+                    ])
+                    .trim()
+                    .to_string()
+            });
+            open::found(exists, marked.as_deref(), true)
+        };
+        // A longer name never answers for a shorter one.
+        server.call(&["new-session", "-d", "-s", "engx", "sh"]);
+        assert_eq!(look("eng"), Found::Create, "{mux:?}: =eng matched engx");
+        // The user's own session of that name: refused.
+        server.call(&["new-session", "-d", "-s", "eng", "sh"]);
+        assert!(matches!(look("eng"), Found::Refused(_)), "{mux:?}");
+        server.call(&["kill-session", "-t", "=eng"]);
+        let create = open::create("eng", "sw-0123abcd", "sh");
+        server.call(&create.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(look("eng"), Found::Ours, "{mux:?}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
