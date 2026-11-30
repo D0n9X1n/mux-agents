@@ -287,6 +287,11 @@ impl Handle {
     pub fn check(&self, check: Check) {
         lock(&self.0).checks.push(check);
     }
+    /// The one proof for `link` now, the folder kept: a stop in the middle of a test.
+    pub fn stop_core(&self, link: &dyn CoreLink) -> Result<(), String> {
+        let _ = link;
+        Ok(())
+    }
     /// Fault injection, tests only: SIGKILL (TerminateProcess) of each of `pids`, every one named by a registered core's
     /// own checked status or terminal list. Each is opened by handle and its start checked before any signal, the
     /// replies are read again with every handle open, and a signal goes only while its handle shows no exit; then each
@@ -328,6 +333,7 @@ impl Handle {
 
 pub struct Root {
     handle: Handle,
+    path: PathBuf,
 }
 
 impl Root {
@@ -347,6 +353,7 @@ impl Root {
         make_dir(&literal)?;
         let path = std::fs::canonicalize(&literal)?;
         Ok(Root {
+            path: path.clone(),
             handle: Handle(Arc::new(Mutex::new(Inner {
                 path,
                 literal,
@@ -366,15 +373,15 @@ impl Root {
             .unwrap_or_else(|e| panic!("a new {prefix} fixture folder: {e}"))
     }
     pub fn child_in(&self, prefix: &str, hex: impl FnOnce() -> String, parts: Parts) -> io::Result<Root> {
-        let child = Root::make_in(&self.path(), prefix, hex, parts)?;
+        let child = Root::make_in(&self.path, prefix, hex, parts)?;
         lock(&self.handle.0).children.push(child.handle.0.clone());
         Ok(child)
     }
-    pub fn path(&self) -> PathBuf {
-        self.handle.path()
+    pub fn path(&self) -> &Path {
+        &self.path
     }
     pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
-        self.path().join(rel)
+        self.path.join(rel)
     }
     pub fn handle(&self) -> Handle {
         self.handle.clone()

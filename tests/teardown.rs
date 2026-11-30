@@ -291,7 +291,7 @@ fn a_stop_failure_keeps_the_folder_and_names_the_pid_and_the_folder() {
     let core = FakeCore::new(&w.log, vec![status(7)]);
     core.stop_fails.store(true, Ordering::SeqCst);
     child.handle().core(core.clone());
-    let path = child.path();
+    let path = child.path().to_path_buf();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(child)))
         .expect_err("a kept folder must fail the test");
     let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -590,4 +590,21 @@ fn a_real_watch_that_saw_the_exit_refuses_the_signal() {
     let why = watch.signal().expect_err("signalled a process whose exit was seen");
     assert!(why.contains("exit"), "{why}");
     child.wait().unwrap();
+}
+
+// A stop in the middle of a test is the same proof as a release's, and keeps the folder; a failed one names the pid.
+#[test]
+fn a_stop_mid_test_runs_the_one_proof_and_keeps_the_folder() {
+    let w = World::new();
+    let root = w.root();
+    let core = FakeCore::new(&w.log, vec![status(7)]);
+    root.handle().core(core.clone());
+    assert_eq!(root.handle().stop_core(core.as_ref()), Ok(()));
+    assert_eq!(said(&w.log), ["status", "watch 7", "status", "stop", "exited 7"]);
+    assert!(root.path().is_dir());
+    core.stop_fails.store(true, Ordering::SeqCst);
+    let why = root.handle().stop_core(core.as_ref()).expect_err("a failed stop");
+    assert!(why.contains("pid 7"), "{why}");
+    core.stop_fails.store(false, Ordering::SeqCst);
+    assert_eq!(root.release(), Verdict::Gone);
 }
