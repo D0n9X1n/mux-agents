@@ -78,7 +78,11 @@ pub fn read_line<S: Read + Timed>(
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(Failed::TimedOut)?;
-        stream.read_within(left).map_err(|_| Failed::TimedOut)?;
+        match stream.read_within(left) {
+            Ok(()) => {}
+            Err(e) if is_timeout(&e) => return Err(Failed::TimedOut),
+            Err(_) => return Err(Failed::Down),
+        }
         match stream.read(&mut buf) {
             Ok(0) => return Err(Failed::Down),
             Ok(n) => pending.extend_from_slice(&buf[..n]),
@@ -102,10 +106,34 @@ pub trait Timed {
     fn read_within(&mut self, d: Duration) -> std::io::Result<()>;
 }
 
+/// Waits by `poll` for the socket to be readable (bytes, or the peer's close), at most `d`: a timeout is `TimedOut`.
+/// Not a read timeout (`SO_RCVTIMEO`): macOS refuses to set one once the peer has closed (EINVAL), though its reply
+/// is still there to read, so a short call's answer would be lost.
 #[cfg(unix)]
 impl Timed for std::os::unix::net::UnixStream {
     fn read_within(&mut self, d: Duration) -> std::io::Result<()> {
-        self.set_read_timeout(Some(d))
+        use std::os::fd::AsRawFd;
+        let end = Instant::now() + d;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let mut pfd = libc::pollfd {
+                fd: self.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: one live pollfd for the call.
+            match unsafe { libc::poll(&mut pfd, 1, ms) } {
+                n if n > 0 => return Ok(()),
+                0 => return Err(std::io::ErrorKind::TimedOut.into()),
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -482,6 +510,26 @@ mod tests {
         assert_eq!(got, Ok(b"{\"a\":1}".to_vec()));
     }
 
+    // A core that answers and closes at once (a short call's connection): the reply is read even when the close
+    // lands before the read starts. macOS refuses a read timeout on a socket whose peer has closed (EINVAL); that must
+    // never read as no answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_from_a_core_that_already_closed_is_read() {
+        use std::io::Write;
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.write_all(b"{\"a\":1}\n").unwrap();
+        drop(theirs);
+        let mut c = Conn {
+            stream: ours,
+            pending: Vec::new(),
+        };
+        assert_eq!(
+            c.next_line(Instant::now() + Duration::from_secs(5)),
+            Ok(b"{\"a\":1}".to_vec())
+        );
+    }
+
     #[test]
     fn notifications_are_events_heartbeats_or_missed() {
         let ev = br#"{"jsonrpc":"2.0","method":"event","params":{"seq":2,"terminal":"t1","type":"status"}}"#;
@@ -508,24 +556,23 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn listener() -> (std::path::PathBuf, std::os::unix::net::UnixListener) {
-        let dir = std::env::temp_dir().join(format!("mxr-{}", crate::util::hex_id().unwrap()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("c.sock");
+    // A listener in a folder removed when the test ends (the folder held by the caller), a failed assert's included.
+    fn listener() -> (
+        crate::testing::TempDir,
+        std::path::PathBuf,
+        std::os::unix::net::UnixListener,
+    ) {
+        let tmp = crate::testing::TempDir::new();
+        let path = tmp.path().join("c.sock");
         let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        (path, l)
-    }
-
-    #[cfg(unix)]
-    fn cleanup(path: &std::path::Path) {
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        (tmp, path, l)
     }
 
     #[cfg(unix)]
     #[test]
     fn a_call_gets_its_answer_and_keeps_what_follows() {
         use std::io::BufRead;
-        let (path, l) = listener();
+        let (_tmp, path, l) = listener();
         let server = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut r = std::io::BufReader::new(s.try_clone().unwrap());
@@ -550,13 +597,13 @@ mod tests {
         let next = c.next_line(deadline).unwrap();
         assert_eq!(note(&next), Some(Note::Heartbeat(1)));
         server.join().unwrap();
-        cleanup(&path);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_missing_socket_is_down_and_starts_nothing() {
-        let dir = std::env::temp_dir().join(format!("mxr-{}", crate::util::hex_id().unwrap()));
+        let tmp = crate::testing::TempDir::new();
+        let dir = tmp.path().join("none");
         let path = dir.join("none.sock");
         let deadline = Instant::now() + Duration::from_secs(2);
         assert_eq!(connect(&path, deadline).err(), Some(Failed::Down));
@@ -566,7 +613,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_silent_core_times_out_by_the_deadline() {
-        let (path, l) = listener();
+        let (_tmp, path, l) = listener();
         let held = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             std::thread::sleep(Duration::from_millis(1500));
@@ -585,14 +632,13 @@ mod tests {
             begun.elapsed()
         );
         held.join().unwrap();
-        cleanup(&path);
     }
 
     // A listener whose accept queue is full and that never accepts: the connect itself is bounded by the deadline.
     #[cfg(unix)]
     #[test]
     fn a_full_accept_queue_never_holds_the_connect_past_its_deadline() {
-        let (path, l) = listener();
+        let (_tmp, path, l) = listener();
         // Fill the backlog with connections nobody accepts.
         let mut fill = Vec::new();
         for _ in 0..512 {
@@ -611,13 +657,12 @@ mod tests {
         }
         drop(fill);
         drop(l);
-        cleanup(&path);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_reply_line_is_bounded() {
-        let (path, l) = listener();
+        let (_tmp, path, l) = listener();
         let server = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let chunk = vec![b'x'; 64 * 1024];
@@ -635,7 +680,6 @@ mod tests {
         );
         drop(c);
         server.join().unwrap();
-        cleanup(&path);
     }
 
     #[cfg(windows)]

@@ -143,7 +143,7 @@ fn hello_with(
         std::time::Duration,
     ) -> std::io::Result<std::os::unix::net::UnixStream>,
 ) -> Option<String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let deadline = std::time::Instant::now() + timeout;
     let left = || {
         deadline
@@ -164,19 +164,10 @@ fn hello_with(
     stream
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
         .ok()?;
-    // One reply line, read against one deadline (each read waits only what is left), bounded in size.
-    let mut line = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !line.contains(&b'\n') {
-        stream.set_read_timeout(Some(left()?)).ok()?;
-        let n = stream.read(&mut buf).ok()?;
-        if n == 0 || line.len() + n > 64 * 1024 {
-            return None;
-        }
-        line.extend_from_slice(&buf[..n]);
-    }
-    let end = line.iter().position(|&b| b == b'\n')?;
-    let v: serde_json::Value = serde_json::from_slice(&line[..end]).ok()?;
+    // One reply line, read against the same deadline by the raw client's bounded reader (a poll, so a core that
+    // answered and closed at once is still read).
+    let line = crate::goals::rpc::read_line(&mut stream, &mut Vec::new(), deadline).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&line).ok()?;
     // The response to this request: JSON-RPC 2.0, id 1, a result and no error (a reply with both, or with
     // neither, is no hello).
     if v["jsonrpc"] != "2.0"
@@ -264,8 +255,9 @@ mod tests {
     #[test]
     fn hello_reads_the_core_id_and_a_stopped_core_answers_nothing() {
         use std::io::{BufRead, Write};
-        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Removed when the test ends, a failed assert's included.
+        let tmp = crate::testing::TempDir::new();
+        let dir = tmp.path().to_path_buf();
         let sock = dir.join("c.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let server = std::thread::spawn(move || {
@@ -292,7 +284,6 @@ mod tests {
             None,
             "a stopped core answers nothing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A reply that is not the response to this hello (another id, not JSON-RPC 2.0) is no hello; a stalled endpoint
@@ -301,8 +292,9 @@ mod tests {
     #[test]
     fn hello_takes_only_its_own_reply_within_its_deadline() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Removed when the test ends, a failed assert's included.
+        let tmp = crate::testing::TempDir::new();
+        let dir = tmp.path().to_path_buf();
         for reply in [
             &b"{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"core\":{\"id\":\"core-a\"}}}\n"[..],
             b"{\"id\":1,\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
@@ -341,7 +333,6 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A core whose accept queue is full and which never accepts: the connect itself is bounded by the deadline. A
@@ -351,8 +342,9 @@ mod tests {
     #[test]
     fn hello_gives_up_on_a_full_accept_queue_at_its_deadline() {
         use std::os::fd::AsRawFd;
-        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Removed when the test ends, a failed assert's included.
+        let tmp = crate::testing::TempDir::new();
+        let dir = tmp.path().to_path_buf();
         let sock = dir.join("full.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         // SAFETY: a live listening socket; listen may be called again to change its backlog.
@@ -382,7 +374,6 @@ mod tests {
         );
         drop(queued);
         drop(listener);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A connect that finishes only as the deadline passes: no time is left to write in, so hello gives up and writes

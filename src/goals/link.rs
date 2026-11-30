@@ -161,12 +161,18 @@ mod tests {
     // the given notification lines and keeps that connection open, as a real core does. Each accepted connection is
     // served on its own thread, so a held subscription never delays another call. The handle answers the methods
     // seen, once the client sends `done` or at the 60 s bound.
-    fn fake(notes: Vec<Value>) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+    fn fake(
+        notes: Vec<Value>,
+    ) -> (
+        crate::testing::TempDir,
+        PathBuf,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, mpsc};
-        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("c.sock");
+        // The folder is the caller's to hold: removed when the test ends, a failed assert's included.
+        let tmp = crate::testing::TempDir::new();
+        let path = tmp.path().join("c.sock");
         let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<String>();
@@ -204,10 +210,9 @@ mod tests {
             // One connect wakes the acceptor so it sees `stop`.
             let _ = std::os::unix::net::UnixStream::connect(&wake);
             let _ = acceptor.join();
-            let _ = std::fs::remove_dir_all(&dir);
             methods
         });
-        (path, t)
+        (tmp, path, t)
     }
 
     // One connection of the fake core: its request answered; a subscription then held open until the fake stops (at
@@ -260,7 +265,7 @@ mod tests {
 
     #[test]
     fn calls_and_events_reach_the_core_and_come_back() {
-        let (path, t) = fake(vec![
+        let (_tmp, path, t) = fake(vec![
             event(1, "status"),
             event(2, "status"),
             json!({"jsonrpc": "2.0", "method": "heartbeat", "params": {"seq": 2}}),
@@ -304,7 +309,8 @@ mod tests {
 
     #[test]
     fn a_core_that_is_not_there_answers_nothing_and_starts_nothing() {
-        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
+        let tmp = crate::testing::TempDir::new();
+        let dir = tmp.path().join("none");
         let mut link = Link::new(dir.join("none.sock"));
         assert_eq!(link.hello(), None);
         assert_eq!(link.terminals(), None);
