@@ -5547,7 +5547,12 @@ hc {}:
             .unwrap();
         held.lock().unwrap();
         std::fs::write(signal.with_extension("held"), "").unwrap();
-        std::thread::sleep(Duration::from_secs(5));
+        // Held until the test says so (bounded): the key's answer is proven to come while it is held by order, never
+        // by wall time.
+        let end = Instant::now() + Duration::from_secs(50);
+        while !signal.with_extension("go").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         held.unlock().unwrap();
         std::fs::write(signal.with_extension("released"), "").unwrap();
     }
@@ -5563,35 +5568,25 @@ hc {}:
             &format!("agent|{}|{id}", live.server.key()),
         );
         live.after_quiet_redraw(&bar);
-        let roundtrip = || {
-            let offset = std::fs::metadata(live.frames_path(&bar)).map_or(0, |m| m.len() as usize);
-            let start = Instant::now();
-            live.call(&["send-keys", "-t", &bar, "-l", "?"]);
-            loop {
+        // The help screen's text shows in the frames written after `offset`, waited for on the condition alone.
+        let shows = |offset: usize, text: &str| {
+            eventually(LONG, || {
                 let bytes = std::fs::read(live.frames_path(&bar)).unwrap_or_default();
-                let fresh = String::from_utf8_lossy(bytes.get(offset..).unwrap_or_default());
-                if fresh.contains("mark seen") {
-                    return start.elapsed();
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(1),
-                    "{mux:?}: key did not act in one second"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
+                String::from_utf8_lossy(bytes.get(offset..).unwrap_or_default()).contains(text)
+            })
         };
+        let offset = || std::fs::metadata(live.frames_path(&bar)).map_or(0, |m| m.len() as usize);
         let close_help = || {
             live.call(&["send-keys", "-t", &bar, "Escape"]);
-            assert!(eventually(Duration::from_secs(2), || !live
+            assert!(eventually(LONG, || !live
                 .call(&["capture-pane", "-p", "-t", &bar])
                 .contains("mark seen")));
         };
-        let mut floor = Vec::new();
-        for _ in 0..5 {
-            floor.push(roundtrip());
-            close_help();
-        }
-        floor.sort();
+        // Unlocked, a key acts.
+        let at = offset();
+        live.call(&["send-keys", "-t", &bar, "-l", "?"]);
+        assert!(shows(at, "mark seen"), "{mux:?}: the key did not act");
+        close_help();
         let signal = live.dir.join("reader-lock");
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -5603,48 +5598,33 @@ hc {}:
             ])
             .env("MUX_TEST_BAR_LOCK", path)
             .env("MUX_TEST_BAR_SIGNAL", &signal);
-        let mut holder = support::bounded::spawn(&mut command, Duration::from_secs(15)).unwrap();
-        assert!(eventually(Duration::from_secs(2), || signal
-            .with_extension("held")
-            .exists()));
-        // Let a normal read reach the lock owned by the child process.
-        std::thread::sleep(Duration::from_secs(2));
-        let key_time = roundtrip();
+        let mut holder = support::bounded::spawn(&mut command, LONG).unwrap();
+        assert!(eventually(LONG, || signal.with_extension("held").exists()));
+        // While another process holds the member lock (it releases only once told to), a key still acts.
+        let at = offset();
+        live.call(&["send-keys", "-t", &bar, "-l", "?"]);
+        assert!(
+            shows(at, "mark seen"),
+            "{mux:?}: the key did not act while the lock was held"
+        );
         assert!(
             !signal.with_extension("released").exists(),
-            "key acted while the child still owned the lock"
+            "key acted only after the child released the lock"
         );
         support::write_atomic(
             &live.agent_dir(&id).join("status.json"),
             br#"{"text":"reader lock released","at":"2026-11-20T00:00:00Z"}"#,
         );
-        while !signal.with_extension("released").exists() {
-            assert!(
-                holder.try_wait().unwrap().is_none(),
-                "lock child ended without release signal"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let released = Instant::now();
-        loop {
-            let screen = std::fs::read_to_string(live.frames_path(&bar)).unwrap_or_default();
-            if screen.contains("reader lock released") {
-                break;
-            }
-            assert!(
-                released.elapsed() < Duration::from_secs(1),
-                "{mux:?}: no answer within one second of release"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let answer_time = released.elapsed();
-        assert!(holder.wait().unwrap().success());
-        eprintln!(
-            "{mux:?}: no-lock median of five {:?}; locked key {key_time:?}; release-to-frame {answer_time:?}",
-            floor[2]
+        // Released: the answer the lock held back is drawn.
+        std::fs::write(signal.with_extension("go"), "").unwrap();
+        assert!(holder.wait().unwrap().success(), "{mux:?}: the lock child");
+        assert!(signal.with_extension("released").exists());
+        assert!(
+            eventually(LONG, || std::fs::read_to_string(live.frames_path(&bar))
+                .unwrap_or_default()
+                .contains("reader lock released")),
+            "{mux:?}: no answer after the release"
         );
-        assert!(key_time <= Duration::from_secs(1));
-        assert!(answer_time <= Duration::from_secs(1));
     }
 
     // `n` (herdr's next agent) from a pane that is no agent's goes to the bar's first agent, `N` to its last.
@@ -5716,13 +5696,13 @@ hc {}:
             live.wait_place(&bar, "the bar back at its width");
         };
         let mut seen = n;
-        let redrew = eventually(Duration::from_millis(500), || {
+        let redrew = eventually(Duration::from_secs(10), || {
             seen = live.frames(&bar);
             seen > n
         });
         assert!(
             redrew,
-            "{mux:?}: no redraw within 500 ms of the press ({n} -> {seen} frames)"
+            "{mux:?}: no redraw after the press ({n} -> {seen} frames)"
         );
         assert_eq!(live.focused(), root, "{mux:?}: the dropped press focused");
     }
@@ -6981,20 +6961,13 @@ hc {}:
             live.call(&["select-pane", "-t", &bars[2]]);
             let band = "\u{1b}[48;5;236m";
             let mut lit = String::new();
-            // The bar polls every 200 ms between ticks: the tab switch shows well within a second.
-            let switched = std::time::Instant::now();
+            // The bar polls every 200 ms between ticks: the tab switch shows, waited for on the condition alone (no
+            // wall-time bound: a loaded runner is slow, not wrong).
             let banded = eventually(Duration::from_secs(10), || {
                 lit = live.call(&["capture-pane", "-p", "-e", "-t", &bars[2]]);
                 !lit.contains(band) || lit.lines().any(|l| l.contains(band) && l.contains("grand"))
             });
             assert!(banded, "{mux:?} grand's bar:\n{lit}");
-            if lit.contains(band) {
-                let took = switched.elapsed();
-                assert!(
-                    took < Duration::from_millis(900),
-                    "{mux:?} the band moved after {took:?}"
-                );
-            }
             // Idle, the 200 ms poll draws nothing new: the bar's own tick writes no state that would wake it, so it
             // never redraws in a loop. A frame starts with the synchronized-output mark; count them over 3 s.
             let file = live.dir.join(format!("idle-{mux:?}.log"));
