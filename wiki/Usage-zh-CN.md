@@ -142,7 +142,7 @@ function rr { if (-not $args) { Write-Error 'usage: rr <name>'; return } & $env:
 
 侧边栏的宽度取 `@mux-agents-sidebar-min` 列（1-9999，默认 40）与窗口的 `@mux-agents-sidebar-percent`（1-100，默认 20）中较大的一个；可用 `set -g` 设置，也可按会话、窗口或窗格设置。当某个代理开始需要你，或者结束了，而你没有在看它时，侧边栏会显示 `mux-agents: w2 needs you` 5 秒；`@mux-agents-alerts` 设为 `off` 时不发送，设为 `blocked` 时只提示需要你的代理。
 
-Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它：它的对话启动不会打开侧边栏，从它运行 `/mux-agents:sidebar`、`spawn`、`placement` 和 `focus` 会以 `background` 拒绝。要在你查看该会话的窗口中显示侧边栏，请在该窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（如果查看器占满了窗口，先用 `split-window` 分出一个）。要启动或聚焦智能体，请在 tmux 或 rmux 窗格中启动 Claude Code。
+Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它：它的对话启动不会打开侧边栏，从它运行 `/mux-agents:sidebar`、`spawn`、`placement` 和 `focus` 会以 `background` 拒绝。要在你查看该会话的窗口中显示侧边栏，请在该窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（如果查看器占满了窗口，先用 `split-window` 分出一个）。要启动或聚焦智能体，请在 tmux 或 rmux 窗格中启动 Claude Code。mux-agents 通过其上方的 `claude --bg-pty-host` 进程，或已设置的 `CLAUDE_JOB_DIR`，识别后台会话，且仅在无法证明它位于某个窗格之下时才这样判断；`CLAUDE_CODE_CHILD_SESSION` 不是后台会话的标志，因为 Claude Code 会在每个工具 shell 中设置它。无法读取进程表时，拒绝仍为 `endpoint` 或 `caller`。
 
 侧边栏是 `sidebar` 启动的那个进程，而不是它的 `@agent-role sidebar` 标签，所以只带有该标签的窗格绝不会被关闭：`sidebar`、`sidebar -Close` 和 spawn 都会拒绝并指出它。用 `kill-pane -t <pane>` 关闭它；如果它是你自己的窗格，用 `set-option -p -u -t <pane> @agent-role` 清除标签。
 
