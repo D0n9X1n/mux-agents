@@ -277,10 +277,12 @@ pub struct Resume {
     pub back: Option<String>,
     pub core: Option<String>,
     pub notice: Option<String>,
+    /// The registered session the board shows (`board <name>`), so the next board shows it too.
+    pub session: Option<String>,
 }
 
 impl Resume {
-    /// As the board's hidden values: `-Select`, `-Seen t1=3,t4=1`, `-Back`, `-Core`, `-Notice`.
+    /// As the board's hidden values: `-Select`, `-Seen t1=3,t4=1`, `-Back`, `-Core`, `-Notice`, `-Session`.
     pub fn to_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         let mut put = |name: &str, value: Option<String>| {
@@ -295,6 +297,7 @@ impl Resume {
         put("Back", self.back.clone());
         put("Core", self.core.clone());
         put("Notice", self.notice.clone());
+        put("Session", self.session.clone());
         args
     }
 
@@ -315,6 +318,7 @@ impl Resume {
             back: value("Back"),
             core: value("Core"),
             notice: value("Notice"),
+            session: value("Session"),
         }
     }
 }
@@ -339,7 +343,32 @@ struct Setup<'a> {
     keys: &'a Keymap,
 }
 
-/// `mux-agent board`: the default core's agents, live, until `q` or Esc. Needs a terminal on stdin and stdout.
+/// Whether the board's own pane `pane` is in session `s` and the server finds that session marked with its own core
+/// (the lookup's rule, compared inside the server: `open::probe_pane` and the session-local mark). Never outside a pane.
+fn in_session(ctx: &Ctx, pane: &str, s: &crate::session::Session) -> bool {
+    let core = s.core.as_deref().unwrap_or_default();
+    let (Some(probe), Some(mark)) = (
+        crate::session::open::probe_pane(pane, &s.name, core),
+        crate::session::open::mark_pane(pane),
+    ) else {
+        return false;
+    };
+    let run = |args: Vec<std::ffi::OsString>| {
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::mux::native(ctx, &args, true)
+            .ok()
+            .filter(|o| o.code == 0)
+            .map(|o| o.stdout.into_bytes())
+    };
+    crate::session::open::lookup(run(probe).as_deref(), run(mark).as_deref(), cfg!(windows))
+        .is_ok_and(|(_, ours)| ours)
+}
+
+/// `mux-agent board [<name>]`: a core's agents (a session's, or the default core's), live, until `q` or Esc. Needs a terminal on stdin and stdout.
 pub fn board(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
@@ -347,14 +376,44 @@ pub fn board(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     {
         return refuse(2, "usage", "board needs a terminal");
     }
-    // Every hc call gets the process environment as the OS has it, with no HC_* (decision 1).
-    let env = hcenv::default_env_os(std::env::vars_os());
-    // Found on PATH and its version checked with that environment.
+    // Found on PATH; its version checked with no HC_* at all.
     let hc = crate::hc::locate(ctx)?;
-    let version = spawn::captured_env(&hc, &["--version"], CALL, &env);
-    if !version.is_ok_and(|out| out.code == 0 && crate::hc::version_ok(&out.stdout)) {
+    let bare = hcenv::default_env_os(std::env::vars_os());
+    if !spawn::captured_env(&hc, &["--version"], CALL, &bare)
+        .is_ok_and(|out| out.code == 0 && crate::hc::version_ok(&out.stdout))
+    {
         return refuse(1, "hc", crate::hc::INSTALL);
     }
+    // The core the board shows (spec B decision 1): `board <name>` (or the session a takeover carried), else the
+    // session this pane is in when the server finds it marked with its core, else `default`; every inherited HC_*
+    // dropped and only that session's set. Its core is started once and must answer with its registered id.
+    let mut resume = Resume::from_request(request);
+    let name = request
+        .positional
+        .first()
+        .cloned()
+        .or_else(|| resume.session.clone());
+    let registered = crate::session::list(&ctx.state_root)?;
+    let pane = ctx.env.get("TMUX_PANE").unwrap_or("").to_string();
+    let marked = |s: &crate::session::Session| in_session(ctx, &pane, s);
+    let status = |env: &[(std::ffi::OsString, std::ffi::OsString)]| {
+        let _ = spawn::captured_start(&hc, &["server", "start"], CALL, env);
+        spawn::captured_env(&hc, &["server", "status", "--json"], CALL, env)
+            .ok()
+            .filter(|o| o.code == 0)
+            .map(|o| o.stdout)
+    };
+    let (env, session) = match hcenv::resolve(
+        name.as_deref(),
+        &registered,
+        &marked,
+        status,
+        std::env::vars_os(),
+    ) {
+        Ok(chosen) => chosen,
+        Err(why) => return refuse(1, "session", &why),
+    };
+    resume.session = session;
     let setup = Setup {
         ctx,
         hc: &hc,
@@ -365,7 +424,6 @@ pub fn board(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         },
         keys: &Keymap::default(),
     };
-    let resume = Resume::from_request(request);
     // Unix: one board per process; a takeover becomes `take` (exec), which becomes a board again, so nothing of
     // this one goes on.
     #[cfg(unix)]
@@ -519,7 +577,11 @@ fn run_board(setup: &Setup, resume: &Resume) -> Res<(Ended, Map<String, Value>)>
                 }
                 Cmd::Attach { address, observe } => {
                     // The keys after it are the agent's or nobody's: the board reads no more.
-                    take = carried.map(|resume| (address, observe, resume));
+                    // The next board shows the same session as this one.
+                    take = carried.map(|mut next| {
+                        next.session = resume.session.clone();
+                        (address, observe, next)
+                    });
                     break;
                 }
             }
@@ -575,6 +637,7 @@ fn decide(s: &Shared, event: Event, cursor: &mut Cursor) -> (Cmd, Option<Resume>
             back: None,
             core: s.core.clone(),
             notice: None,
+            session: None,
         }),
         _ => None,
     };
@@ -658,7 +721,14 @@ pub fn take_main(args: &[String]) -> Option<i32> {
     if verb != "take" || dash != "--" {
         return None;
     }
-    let env = hcenv::default_env_os(std::env::vars_os());
+    let carried = parse_resume(rest);
+    // The carried session's own core (its record), else the default core; every inherited HC_* dropped.
+    let session = carried.session.as_deref().and_then(|name| {
+        let env = crate::ctx::Env::from_os(std::env::vars_os());
+        let root = crate::state::root::root(&env, crate::state::root::HOST).ok()?;
+        crate::session::read(&root, name).ok().flatten()
+    });
+    let env = hcenv::env_of(session.as_ref(), std::env::vars_os());
     let path = env
         .iter()
         .find(|(k, _)| k == "PATH")
@@ -668,7 +738,7 @@ pub fn take_main(args: &[String]) -> Option<i32> {
         .iter()
         .find_map(|name| crate::mux::find_on_path(name, &path));
     let exe = std::env::current_exe().ok()?;
-    let mut resume = parse_resume(rest);
+    let mut resume = carried;
     resume.core = Some(core.clone());
     let resume = match found {
         Some(hc) => take_once(&hc, &env, address, observe == "1", resume),
@@ -704,6 +774,7 @@ fn parse_resume(rest: &[String]) -> Resume {
             "-Back" => resume.back = Some(value.clone()),
             "-Core" => resume.core = Some(value.clone()),
             "-Notice" => resume.notice = Some(value.clone()),
+            "-Session" => resume.session = Some(value.clone()),
             _ => {}
         }
     }
@@ -772,6 +843,7 @@ mod tests {
             back: Some("t1".into()),
             core: Some("abc".into()),
             notice: Some("the attach ended with 137".into()),
+            session: Some("eng".into()),
         };
         let args = resume.to_args();
         assert_eq!(
@@ -786,7 +858,9 @@ mod tests {
                 "-Core",
                 "abc",
                 "-Notice",
-                "the attach ended with 137"
+                "the attach ended with 137",
+                "-Session",
+                "eng"
             ]
         );
         #[cfg(unix)]
@@ -824,6 +898,7 @@ mod tests {
                 back: None,
                 core: Some("core-b".into()),
                 notice: None,
+                session: None,
             })
         );
         let (cmd, resume) = decide(&s, Event::Down, &mut cursor);

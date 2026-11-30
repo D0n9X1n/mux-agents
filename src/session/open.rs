@@ -179,6 +179,27 @@ pub fn probe(name: &str, core: &str) -> Option<Vec<OsString>> {
     )
 }
 
+/// `probe` for the session pane `pane` is in (the board's own pane): the same two bytes, compared inside the server.
+pub fn probe_pane(pane: &str, name: &str, core: &str) -> Option<Vec<OsString>> {
+    if !crate::session::panes::pane_id(pane) {
+        return None;
+    }
+    let mut args = probe(name, core)?;
+    args[3] = pane.into();
+    Some(args)
+}
+
+/// `mark` read through `pane`: the mark of the session that pane is in (a pane target resolves its session; tmux 3.8,
+/// tmux 3.2a and rmux 0.10, measured), never a global one.
+pub fn mark_pane(pane: &str) -> Option<Vec<OsString>> {
+    crate::session::panes::pane_id(pane).then(|| {
+        ["show-options", "-q", "-v", "-t", pane, "@swarm-session"]
+            .iter()
+            .map(OsString::from)
+            .collect()
+    })
+}
+
 /// The session's own `@swarm-session`: no `-g` and no `-A`, so a global mark never shows (on tmux 3.8, tmux 3.2a and
 /// rmux 0.10 `#{@swarm-session}` shows a global one in every session; this is empty there, measured); `-q`, so an
 /// unset mark is empty, not an error. Only whether it is empty is used: its bytes are compared by `probe`.
@@ -833,6 +854,29 @@ mod tests {
         );
         assert!(probe("Eng", CORE).is_none());
         assert!(probe("eng", "sw-1;x").is_none());
+    }
+
+    // The board's own pane: the same two bytes, evaluated for the session that pane is in, and that session's own mark
+    // read through the pane (show-options of a pane target resolves its session; measured on all three).
+    #[test]
+    fn the_pane_probe_asks_about_the_session_the_pane_is_in() {
+        assert_eq!(
+            strs(&probe_pane("%4", "eng", CORE).unwrap()),
+            [
+                "display-message",
+                "-p",
+                "-t",
+                "%4",
+                "#{==:#{session_name},eng}#{==:#{@swarm-session},sw-0123abcd}"
+            ]
+        );
+        assert_eq!(
+            strs(&mark_pane("%4").unwrap()),
+            ["show-options", "-q", "-v", "-t", "%4", "@swarm-session"]
+        );
+        assert!(probe_pane("eng", "eng", CORE).is_none());
+        assert!(probe_pane("%4", "Eng", CORE).is_none());
+        assert!(mark_pane("=eng:").is_none());
     }
 
     #[test]

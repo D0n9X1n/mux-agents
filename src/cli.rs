@@ -289,11 +289,11 @@ pub static VERBS: &[VerbDef] = &[
     VerbDef {
         name: "board",
         // Hidden: what a board carries across a takeover (`board::run::Resume`); a person passes none.
-        values: &["Select", "Seen", "Back", "Core", "Notice"],
+        values: &["Select", "Seen", "Back", "Core", "Notice", "Session"],
         switches: &[],
         min: 0,
-        max: 0,
-        usage: "usage: mux-agent board",
+        max: 1,
+        usage: "usage: mux-agent board [<name>]",
         handler: crate::board::board,
         text: json::lines,
     },
@@ -952,7 +952,7 @@ mod tests {
             ("notify", 0, 0),
             ("sidebar", 0, 0),
             ("watch", 0, 0),
-            ("board", 0, 0),
+            ("board", 0, 1),
             ("version", 0, 0),
             ("kept", 0, 0),
             ("goal", 0, 2),
