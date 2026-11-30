@@ -144,7 +144,7 @@ function rr { if (-not $args) { Write-Error 'usage: rr <name>'; return } & $env:
 
 Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它：它的对话启动不会打开侧边栏，从它运行 `/mux-agents:sidebar`、`spawn`、`placement` 和 `focus` 会以 `background` 拒绝。要在你查看该会话的窗口中显示侧边栏，请在该窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（如果查看器占满了窗口，先用 `split-window` 分出一个）；拒绝信息会按 shell 的写法给出带引号的命令 `'<path>' sidebar`，在 Windows 上则是供 PowerShell 窗格使用的 `& '<path>' sidebar`。否则，请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar`；启动和聚焦智能体也从那里进行。
 
-mux-agents 通过其上方 Claude Code 的 pty 宿主进程（`claude --bg-pty-host <socket> <cols> <rows> -- ...`，必须正是这种形式）识别后台会话，即使其变量所指的窗格是经由该进程到达的；或者在其上方的每个进程都已读取到进程树顶端且其中没有窗格时，通过已设置的 `CLAUDE_JOB_DIR` 识别。过期的 `HC_TERMINAL_ID` 不会掩盖它。`CLAUDE_CODE_CHILD_SESSION` 不是后台会话的标志，因为 Claude Code 会在每个工具 shell 中设置它。途中某个进程无法读取时，无论 `CLAUDE_JOB_DIR` 如何，拒绝仍为 `endpoint` 或 `caller`。
+只有当 `mux-agent` 与窗格之间的每个进程都能完整读取、且没有一个在命令行任何位置带有 `--bg-pty-host` 时，才算证明位于窗格中。mux-agents 通过其上方 Claude Code 的 pty 宿主进程识别后台会话：一个以 `claude --bg-pty-host <socket> <cols> <rows> -- ...`（必须正是这种形式）运行的 Claude 可执行文件，即使其变量所指的窗格是经由该进程到达的；或者在其窗格变量指向某个窗格、且其上方直到进程树顶端的每个进程都不是那个窗格时，通过已设置的 `CLAUDE_JOB_DIR` 识别。对于 `sidebar`、`spawn`、`placement` 和 `focus`，这一拒绝最先给出：泄漏的 `HC_TERMINAL_ID` 或 `SANDBOX_RUNTIME` 不会掩盖它。`CLAUDE_CODE_CHILD_SESSION` 不是后台会话的标志，因为 Claude Code 会在每个工具 shell 中设置它。途中某个进程无法读取，或以其他形式带有 `--bg-pty-host`（例如 `node cli.js --bg-pty-host ...`）时，无论 `CLAUDE_JOB_DIR` 如何，拒绝仍为 `endpoint` 或 `caller`；命令行只是含有这个词的前台进程也是如此。
 
 侧边栏是 `sidebar` 启动的那个进程，而不是它的 `@agent-role sidebar` 标签，所以只带有该标签的窗格绝不会被关闭：`sidebar`、`sidebar -Close` 和 spawn 都会拒绝并指出它。用 `kill-pane -t <pane>` 关闭它；如果它是你自己的窗格，用 `set-option -p -u -t <pane> @agent-role` 清除标签。
 
