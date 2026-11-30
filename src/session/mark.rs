@@ -1,0 +1,145 @@
+//! `mux-agent mark <nonce> <spec file>` (spec B decision 3, the plan's R3): the program of every pane the board
+//! starts. It reads its spec, checks the spec is the one its token names and that the pane it runs in is the one the
+//! spec was written for, then becomes the spec's program. This module holds the spec and its checks; nothing here
+//! starts a process.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::session::quote;
+
+/// What a pane the board starts runs: its program and arguments, and the pane it was written for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    pub nonce: String,
+    /// The multiplexer pane id (`%3`): `mark` runs the program only in this pane.
+    pub pane: String,
+    pub argv: Vec<String>,
+}
+
+impl Spec {
+    pub fn to_json(&self) -> Value {
+        json!({"nonce": self.nonce, "pane": self.pane, "argv": self.argv})
+    }
+
+    pub fn from_json(v: &Value) -> Option<Spec> {
+        let argv: Vec<String> = v["argv"]
+            .as_array()?
+            .iter()
+            .map(|a| a.as_str().map(String::from))
+            .collect::<Option<_>>()?;
+        Some(Spec {
+            nonce: v["nonce"].as_str()?.to_string(),
+            pane: v["pane"].as_str()?.to_string(),
+            argv,
+        })
+    }
+}
+
+/// Why `mark` refuses to run: the spec is not the one its token names (its path or its own token), or this is not the
+/// pane it was written for (`TMUX_PANE`), or it has no program. None: run `spec.argv`.
+pub fn refusal(
+    nonce: &str,
+    path: &Path,
+    spec: Option<&Spec>,
+    pane: Option<&str>,
+) -> Option<&'static str> {
+    if !quote::is_nonce(nonce) {
+        return Some("the pane token is not one");
+    }
+    let named = path.file_name().and_then(|n| n.to_str()) == Some(&format!("{nonce}.json"));
+    if !named
+        || path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            != Some("specs")
+    {
+        return Some("the spec file is not the token's");
+    }
+    let Some(spec) = spec else {
+        return Some("the spec file is not readable");
+    };
+    if spec.nonce != nonce {
+        return Some("the spec names another token");
+    }
+    if pane != Some(spec.pane.as_str()) {
+        return Some("this is not the pane the spec was written for");
+    }
+    if spec.argv.is_empty() {
+        return Some("the spec has no program");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn spec(nonce: &str) -> Spec {
+        Spec {
+            nonce: nonce.into(),
+            pane: "%3".into(),
+            argv: vec!["hc".into(), "attach".into(), "t1".into()],
+        }
+    }
+
+    #[test]
+    fn a_spec_round_trips() {
+        let s = spec("swn-0");
+        assert_eq!(Spec::from_json(&s.to_json()), Some(s));
+        assert_eq!(
+            Spec::from_json(&json!({"nonce": "n", "pane": "%1", "argv": [1]})),
+            None
+        );
+        assert_eq!(Spec::from_json(&json!({"nonce": "n", "argv": []})), None);
+    }
+
+    #[test]
+    fn mark_runs_only_its_own_spec_in_its_own_pane() {
+        let n = format!("swn-{}", "b".repeat(32));
+        let path = PathBuf::from("/s/specs").join(format!("{n}.json"));
+        let s = spec(&n);
+        assert_eq!(refusal(&n, &path, Some(&s), Some("%3")), None);
+        assert_eq!(
+            refusal("swn-x", &path, Some(&s), Some("%3")),
+            Some("the pane token is not one")
+        );
+        let other = PathBuf::from("/s/specs/other.json");
+        assert_eq!(
+            refusal(&n, &other, Some(&s), Some("%3")),
+            Some("the spec file is not the token's")
+        );
+        let outside = PathBuf::from("/s/elsewhere").join(format!("{n}.json"));
+        assert_eq!(
+            refusal(&n, &outside, Some(&s), Some("%3")),
+            Some("the spec file is not the token's")
+        );
+        assert_eq!(
+            refusal(&n, &path, None, Some("%3")),
+            Some("the spec file is not readable")
+        );
+        let mut wrong = s.clone();
+        wrong.nonce = format!("swn-{}", "c".repeat(32));
+        assert_eq!(
+            refusal(&n, &path, Some(&wrong), Some("%3")),
+            Some("the spec names another token")
+        );
+        assert_eq!(
+            refusal(&n, &path, Some(&s), Some("%4")),
+            Some("this is not the pane the spec was written for")
+        );
+        assert_eq!(
+            refusal(&n, &path, Some(&s), None),
+            Some("this is not the pane the spec was written for")
+        );
+        let mut empty = s.clone();
+        empty.argv.clear();
+        assert_eq!(
+            refusal(&n, &path, Some(&empty), Some("%3")),
+            Some("the spec has no program")
+        );
+    }
+}
