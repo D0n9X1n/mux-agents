@@ -141,6 +141,25 @@ pub fn record_session_goal(ctx: &Ctx, core_id: &str, text: &str) -> Res<Map<Stri
     Ok(reply)
 }
 
+/// What each agent received, by address: whether it is the agent's goal now (its own, else the session's), and the
+/// turn it went in at. Set, delivered and received only: hc carries no "met" signal (measured), so none is shown.
+fn delivery_json(goals: &crate::goals::Goals) -> Map<String, Value> {
+    goals
+        .delivery
+        .iter()
+        .filter_map(|(a, d)| {
+            let r = d.received.as_ref()?;
+            let want = goals
+                .agents
+                .get(a)
+                .or(goals.session.as_ref())
+                .map(|g| crate::goals::keeper_spec::goal_hash(&g.text));
+            let delivered = r.goal.is_some() && r.goal == want;
+            Some((a.clone(), json!({"delivered": delivered, "turn": r.turn})))
+        })
+        .collect()
+}
+
 fn changes_json(changes: &[Change]) -> Value {
     changes
         .iter()
@@ -186,6 +205,7 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
                     .collect::<Map<_, _>>()
                     .into(),
             );
+            reply.insert("delivery".into(), delivery_json(&goals).into());
             return Ok(reply);
         }
         // Recorded, then the keeper started: it gives each agent its goal (and ends one) from the record.
@@ -231,13 +251,40 @@ pub fn goal_text(reply: &Map<String, Value>, _color: bool) -> String {
         }
         return lines.join("\n");
     }
+    let empty = Map::new();
+    let delivery = reply
+        .get("delivery")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    // Set, then delivered (at a turn) or not yet: never "met".
+    let state = |a: &str| match delivery.get(a) {
+        Some(d) if d["delivered"] == true => format!("(delivered at turn {})", d["turn"]),
+        _ => "(set; not delivered yet)".to_string(),
+    };
     let mut lines = Vec::new();
     if let Some(g) = reply.get("session").filter(|s| !s.is_null()) {
         lines.push(format!("session: {}", clean(&g["text"])));
     }
-    if let Some(agents) = reply.get("agents").and_then(Value::as_object) {
-        for (a, g) in agents {
-            lines.push(format!("{}: {}", crate::paint::clean(a), clean(&g["text"])));
+    let agents = reply
+        .get("agents")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    for (a, g) in agents {
+        lines.push(format!(
+            "{}: {} {}",
+            crate::paint::clean(a),
+            clean(&g["text"]),
+            state(a)
+        ));
+    }
+    // An agent working toward the session goal, as the keeper gave it.
+    for (a, d) in delivery {
+        if !agents.contains_key(a) && d["delivered"] == true {
+            lines.push(format!(
+                "{}: the session goal {}",
+                crate::paint::clean(a),
+                state(a)
+            ));
         }
     }
     if lines.is_empty() {

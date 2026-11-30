@@ -1612,3 +1612,51 @@ fn a_second_keeper_exits_at_once() {
         "not a canonical id"
     );
 }
+
+// `-List` shows each goal as set, delivered or not, and the turn it went in at; never "met" (hc carries no such
+// signal). Per agent, the delivery says whether what it last received is its goal now.
+#[test]
+fn a_list_shows_set_delivered_and_received_and_never_met() {
+    use crate::goals::keeper_spec::{Received, goal_hash};
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        g.set(None, "all", 1)?;
+        g.set(Some("t1"), "one", 2)?;
+        g.set(Some("t2"), "two", 3)
+    })
+    .unwrap()
+    .unwrap();
+    for (a, text, turn) in [("t1", "one", 4), ("t3", "all", 6), ("t2", "old", 1)] {
+        let got = Received {
+            goal: Some(goal_hash(text)),
+            turn,
+        };
+        crate::agents::team_state::goals_delivered(&ctx, "core-a", a, Some(got), None).unwrap();
+    }
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    let reply = super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
+    assert_eq!(reply["agents"]["t1"]["setMs"], 2);
+    assert_eq!(
+        reply["delivery"]["t1"],
+        json!({"delivered": true, "turn": 4})
+    );
+    assert_eq!(
+        reply["delivery"]["t3"],
+        json!({"delivered": true, "turn": 6}),
+        "the session goal"
+    );
+    assert_eq!(
+        reply["delivery"]["t2"],
+        json!({"delivered": false, "turn": 1}),
+        "an earlier goal: its new one is not delivered yet"
+    );
+    let text = super::verb::goal_text(&reply, false);
+    assert!(text.contains("t1: one (delivered at turn 4)"), "{text}");
+    assert!(text.contains("t2: two (set; not delivered yet)"), "{text}");
+    assert!(
+        text.contains("t3: the session goal (delivered at turn 6)"),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("met"), "{text}");
+    assert!(!reply.contains_key("met"));
+}
