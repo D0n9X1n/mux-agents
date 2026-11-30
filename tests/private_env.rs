@@ -7,10 +7,54 @@ mod private_env;
 use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
+/// Set only on the copy of a test `rerun` starts: that copy runs the test's body.
+const RERUN: &str = "MUX_PRIVATE_ENV_RERUN";
+
+/// Runs `test` again in a child copy of this binary with `vars` in its environment, so the test sees them inherited
+/// without this process changing its own environment (other tests of this binary run in parallel); panics unless that
+/// copy ran it and it passed.
+fn rerun(test: &str, vars: &[(&str, &str)]) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(RERUN, "1")
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{test}: {text}"
+    );
+}
+
+/// The variables `private_env` removes besides HC_*, which must be gone in every case (mux-agent reads them so).
+const ENDPOINTS: [&str; 5] = [
+    "TMUX",
+    "TMUX_PANE",
+    "RMUX",
+    "MUX_AGENTS_STATE",
+    "CLAUDE_JOB_DIR",
+];
+
 #[test]
 fn the_private_env_drops_an_inherited_hc_socket_and_session() {
-    // SAFETY: the only test of this binary, so no other thread reads or writes the environment meanwhile.
-    unsafe { std::env::set_var("HC_INHERITED_PROBE", "inherited") };
+    if std::env::var_os(RERUN).is_none() {
+        // Inherited: an HC_* name the helper never saw given, and multiplexer endpoints in mixed case.
+        return rerun(
+            "the_private_env_drops_an_inherited_hc_socket_and_session",
+            &[
+                ("HC_INHERITED_PROBE", "inherited"),
+                ("hc_terminal_id", "inherited"),
+                ("tmux", "/elsewhere/lower,1,0"),
+                ("Tmux_Pane", "%9"),
+                ("rmux", "/elsewhere/r"),
+            ],
+        );
+    }
     let dir = fixture_dir("mxit-");
     let mut c = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -22,7 +66,11 @@ fn the_private_env_drops_an_inherited_hc_socket_and_session() {
     c.env("HC_SOCKET", "/elsewhere/h.sock")
         .env("HC_SESSION", "planted")
         .env("hc_socket", "lowercase")
-        .env("TMUX", "/elsewhere/default,1,0");
+        .env("TMUX", "/elsewhere/default,1,0")
+        .env("tmux_pane", "%1")
+        .env("Rmux", "/elsewhere/given")
+        .env("mux_agents_state", "/elsewhere/state")
+        .env("Claude_Job_Dir", "/elsewhere/job");
     private_env(&mut c, &dir);
     let out = c.output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -55,7 +103,11 @@ fn the_private_env_drops_an_inherited_hc_socket_and_session() {
         assert_eq!(get("APPDATA"), roaming.to_str());
         assert_eq!(get("LOCALAPPDATA"), local.to_str());
     }
-    assert_eq!(get("TMUX"), None);
+    let endpoints: Vec<_> = vars
+        .iter()
+        .filter(|(k, _)| ENDPOINTS.iter().any(|e| e.eq_ignore_ascii_case(k)))
+        .collect();
+    assert_eq!(endpoints, Vec::<&(&str, &str)>::new());
 }
 
 // The lock root a child takes: an inherited absolute root wins (a gate names one for its whole run); else, or for a
