@@ -5600,3 +5600,127 @@ fn every_multiplexer_call_in_tests_and_scripts_names_its_server() {
         );
     }
 }
+
+/// The multiplexer command words the slice's code may name, each only in a named builder (`MUX_BUILDERS`).
+const MUX_WORDS: [&str; 17] = [
+    "new-session",
+    "new-window",
+    "set-option",
+    "show-options",
+    "display-message",
+    "show-environment",
+    "set-environment",
+    "attach-session",
+    "switch-client",
+    "respawn-pane",
+    "kill-pane",
+    "kill-session",
+    "kill-server",
+    "if-shell",
+    "list-sessions",
+    "list-clients",
+    "list-panes",
+];
+
+/// Slice 3a: the only functions in src/session and src/board that build a multiplexer argv. Every free value they take
+/// is checked first: a folder or state root by `quote::mux_value`, a name by `check_name`, a core by `is_core_name`, a
+/// token by `is_nonce`, a pane by `pane_id`, a launch by `Launch::new`'s allowlist.
+const MUX_BUILDERS: &[(&str, &str)] = &[
+    ("src/session/open.rs", "create_first"),
+    ("src/session/open.rs", "probe"),
+    ("src/session/open.rs", "mark"),
+    ("src/session/open.rs", "mark_pane"),
+    ("src/session/open.rs", "listings"),
+    ("src/session/open.rs", "exists"),
+    ("src/session/open.rs", "scrub"),
+    ("src/session/open.rs", "took"),
+    ("src/session/open.rs", "attach"),
+    ("src/session/open.rs", "switch"),
+    ("src/session/panes.rs", "refresh"),
+    ("src/session/panes.rs", "retry"),
+    ("src/session/panes.rs", "kill"),
+    ("src/session/panes.rs", "guarded"),
+    ("src/session/verb.rs", "server_up"),
+];
+
+/// Every multiplexer command word in the non-test code of `src`, as (enclosing function, word): a string literal that
+/// starts with the word. Comments and `#[cfg(test)]` items are not read.
+fn mux_word_sites(src: &str) -> Vec<(String, String)> {
+    let code = mask(src);
+    let mut kept = blanked(src, false).into_bytes();
+    blank_spans(&mut kept, &test_spans(code.as_bytes()));
+    let kept = String::from_utf8(kept).expect("only whole items are blanked");
+    let fns = fn_bodies(&code);
+    let mut out = Vec::new();
+    for word in MUX_WORDS {
+        for (at, _) in kept.match_indices(&format!("\"{word}")) {
+            let name = fns
+                .iter()
+                .filter(|f| f.1 < at && at < f.2)
+                .max_by_key(|f| f.1)
+                .map_or_else(|| "(no function)".to_string(), |f| f.0.clone());
+            out.push((name, word.to_string()));
+        }
+    }
+    out
+}
+
+// Slice 3a: no multiplexer argv in src/session or src/board is built outside the named builders, every builder is
+// still there, and `open`'s code never names `kill-server`.
+#[test]
+fn the_slice_builds_multiplexer_argv_only_in_its_named_builders() {
+    let mut findings = Vec::new();
+    let mut seen = Vec::new();
+    for dir in ["src/session", "src/board"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join(dir), &mut files);
+        files.sort();
+        for path in files {
+            let file = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (name, word) in mux_word_sites(&repo_file(&file)) {
+                if file.starts_with("src/session/") && word == "kill-server" {
+                    findings.push(format!("{file}: fn {name}: open names kill-server"));
+                } else if MUX_BUILDERS.contains(&(file.as_str(), name.as_str())) {
+                    seen.push((file.clone(), name));
+                } else {
+                    findings.push(format!(
+                        "{file}: fn {name}: {word} outside the named builders"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    for (file, name) in MUX_BUILDERS {
+        assert!(
+            seen.iter().any(|(f, n)| f == file && n == name),
+            "{file}: fn {name}: the named builder is gone"
+        );
+    }
+}
+
+// The scan itself: a word in an unnamed function, a `kill-server` in a builder, and nothing in a comment or a test.
+#[test]
+fn the_slice_argv_scan_sees_a_stray_call() {
+    let stray = "fn helper() {\n    let a = [\"switch-client\", \"-t\", t];\n}\n";
+    assert_eq!(
+        mux_word_sites(stray),
+        [("helper".to_string(), "switch-client".to_string())]
+    );
+    let formatted = "fn kill(p: &str) {\n    format!(\"kill-pane -t {p}\")\n}\n";
+    assert_eq!(
+        mux_word_sites(formatted),
+        [("kill".to_string(), "kill-pane".to_string())]
+    );
+    let quiet = "// \"kill-server\"\nfn x() {}\n#[cfg(test)]\nmod t {\n    fn y() { let _ = \"kill-server\"; }\n}\n";
+    assert!(
+        mux_word_sites(quiet).is_empty(),
+        "{:?}",
+        mux_word_sites(quiet)
+    );
+}
