@@ -16,6 +16,11 @@ mod ready;
 #[cfg(unix)]
 mod support;
 
+// Slice 3a: the cores `mux-agent open` starts in a live test, adopted with proof and stopped only there.
+#[cfg(unix)]
+#[path = "support/open_core.rs"]
+mod open_core;
+
 // `ready.rs` reaches the one bounded runner as `crate::bounded`, as in tests/live_windows.rs.
 #[cfg(unix)]
 use support::bounded;
@@ -9819,6 +9824,590 @@ hc {}:
         );
         live.ready(&json!({"id": next["leader"]["id"], "name": "leader"}));
     }
+
+    // ---- Slice 3a: `mux-agent open` (R10, spec B decisions 7 and 8) on a private `-S` server in a private Dir. ----
+
+    /// One `open` live test: a private server with a real client attached to its root session, and the proof fixture
+    /// for every core `open` starts. Dropped in this order: the client, the server (so no board starts a core again),
+    /// the lock files keyed by this test's own state root, the cores (proven again before any stop), then the folder.
+    struct Ws {
+        client: Option<Client>,
+        cores: crate::open_core::OpenCores,
+        live: Live,
+        root: String,
+    }
+
+    impl Ws {
+        fn new(mux: Mux) -> Option<Ws> {
+            let live = Live::human(mux)?;
+            let hc = support::private_core::PrivateCore::installed();
+            let env = live.server.core.as_ref().unwrap().env.clone();
+            let cores = crate::open_core::OpenCores::new(hc, live.dir.path(), &env);
+            let mut ws = Ws {
+                client: None,
+                cores,
+                live,
+                root: String::new(),
+            };
+            ws.attach();
+            Some(ws)
+        }
+
+        /// A client attached to the root session (again after a restart).
+        fn attach(&mut self) {
+            self.client = None;
+            self.root = self.live.field(self.live.server.pane(), "#{session_id}");
+            self.client = Some(Client::attach(&self.live, &self.root));
+            self.live.server.wait("the client to attach", || {
+                (!self.live.call(&["list-clients"]).trim().is_empty()).then_some(())
+            });
+        }
+
+        /// A folder inside the Dir, made, as its canonical path.
+        fn folder(&self, rel: &str) -> String {
+            let f = self.live.dir.join(rel);
+            std::fs::create_dir_all(&f).unwrap();
+            std::fs::canonicalize(&f)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        /// `bin args` from the root pane's shell: this test's state root, a C-locale client, HC_SESSION and HC_SOCKET
+        /// unset by name. Every core a new registration names is adopted (with its proof) right after.
+        fn run_raw(
+            &mut self,
+            bin: &str,
+            args: &[&str],
+            extra: &[(&str, &str)],
+        ) -> (i32, String, String) {
+            let state = self.live.state_text();
+            let mut vars = vec![("MUX_AGENTS_STATE", state.as_str()), ("LC_ALL", "C")];
+            vars.extend_from_slice(extra);
+            let pane = self.live.server.pane().to_string();
+            let out =
+                self.live
+                    .server
+                    .run_raw_in(&pane, bin, args, &vars, &["HC_SESSION", "HC_SOCKET"]);
+            self.cores.adopt_new(&self.live.state());
+            out
+        }
+
+        /// `open <args> -Socket <Dir>/s`: this test's own server named on every run, so a run that lost its pane can never
+        /// reach a default server.
+        fn open(&mut self, args: &[&str]) -> (i32, Value) {
+            let socket = self.live.server.socket().to_string_lossy().into_owned();
+            let mut argv = vec!["open"];
+            argv.extend_from_slice(args);
+            argv.extend(["-Socket", socket.as_str()]);
+            let (code, out, err) = self.run_raw(env!("CARGO_BIN_EXE_mux-agent"), &argv, &[]);
+            let v = serde_json::from_str(&out).unwrap_or_else(|_| {
+                panic!(
+                    "{:?} open {args:?}: stdout {out:?}, stderr {err:?}",
+                    self.live.mux()
+                )
+            });
+            (code, v)
+        }
+
+        /// An `open` from inside the root pane that switched the attached client: its reply; the client is then put
+        /// back on the root session.
+        fn opened(&mut self, args: &[&str]) -> Value {
+            let (code, v) = self.open(args);
+            self.switched(code, &v);
+            v
+        }
+
+        fn switched(&self, code: i32, v: &Value) {
+            let mux = self.live.mux();
+            assert_eq!(code, 0, "{mux:?}: {v}");
+            assert_eq!(v["opened"], "switched", "{mux:?}: {v}");
+            assert_eq!(
+                self.live
+                    .call(&["list-clients", "-F", "#{session_name}"])
+                    .trim(),
+                v["name"].as_str().unwrap(),
+                "{mux:?}: the client was not switched"
+            );
+            self.live.call(&["switch-client", "-t", &self.root]);
+        }
+
+        fn record(&self, name: &str) -> mux_agent::session::Session {
+            mux_agent::session::read(&self.live.state(), name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} is not registered"))
+        }
+
+        /// The board in session `name`'s first pane shows its header and every one of `texts`.
+        fn board_shows(&self, name: &str, texts: &[&str]) {
+            let pane = self
+                .record(name)
+                .ui_pane
+                .expect("the board's pane is recorded");
+            self.live
+                .server
+                .wait(&format!("the board of {name} to show {texts:?}"), || {
+                    let screen = self.live.call(&["capture-pane", "-p", "-t", &pane]);
+                    (screen.contains("board") && texts.iter().all(|t| screen.contains(t)))
+                        .then_some(())
+                });
+        }
+
+        /// The pid `server status` names for `name`'s core: still the very process adopted.
+        fn same_core(&self, name: &str) -> String {
+            let core = self.record(name).core.unwrap();
+            assert_eq!(
+                self.cores.status_pid(&core),
+                self.cores.pid(&core),
+                "{:?}: core {core} is not the process adopted when it was made",
+                self.live.mux()
+            );
+            core
+        }
+    }
+
+    impl Drop for Ws {
+        fn drop(&mut self) {
+            self.client = None;
+            self.live.server.kill();
+            let state = self.live.state();
+            if let Some(locks) = support::lock_root() {
+                let mut keys = vec![mux_agent::session::registry_lock(&state)];
+                for s in mux_agent::session::list(&state).unwrap_or_default() {
+                    keys.push(mux_agent::session::op_lock(&state, &s.name));
+                }
+                // Keyed by this test's own state root: no other test's lock.
+                for key in keys {
+                    let _ = std::fs::remove_file(support::lock_file(&locks, &key));
+                }
+            }
+            self.cores.stop_all();
+        }
+    }
+
+    // R10: a folder's workspace. Two folders with the same last part get two workspaces on two cores (`app`, `app-2`);
+    // the same folder again opens the same one, on its core still running (the same process). A folder with a space is
+    // recorded exactly and the session starts in it. Every run is a C-locale client; `open` switches the attached
+    // client. `-List` shows every workspace with its folder and state, as JSON and as text; a folder removed since
+    // shows `missing`.
+    fn workspace_one_per_folder_on_its_own_core(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let a = ws.folder("x/app");
+        let b = ws.folder("y/app");
+        let first = ws.opened(&["-Cwd", &a]);
+        assert_eq!(
+            (&first["name"], &first["created"]),
+            (&json!("app"), &json!(true)),
+            "{mux:?} {first}"
+        );
+        let second = ws.opened(&["-Cwd", &b]);
+        assert_eq!(
+            (&second["name"], &second["created"]),
+            (&json!("app-2"), &json!(true)),
+            "{mux:?} {second}"
+        );
+        let core_a = ws.same_core("app");
+        assert_ne!(
+            core_a,
+            ws.same_core("app-2"),
+            "{mux:?}: two folders on one core"
+        );
+        ws.board_shows("app", &[]);
+        let again = ws.opened(&["-Cwd", &a]);
+        assert_eq!(
+            (&again["name"], &again["created"], &again["core"]),
+            (&json!("app"), &json!(false), &json!(core_a)),
+            "{mux:?} {again}"
+        );
+        assert_eq!(ws.same_core("app"), core_a);
+        let spaced = ws.folder("w/web app");
+        let web = ws.opened(&["-Cwd", &spaced]);
+        assert_eq!(web["name"], "web-app", "{mux:?} {web}");
+        assert_eq!(ws.record("web-app").folder, Some(PathBuf::from(&spaced)));
+        assert_eq!(
+            ws.live.field("=web-app:", "#{pane_current_path}"),
+            spaced,
+            "{mux:?}"
+        );
+        let gone = ws.folder("z/gone");
+        ws.opened(&["-Cwd", &gone]);
+        std::fs::remove_dir(&gone).unwrap();
+        let (code, list) = ws.open(&["-List"]);
+        assert_eq!(code, 0, "{mux:?} {list}");
+        let rows = list["workspaces"].as_array().cloned().unwrap_or_default();
+        let row = |n: &str| {
+            rows.iter()
+                .find(|r| r["name"] == n)
+                .map(|r| (r["state"].clone(), r["folder"].clone()))
+        };
+        assert_eq!(row("app"), Some((json!("up"), json!(a))), "{mux:?} {list}");
+        assert_eq!(
+            row("app-2"),
+            Some((json!("up"), json!(b))),
+            "{mux:?} {list}"
+        );
+        assert_eq!(
+            row("web-app"),
+            Some((json!("up"), json!(spaced))),
+            "{mux:?} {list}"
+        );
+        assert_eq!(
+            row("gone"),
+            Some((json!("missing"), json!(gone))),
+            "{mux:?} {list}"
+        );
+        let socket = ws.live.server.socket().to_string_lossy().into_owned();
+        let (code, text, err) = ws.run_raw(
+            env!("CARGO_BIN_EXE_mux-agent"),
+            &["open", "-List", "-Text", "-Socket", &socket],
+            &[],
+        );
+        assert_eq!(code, 0, "{mux:?} {text} {err}");
+        let line = |n: &str, state: &str, folder: &str| {
+            text.lines().any(|l| {
+                l.starts_with(&format!("{n} "))
+                    && l.contains(&format!(" {state} "))
+                    && l.ends_with(folder)
+            })
+        };
+        assert!(line("web-app", "up", &spaced), "{mux:?}:\n{text}");
+        assert!(line("gone", "missing", &gone), "{mux:?}:\n{text}");
+    }
+
+    // The session's environment: every HC_* the server copied from the client that started it is gone from its global
+    // environment (plain and hidden), and a window opened in the session gets exactly one: HC_SESSION=<its core>. Then
+    // a session of that name that is not ours (no local mark, the global mark set to the core itself) is refused.
+    fn workspace_env_holds_only_its_core_and_a_global_mark_is_refused(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let f = ws.folder("w/env");
+        ws.opened(&["-Cwd", &f]);
+        let core = ws.same_core("env");
+        let hc = |listing: &str| {
+            listing
+                .lines()
+                .filter(|l| l.trim_start_matches('-').starts_with("HC_"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            hc(&ws.live.call(&["show-environment", "-g"])),
+            none,
+            "{mux:?}"
+        );
+        assert_eq!(
+            hc(&ws.live.call(&["show-environment", "-g", "-h"])),
+            none,
+            "{mux:?}"
+        );
+        assert_eq!(
+            hc(&ws.live.call(&["show-environment", "-t", "=env:"])),
+            [format!("HC_SESSION={core}")],
+            "{mux:?}"
+        );
+        let out = ws.live.dir.join("window.env");
+        let q = support::quote(out.to_str().unwrap());
+        ws.live.call(&[
+            "new-window",
+            "-d",
+            "-t",
+            "=env:",
+            &format!("env > {q}.tmp && mv {q}.tmp {q}"),
+        ]);
+        let env = ws.live.server.wait_file("window.env");
+        assert_eq!(
+            hc(&env),
+            [format!("HC_SESSION={core}")],
+            "{mux:?}: the window's environment"
+        );
+        ws.live.call(&["kill-session", "-t", "=env"]);
+        ws.live.call(&["new-session", "-d", "-s", "env"]);
+        ws.live.call(&["set-option", "-g", "@swarm-session", &core]);
+        let (code, v) = ws.open(&["env"]);
+        assert_eq!((code, &v["check"]), (1, &json!("session")), "{mux:?} {v}");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not one of ours"),
+            "{mux:?} {v}"
+        );
+        ws.live.call(&["set-option", "-gu", "@swarm-session"]);
+    }
+
+    // Spec B decision 7: after kill-server, `open <name>` rebuilds the session for its registered core, which kept
+    // running (the same process), and the board lists every agent on it.
+    fn workspace_rebuilds_after_kill_server(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let f = ws.folder("w/team");
+        ws.opened(&["-Cwd", &f]);
+        let core = ws.same_core("team");
+        let script = ws.live.dir.join("agent.sh");
+        std::fs::write(
+            &script,
+            "sleep 1; printf '\\033]7501;state=idle:app=claude\\033\\\\'\nexec sleep 300\n",
+        )
+        .unwrap();
+        for name in ["alpha", "beta"] {
+            let args = [
+                "run",
+                "--bg",
+                "--no-notify",
+                "--name",
+                name,
+                "--cwd",
+                &f,
+                "--",
+                "sh",
+                script.to_str().unwrap(),
+            ];
+            ws.cores
+                .hc(&core, &args)
+                .unwrap_or_else(|e| panic!("{mux:?}: {e}"));
+        }
+        ws.board_shows("team", &["alpha", "beta"]);
+        ws.client = None;
+        ws.live.server.restart();
+        ws.attach();
+        let v = ws.opened(&["team"]);
+        assert_eq!(
+            (&v["created"], &v["core"]),
+            (&json!(true), &json!(core)),
+            "{mux:?} {v}"
+        );
+        assert_eq!(ws.same_core("team"), core);
+        ws.board_shows("team", &["alpha", "beta"]);
+    }
+
+    // Spec B decision 8: the documented shortcuts (wiki Usage, "Session shortcuts"), run as written through the
+    // plugin's entry: `ww` in a folder opens that folder's workspace, and `rr <name>` opens a session by name.
+    fn workspace_shortcuts_open_the_folder_and_a_name(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let usage =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/wiki/Usage.md")).unwrap();
+        let snippet = usage
+            .split("### Session shortcuts")
+            .nth(1)
+            .and_then(|s| s.split("```sh\n").nth(1))
+            .and_then(|s| s.split("```").next())
+            .expect("the sh snippet in wiki Usage")
+            .to_string();
+        let f = ws.folder("w/short cut");
+        let extra = [
+            (
+                "MUX_AGENT",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mux-agent"),
+            ),
+            ("MUX_AGENTS_BIN", env!("CARGO_BIN_EXE_mux-agent")),
+        ];
+        // This test's own server, named on both runs (the shortcuts pass their arguments to `open`).
+        let socket = ws.live.server.socket().to_string_lossy().into_owned();
+        let ww = format!("{snippet}cd \"$1\" && ww -Socket \"$2\"");
+        let (code, out, err) = ws.run_raw("/bin/sh", &["-c", &ww, "sh", &f, &socket], &extra);
+        let v: Value =
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{mux:?} ww: {out:?} {err:?}"));
+        assert_eq!(
+            (&v["name"], &v["created"]),
+            (&json!("short-cut"), &json!(true)),
+            "{mux:?} {v}"
+        );
+        ws.switched(code, &v);
+        let rr = format!("{snippet}rr short-cut -Socket \"$1\"");
+        let (code, out, err) = ws.run_raw("/bin/sh", &["-c", &rr, "sh", &socket], &extra);
+        let v: Value =
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{mux:?} rr: {out:?} {err:?}"));
+        assert_eq!(
+            (&v["name"], &v["created"]),
+            (&json!("short-cut"), &json!(false)),
+            "{mux:?} {v}"
+        );
+        ws.switched(code, &v);
+    }
+
+    /// A pty: its master (drained by the caller) and its slave, 120x40.
+    fn pty() -> (std::fs::File, std::os::fd::OwnedFd) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `crate::pts_name` copied.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(
+                master >= 0,
+                "posix_openpt: {}",
+                std::io::Error::last_os_error()
+            );
+            let master = OwnedFd::from_raw_fd(master);
+            let fd = master.as_raw_fd();
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            assert_eq!(libc::grantpt(fd), 0, "grantpt");
+            assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+            let name = crate::pts_name(fd);
+            let slave = libc::open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
+            assert!(
+                slave >= 0,
+                "open slave: {}",
+                std::io::Error::last_os_error()
+            );
+            let slave = OwnedFd::from_raw_fd(slave);
+            let size = libc::winsize {
+                ws_row: 40,
+                ws_col: 120,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            assert_eq!(
+                libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size),
+                0
+            );
+            (std::fs::File::from(master), slave)
+        }
+    }
+
+    /// The orphan's command line (see `workspace_attaches_from_outside_a_pane`).
+    const ORPHAN: &str = r#"exec 3<&0; ( until [ -e "$GO" ]; do sleep 0.05; done; exec "$BIN" open -Cwd "$FOLDER" -Socket "$SOCK" <&3 3<&- ) & echo $! > "$PIDFILE""#;
+
+    /// Spec B decision 7, from outside any pane, as a person's own terminal runs it: `open` attaches. It runs as an
+    /// orphan, so its real ancestor chain holds no agent's client (this test may itself run under one) and the
+    /// product's person check is not weakened. The exact command line, on a pty this test holds:
+    ///
+    /// ```text
+    /// /bin/sh -c 'exec 3<&0; ( until [ -e "$GO" ]; do sleep 0.05; done; exec "$BIN" open -Cwd "$FOLDER" -Socket "$SOCK" <&3 3<&- ) & echo $! > "$PIDFILE"'
+    /// ```
+    ///
+    /// A non-interactive sh gives a background list `/dev/null` as its stdin; fd 3 carries the pty to it instead.
+    ///
+    /// Its environment is this test's with TMUX, TMUX_PANE, RMUX, MUX_AGENTS_STATE and every HC_* unset by name (no
+    /// HC_SOCKET anywhere, never `env -i`), then HOME, XDG_RUNTIME_DIR, XDG_STATE_HOME, XDG_CONFIG_HOME, TMPDIR and
+    /// PATH as the private server's, MUX_AGENTS_STATE=<Dir>/state, GO, PIDFILE and FOLDER inside the Dir, and
+    /// SOCK=<Dir>/s, this test's own private server: the default server is never reached. `open` there becomes
+    /// `<mux> -u -S <Dir>/s attach-session -t =outside`. The outer sh exits at once; once it has, GO is made and the
+    /// orphan, reparented, runs `open`. Detaching its client ends it; a sentinel ends it by its pid and start otherwise.
+    fn workspace_attaches_from_outside_a_pane(mux: Mux) {
+        use std::io::Read;
+        use std::process::Stdio;
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let folder = ws.folder("w/outside");
+        let dir = ws.live.dir.path().to_path_buf();
+        let (go, pidfile) = (dir.join("go"), dir.join("orphan.pid"));
+        let (master, slave) = pty();
+        let base = ws.live.server.core.as_ref().unwrap().env.clone();
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c").arg(ORPHAN);
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("HC_") {
+                sh.env_remove(&k);
+            }
+        }
+        for k in ["TMUX", "TMUX_PANE", "RMUX", "MUX_AGENTS_STATE"] {
+            sh.env_remove(k);
+        }
+        let private = [
+            "HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_STATE_HOME",
+            "XDG_CONFIG_HOME",
+            "TMPDIR",
+            "PATH",
+        ];
+        for (k, v) in base.iter().filter(|(k, _)| private.contains(k)) {
+            sh.env(k, v);
+        }
+        sh.env("MUX_AGENTS_STATE", ws.live.state())
+            .env("MUX_AGENTS_OPEN_MUX", ws.live.server.binary())
+            .env("TERM", "xterm-256color")
+            .env("LC_ALL", "C")
+            .env("GO", &go)
+            .env("PIDFILE", &pidfile)
+            .env("FOLDER", &folder)
+            .env("SOCK", ws.live.server.socket())
+            .env("BIN", env!("CARGO_BIN_EXE_mux-agent"))
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        let mut outer = support::bounded::spawn(&mut sh, LONG).unwrap();
+        assert!(outer.wait().unwrap().success(), "{mux:?}: the outer sh");
+        drop(sh);
+        let pid: u32 = ws.live.server.wait("the orphan's pid", || {
+            std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
+        });
+        let _orphan = support::Sentinels(vec![(pid, support::start_of(pid))]);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut drain, into) = (master.try_clone().unwrap(), seen.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = drain.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        std::fs::write(&go, "").unwrap();
+        let attached = eventually(LONG, || {
+            ws.live
+                .call(&["list-clients", "-F", "#{session_name}"])
+                .lines()
+                .any(|l| l == "outside")
+        });
+        if !attached {
+            ws.cores.adopt_new(&ws.live.state());
+            panic!(
+                "{mux:?}: no client of the orphan's on its session; orphan {pid} alive: {}; its terminal:\n{}",
+                support::alive(pid),
+                visible_text(&seen.lock().unwrap())
+            );
+        }
+        ws.cores.adopt_new(&ws.live.state());
+        assert_eq!(
+            ws.record("outside").folder,
+            Some(PathBuf::from(&folder)),
+            "{mux:?}"
+        );
+        ws.live
+            .server
+            .wait("the board on the orphan's terminal", || {
+                visible_text(&seen.lock().unwrap())
+                    .contains("board")
+                    .then_some(())
+            });
+        ws.same_core("outside");
+        ws.live.call(&["detach-client", "-s", "=outside"]);
+        ws.live.server.wait("the orphan's client to end", || {
+            (support::start_of(pid) != _orphan.0[0].1 || !support::alive(pid)).then_some(())
+        });
+        drop(master);
+    }
+
+    macro_rules! workspace_scenarios {
+        ($module:ident, $mux:ident) => {
+            tests_on!(
+                $module,
+                $mux,
+                [
+                    workspace_one_per_folder_on_its_own_core,
+                    workspace_env_holds_only_its_core_and_a_global_mark_is_refused,
+                    workspace_rebuilds_after_kill_server,
+                    workspace_shortcuts_open_the_folder_and_a_name,
+                    workspace_attaches_from_outside_a_pane,
+                ]
+            );
+        };
+    }
+    workspace_scenarios!(ws_tmux38, Tmux38);
+    workspace_scenarios!(ws_tmux32, Tmux32);
+    workspace_scenarios!(ws_rmux, Rmux);
 }
 
 /// The panes whose screens must not change while a team peeks (all-calls call 9): every pane of the server except
