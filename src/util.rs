@@ -44,6 +44,22 @@ pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// A test fixture folder's name: `<prefix>g<gate>-<12 hex>` while `MUX_AGENTS_GATE_ID` (a gate's pid, all digits) is
+/// set, else `<prefix><12 hex>`. Every fixture folder in src/ and tests/ is named here (a repo pin holds it), so a
+/// gate's leftover check (`scripts/dev/leftovers.sh check`, scoped to that id) sees its own folders and no other run's.
+pub fn fixture_name(prefix: &str) -> String {
+    let gate = std::env::var("MUX_AGENTS_GATE_ID").ok();
+    fixture_name_for(prefix, gate.as_deref(), &hex_id().expect("random bytes"))
+}
+
+/// `fixture_name` for a given gate id and hex: tagged only by an id that is all digits.
+pub fn fixture_name_for(prefix: &str, gate: Option<&str>, hex: &str) -> String {
+    match gate.filter(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())) {
+        Some(gate) => format!("{prefix}g{gate}-{hex}"),
+        None => format!("{prefix}{hex}"),
+    }
+}
+
 /// 12 lowercase hex characters: an agent id, like the old `NewGuid().ToString('N').Substring(0, 12)`.
 pub fn hex_id() -> io::Result<String> {
     let mut bytes = [0u8; 6];
@@ -232,6 +248,22 @@ mod tests {
 
     fn at(secs: u64, nanos: u32) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+    }
+
+    #[test]
+    fn a_fixture_name_carries_the_gate_id_only_when_it_is_one() {
+        assert_eq!(fixture_name_for("mxt-", None, "0a1b"), "mxt-0a1b");
+        assert_eq!(
+            fixture_name_for("mxt-", Some("4242"), "0a1b"),
+            "mxt-g4242-0a1b"
+        );
+        for bad in ["", "x1", "12 3", "-1"] {
+            assert_eq!(
+                fixture_name_for("mxt-", Some(bad), "0a1b"),
+                "mxt-0a1b",
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

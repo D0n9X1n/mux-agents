@@ -35,7 +35,7 @@ struct Core {
 impl Core {
     /// A private core's folders and environment; not started.
     fn new() -> Core {
-        let dir = PathBuf::from("/tmp").join(format!("mxk-{}", mux_agent::util::hex_id().unwrap()));
+        let dir = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxk-"));
         std::fs::create_dir(&dir).unwrap();
         // The real path (macOS /tmp is a link): the state root is resolved through it.
         let dir = std::fs::canonicalize(&dir).unwrap();
@@ -350,7 +350,7 @@ fn installed_hc(path: &str) -> PathBuf {
 #[test]
 fn the_fixture_finds_hc_under_either_install_name() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = PathBuf::from("/tmp").join(format!("mxk-{}", mux_agent::util::hex_id().unwrap()));
+    let dir = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxk-"));
     std::fs::create_dir(&dir).unwrap();
     let only = dir.join("herdr-core");
     std::fs::write(&only, "#!/bin/sh\n").unwrap();
