@@ -4921,6 +4921,25 @@ fn fixture_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
             .collect();
         out.push((line + 1, prefix, roots));
     }
+    // The one fixture-folder maker (tests/support/teardown.rs): `Root::make("<prefix>")` and a root's
+    // `.child("<prefix>")`, made under `temp_base()`: /tmp on Unix, std::env::temp_dir on Windows.
+    for call in ["Root::make(", ".child("] {
+        for (at, _) in code.match_indices(call) {
+            let quote = at + call.len();
+            if b.get(quote) != Some(&b'"') {
+                continue;
+            }
+            let end = literal_end(b, quote).expect("a string starts at its quote");
+            let body = &code[quote + 1..end.saturating_sub(1)];
+            let Some(letters) = body.strip_prefix("mx") else { continue };
+            let len = letters.bytes().take_while(u8::is_ascii_lowercase).count();
+            if letters[len..] != *"-" {
+                continue;
+            }
+            let line = code[..quote].matches('\n').count();
+            out.push((line + 1, body.to_string(), vec!["/tmp", "temp_dir"]));
+        }
+    }
     out
 }
 
