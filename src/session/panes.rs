@@ -5,6 +5,25 @@
 
 use crate::session::quote;
 
+/// Why a guarded command was not built. Windows comes first and by name: until the guard is measured on Windows
+/// rmux, no guarded command is built there at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    NotMeasuredOnWindows,
+    NotAPane,
+    NotAToken,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::NotMeasuredOnWindows => quote::NOT_MEASURED_ON_WINDOWS,
+            Refused::NotAPane => "the target is not a pane id",
+            Refused::NotAToken => "the pane token is not one",
+        })
+    }
+}
+
 /// What a pane the board starts runs, as its argv: each value allowlisted and its own double-quoted argument. The
 /// only way a launch string is made, so no builder below takes a raw string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,14 +44,14 @@ impl Launch {
 }
 
 /// `respawn-pane -k` of `pane` with `next`, only while `pane` is the board's pane launched as `launched` with `nonce`.
-/// None on Windows rmux (not measured yet), for a target that is not a pane, or a token that is not one.
+/// Refused on Windows rmux (not measured yet), for a target that is not a pane, or a token that is not one.
 pub fn refresh(
     pane: &str,
     launched: &Launch,
     nonce: &str,
     next: &Launch,
     windows: bool,
-) -> Option<Vec<String>> {
+) -> Result<Vec<String>, Refused> {
     guarded(
         pane,
         launched,
@@ -50,7 +69,12 @@ pub const RETRY_MS: u64 = 300;
 /// shows the board's own launch string and token and has no process (`#{pane_dead}`, which tmux and rmux both set;
 /// their `#{pane_pid}` differs). A pane running anything, the board's program included, is left alone. When it may
 /// run is `Retry`'s to say.
-pub fn retry(pane: &str, launched: &Launch, nonce: &str, windows: bool) -> Option<Vec<String>> {
+pub fn retry(
+    pane: &str,
+    launched: &Launch,
+    nonce: &str,
+    windows: bool,
+) -> Result<Vec<String>, Refused> {
     guarded(
         pane,
         launched,
@@ -62,7 +86,12 @@ pub fn retry(pane: &str, launched: &Launch, nonce: &str, windows: bool) -> Optio
 }
 
 /// `kill-pane` of `pane`, only while it is the board's pane launched as `launched` with `nonce`.
-pub fn kill(pane: &str, launched: &Launch, nonce: &str, windows: bool) -> Option<Vec<String>> {
+pub fn kill(
+    pane: &str,
+    launched: &Launch,
+    nonce: &str,
+    windows: bool,
+) -> Result<Vec<String>, Refused> {
     guarded(
         pane,
         launched,
@@ -82,18 +111,20 @@ fn guarded(
     windows: bool,
     extra: &str,
     action: &str,
-) -> Option<Vec<String>> {
-    quote::guard_measured(windows).ok()?;
-    if !pane_id(pane) {
-        return None;
+) -> Result<Vec<String>, Refused> {
+    if quote::guard_measured(windows).is_err() {
+        return Err(Refused::NotMeasuredOnWindows);
     }
-    let guard = quote::guard(launched.line(), nonce)?;
+    if !pane_id(pane) {
+        return Err(Refused::NotAPane);
+    }
+    let guard = quote::guard(launched.line(), nonce).ok_or(Refused::NotAToken)?;
     let condition = if extra.is_empty() {
         guard
     } else {
         format!("#{{&&:{guard},{extra}}}")
     };
-    Some(vec![
+    Ok(vec![
         "if-shell".into(),
         "-F".into(),
         "-t".into(),
@@ -177,14 +208,33 @@ mod launch_tests {
         assert!(r.due(9_000 + RETRY_MS), "a new refresh allows one again");
     }
 
-    // Every guarded command is refused on Windows rmux until measured: the builders themselves refuse.
+    // Every guarded command is refused on Windows rmux until measured, by name: the builders themselves refuse, and
+    // the refusal says why, so a caller cannot mistake it for a pane that is not the board's.
     #[test]
-    fn every_guarded_command_is_refused_on_windows() {
+    fn every_guarded_command_is_refused_on_windows_by_name() {
         let l = Launch::new(&["/x/agent", "mark", &n()], false).unwrap();
-        assert!(refresh("%3", &l, &n(), &l, true).is_none());
-        assert!(retry("%3", &l, &n(), true).is_none());
-        assert!(kill("%3", &l, &n(), true).is_none());
-        assert!(refresh("%3", &l, &n(), &l, false).is_some());
+        assert_eq!(
+            refresh("%3", &l, &n(), &l, true),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert_eq!(
+            retry("%3", &l, &n(), true),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert_eq!(
+            kill("%3", &l, &n(), true),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert_eq!(
+            Refused::NotMeasuredOnWindows.to_string(),
+            "guarded pane commands are not measured on Windows rmux yet"
+        );
+        // Windows is named first, whatever else is wrong.
+        assert_eq!(
+            kill("t:0", &l, "bad", true),
+            Err(Refused::NotMeasuredOnWindows)
+        );
+        assert!(refresh("%3", &l, &n(), &l, false).is_ok());
     }
 }
 
@@ -228,7 +278,10 @@ mod tests {
                 "kill-pane -t %3"
             ]
         );
-        assert_eq!(refresh("%3", &launched, "swn-bad", &next, false), None);
+        assert_eq!(
+            refresh("%3", &launched, "swn-bad", &next, false),
+            Err(Refused::NotAToken)
+        );
     }
 
     #[test]
@@ -247,7 +300,11 @@ mod tests {
                 &format!("respawn-pane -k -t %5 '{}'", launched.line())
             ]
         );
-        assert_eq!(retry("t:0", &launched, &n, false), None);
+        assert_eq!(retry("t:0", &launched, &n, false), Err(Refused::NotAPane));
+        assert_eq!(
+            retry("%5", &launched, "swn-x", false),
+            Err(Refused::NotAToken)
+        );
     }
 
     #[test]
@@ -259,7 +316,7 @@ mod tests {
         let n = nonce();
         assert_eq!(
             kill("t:0", &launch(&["/x/agent", "mark", &n]), &n, false),
-            None
+            Err(Refused::NotAPane)
         );
     }
 }

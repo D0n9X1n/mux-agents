@@ -485,15 +485,19 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
             continue;
         };
         let agent = env!("CARGO_BIN_EXE_mux-agent");
-        let specs = dir.join("state").join("specs");
+        // The state root mark finds in the pane: the private core's XDG_STATE_HOME, as the server gave it the pane.
+        let state = dir.join("core-state").join("mux-agents").join("state");
+        let specs = state.join("specs");
         std::fs::create_dir_all(&specs).unwrap();
         let out = dir.join("ran");
         let launch = |pane_for: &str| -> (String, String) {
             let nonce = quote::nonce().unwrap();
-            let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+            let spec = quote::spec_path(&state, &nonce).unwrap();
             let program = mark::Spec {
                 nonce: nonce.clone(),
                 pane: pane_for.into(),
+                socket: server.socket().to_string_lossy().into_owned(),
+                core: None,
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),

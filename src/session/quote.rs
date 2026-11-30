@@ -47,9 +47,12 @@ pub fn expected_report(launched: &str) -> String {
 /// Whether the guarded pane commands may run on this multiplexer. Windows rmux is refused until its own measurement
 /// of the reported start command passes in CI (spec B decision 3, as the PM updated it): its paths hold `\`, whose
 /// escaping in the report is not measured yet.
+pub const NOT_MEASURED_ON_WINDOWS: &str =
+    "guarded pane commands are not measured on Windows rmux yet";
+
 pub fn guard_measured(windows: bool) -> Result<(), &'static str> {
     if windows {
-        return Err("guarded pane commands are not measured on Windows rmux yet");
+        return Err(NOT_MEASURED_ON_WINDOWS);
     }
     Ok(())
 }
