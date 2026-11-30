@@ -474,8 +474,7 @@ fn own_group(command: &mut Command) {
 /// of a call made for them (a new group starts with Ctrl-C ignored). The timeout ends it, by its job.
 #[cfg(windows)]
 fn own_group(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    let _ = command;
 }
 
 /// Whether the child exited, without reaping it: until `wait`, its pid and group id cannot be reused, so a kill
