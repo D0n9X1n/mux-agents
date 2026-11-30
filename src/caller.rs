@@ -870,10 +870,11 @@ mod tests {
         resolve(&ctx)
     }
 
+    // The exact text: the viewer's own window first, then the next step from a chat, as its last sentence.
     const BACKGROUND: &str = "1 background this Claude Code session runs in the background under its daemon, not in a \
-        tmux or rmux pane, so mux-agents cannot place anything here. Open the side bar from a shell pane in the window \
-        where you view the session: run `\"/bin/mux-agent\" sidebar` there. To spawn or focus agents, start Claude \
-        Code in a tmux or rmux pane.";
+        tmux or rmux pane, so mux-agents cannot place anything here. For the side bar in the window where you view \
+        this session, run `\"/bin/mux-agent\" sidebar` from a shell pane there. Otherwise, run `/mux-agents:sidebar` \
+        from a Claude session started in a tmux or rmux pane.";
 
     #[test]
     fn background_session_refuses_background() {

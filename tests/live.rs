@@ -3085,8 +3085,9 @@ exec claude --dangerously-skip-permissions
             "{mux:?} {refused}"
         );
         assert!(
-            s(&refused["message"])
-                .contains("from a shell pane in the window where you view the session"),
+            s(&refused["message"]).ends_with(
+                "run `/mux-agents:sidebar` from a Claude session started in a tmux or rmux pane."
+            ),
             "{mux:?} {refused}"
         );
         assert!(live.bars().is_empty(), "{mux:?}: a bar opened");

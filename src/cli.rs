@@ -1171,7 +1171,9 @@ mod tests {
                 assert!(
                     out.contains(r#""check":"background""#)
                         && out.contains("runs in the background under its daemon")
-                        && out.contains("sidebar` there"),
+                        && out.ends_with(
+                            "run `/mux-agents:sidebar` from a Claude session started in a tmux or rmux pane.\"}"
+                        ),
                     "{verb} {pane}: {out}"
                 );
                 // Nothing placed: no split, window or option write reached the multiplexer.
