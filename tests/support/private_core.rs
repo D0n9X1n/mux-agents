@@ -295,7 +295,9 @@ impl Drop for PrivateCore {
             let message = format!("private core processes still running: {left:?}");
             let _ = fs::write(self.dir.join("core-stop-failed"), &message);
             if std::thread::panicking() {
-                eprintln!("{message}");
+                // While unwinding, a write that fails must not panic again (that aborts the whole binary).
+                use std::io::Write;
+                let _ = writeln!(io::stderr(), "{message}");
             } else {
                 panic!("{message}");
             }
