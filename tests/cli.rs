@@ -198,6 +198,28 @@ fn list_outside_mux_refuses_endpoint_1() {
     assert_eq!(mux_agent(&["list", "-All"]), endpoint("list"));
 }
 
+// The outside-pane fixture holds whatever the session running the tests leaked: a Claude Code background job's
+// CLAUDE_JOB_DIR must not turn its `endpoint` into `background`. This test runs the endpoint test again in a process of
+// its own with the variable set, as a background session would run the suite.
+#[test]
+fn the_outside_pane_fixture_ignores_a_leaked_job_dir() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "list_outside_mux_refuses_endpoint_1",
+            "--test-threads",
+            "1",
+        ])
+        .env("CLAUDE_JOB_DIR", "/jobs/example")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 // The refusal names the multiplexer the caller's variable names, even when its value is unusable: RMUX before TMUX.
 #[test]
 fn endpoint_refusal_names_the_mux() {
