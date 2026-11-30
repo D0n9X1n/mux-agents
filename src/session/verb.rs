@@ -117,7 +117,7 @@ pub fn open_with(
             (n, None, Some(session))
         }
     };
-    crate::agents::lock(ctx, &registry::op_lock(&name), || {
+    crate::agents::lock(ctx, &registry::op_lock(&root, &name), || {
         let session = match &made {
             Some(s) => s.clone(),
             None => {
@@ -788,14 +788,22 @@ mod tests {
         assert!(
             matches!(&r.opened, Opened::Attach(a) if a == &crate::session::open::attach("web-app"))
         );
+        let (reg, op) = (
+            crate::session::registry_lock(&w.ctx.state_root),
+            crate::session::op_lock(&w.ctx.state_root, "web-app"),
+        );
         assert_eq!(
             w.fakes.locks(),
             [
-                "+sessions",
-                "-sessions",
-                "+session-web-app",
-                "-session-web-app"
+                format!("+{reg}"),
+                format!("-{reg}"),
+                format!("+{op}"),
+                format!("-{op}")
             ]
+        );
+        assert_eq!(
+            op,
+            format!("session|{}|web-app", w.ctx.state_root.display())
         );
     }
 

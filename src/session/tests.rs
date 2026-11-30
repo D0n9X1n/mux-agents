@@ -214,7 +214,10 @@ fn register_runs_under_the_registry_lock_and_claims_once() {
     .unwrap();
     assert_eq!(made.core_id, "id-1");
     assert_eq!(read(&d.0, "eng").unwrap(), Some(made.clone()));
-    assert_eq!(fakes.locks(), ["+sessions", "-sessions"]);
+    // The registry lock is this registry's: keyed by its state root, so two state roots never share one.
+    let key = registry_lock(&d.0);
+    assert_eq!(key, format!("sessions|{}", d.0.display()));
+    assert_eq!(fakes.locks(), [format!("+{key}"), format!("-{key}")]);
     // A registered name: refused before any start.
     let again = register(
         &ctx,

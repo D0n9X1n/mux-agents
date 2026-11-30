@@ -19,8 +19,6 @@ use crate::state::fs;
 
 /// The user's own core: never created or deleted here.
 pub const DEFAULT: &str = "default";
-/// The lock every registration and every core pick takes.
-pub const REGISTRY_LOCK: &str = "sessions";
 
 /// Windows device names: a file named so is the device, on any drive and with any extension.
 const DEVICES: [&str; 22] = [
@@ -52,9 +50,15 @@ pub fn check_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The op lock of one session: finding or creating it, and every board write to it.
-pub fn op_lock(name: &str) -> String {
-    format!("session-{name}")
+/// The lock every registration and every core pick in the registry under `root` takes: keyed by that state root, as
+/// the registry is, so two state roots never share one.
+pub fn registry_lock(root: &Path) -> String {
+    format!("sessions|{}", root.display())
+}
+
+/// The op lock of one session of the registry under `root`: finding or creating it, and every board write to it.
+pub fn op_lock(root: &Path, name: &str) -> String {
+    format!("session|{}|{name}", root.display())
 }
 
 /// One registered session.
@@ -371,7 +375,7 @@ pub fn register_for(
         );
     }
     let root = ctx.state_root.clone();
-    crate::agents::lock(ctx, REGISTRY_LOCK, || {
+    crate::agents::lock(ctx, &registry_lock(&root), || {
         let registered = list(&root)?;
         if registered.iter().any(|s| s.name == name) {
             return crate::error::refuse(2, "session", "that session already exists");
