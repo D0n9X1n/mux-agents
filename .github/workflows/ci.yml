@@ -318,6 +318,9 @@ jobs:
       - name: Install private-test core binary 0.1.21
         shell: bash
         run: sh scripts/dev/hc.sh
+      - name: Leftover check self-test (Git Bash, the TMP and TEMP roots)
+        shell: bash
+        run: sh scripts/dev/leftovers.sh self-test
       - name: Private core fixture tests
         shell: bash
         run: cargo test --features live,test-panic --locked --test live_core -- --nocapture
