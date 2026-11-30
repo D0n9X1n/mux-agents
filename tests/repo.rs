@@ -357,19 +357,18 @@ fn scanner_flags_every_command_import() {
 #[test]
 fn every_captured_call_starts_in_its_own_process_group_on_windows() {
     let text = repo_file("src/spawn.rs");
-    let code: Vec<String> = text
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or("").trim_end().to_string())
-        .collect();
+    let code = rust_code_lines(&text);
     let squashed: String = code.join("\n").split_whitespace().collect();
     let windows = squashed
         .find("#[cfg(windows)]fnown_group(command:&mutCommand){")
         .expect("the Windows own_group takes the command");
     let body = &squashed[windows..];
     let body = &body[..body.find('}').expect("its end")];
-    assert!(
-        body.contains("creation_flags(OWN_GROUP)"),
-        "the Windows own_group does not set the flag: {body}"
+    // Exactly these two statements: no condition inside can skip the flag for some binaries.
+    assert_eq!(
+        body,
+        "#[cfg(windows)]fnown_group(command:&mutCommand){usestd::os::windows::process::CommandExt;command.creation_flags(OWN_GROUP);",
+        "the Windows own_group is not exactly the flag"
     );
     assert!(
         squashed.contains(
@@ -377,32 +376,178 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
         ),
         "OWN_GROUP is not CREATE_NEW_PROCESS_GROUP"
     );
-    // The body of the function that starts at the line `start` (by its indentation: up to the line that closes it).
-    let body_of = |start: &str| -> Vec<String> {
-        let at = code
-            .iter()
-            .position(|l| l == start)
-            .unwrap_or_else(|| panic!("no function starts with {start:?}"));
-        let indent = start.len() - start.trim_start().len();
-        let close = format!("{}}}", " ".repeat(indent));
-        code[at + 1..]
-            .iter()
-            .take_while(|l| **l != close)
-            .cloned()
-            .collect()
-    };
     for (start, inner) in [("fn captured_kill(", 4), ("    fn start(", 8)] {
-        let body = body_of(start);
-        let call = format!("{}own_group(&mut command);", " ".repeat(inner));
-        let spawn = body
+        if let Err(e) = own_group_pin(&text, start, inner) {
+            panic!("{e}");
+        }
+    }
+}
+
+// The lines of `text` without their comments, strings and char literals, and trailing blanks, one per line of `text`:
+// `mask` turns a `//` comment (doc comments included), a `/* ... */` comment (nested ones too, over several lines) and
+// every string and char literal to spaces, so a bracket or `//` inside a literal is neither a bracket nor a comment.
+fn rust_code_lines(text: &str) -> Vec<String> {
+    mask(text)
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+// The pin of one function of `text`: the function that starts at the line `start` calls `own_group(&mut command);` on a
+// line of its own, indented `inner` (its top level), before it spawns, and no attribute takes the call away.
+fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
+    let code = rust_code_lines(text);
+    // The body of the function, by its indentation: up to the line that closes it.
+    let at = code
+        .iter()
+        .position(|l| l == start)
+        .ok_or_else(|| format!("no function starts with {start:?}"))?;
+    let indent = start.len() - start.trim_start().len();
+    let close = format!("{}}}", " ".repeat(indent));
+    let body: Vec<&String> = code[at + 1..].iter().take_while(|l| **l != close).collect();
+    let call = format!("{}own_group(&mut command);", " ".repeat(inner));
+    let spawn = body
+        .iter()
+        .position(|l| l.contains("command.spawn()"))
+        .ok_or_else(|| format!("{start} spawns nothing"))?;
+    let at = body[..spawn]
+        .iter()
+        .position(|l| **l == call)
+        .ok_or_else(|| {
+            format!("{start} does not call own_group at its top level before it spawns")
+        })?;
+    // No attribute takes the call away on some target (`#[cfg(unix)]` above it). Rust applies an attribute across
+    // comment and blank lines (comments are blank here), and its tokens may be split by whitespace and comments over
+    // several lines, so the check is on the code above the call as one text.
+    let above: Vec<&str> = body[..at].iter().map(|l| l.as_str()).collect();
+    match attribute_before(&above.join("\n")) {
+        Some(attribute) => Err(format!(
+            "{start}'s own_group call has an attribute: {attribute}"
+        )),
+        None => Ok(()),
+    }
+}
+
+// The attribute that ends `code` (comments already blanked), if one does: the code ends with `]`, and the `[` that
+// opens that bracket follows a `#` (or `#` and `!`), with only whitespace between those tokens.
+fn attribute_before(code: &str) -> Option<String> {
+    let chars: Vec<char> = code.trim_end().chars().collect();
+    if chars.last() != Some(&']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    for at in (0..chars.len()).rev() {
+        match chars[at] {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let before = |at: usize| (0..at).rev().find(|&i| !chars[i].is_whitespace());
+    let mut mark = before(open?)?;
+    if chars[mark] == '!' {
+        mark = before(mark)?;
+    }
+    (chars[mark] == '#').then(|| {
+        chars[mark..]
             .iter()
-            .position(|l| l.contains("command.spawn()"))
-            .unwrap_or_else(|| panic!("{start} spawns nothing"));
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+// The pin refuses an attribute above the call however far up it is: Rust applies it across comment and blank lines, so
+// `#[cfg(unix)]`, then a line, doc or block comment (one line or several), then the call still takes the call away on
+// Windows.
+#[test]
+fn the_own_group_pin_refuses_an_attribute_above_comment_lines() {
+    let source = |between: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n    #[cfg(unix)]\n{between}    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    assert_eq!(
+        own_group_pin(&source(""), "fn captured_kill(", 4).map_err(|_| ()),
+        Err(())
+    );
+    for between in [
+        "    // Its own group.\n",
+        "    /// Its own group.\n",
+        "\n",
+        "    // One.\n\n    //! Two.\n",
+        "    /* process group */\n",
+        "    /* Its own\n       process group. */\n",
+        "    /*\n     * One.\n     */\n    // Two.\n",
+    ] {
+        let refused = own_group_pin(&source(between), "fn captured_kill(", 4);
         assert!(
-            body[..spawn].contains(&call),
-            "{start} does not call own_group at its top level before it spawns"
+            refused.as_ref().is_err_and(|e| e.contains("attribute")),
+            "an attribute above {between:?} was let through: {refused:?}"
         );
     }
+    let plain = "fn captured_kill(\n    let mut command = Command::new(path);\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(plain, "fn captured_kill(", 4), Ok(()));
+}
+
+// An attribute is `#`, then `[` (or `!` and `[`), with whitespace and comments allowed between the tokens, and may run
+// over several lines: the pin refuses every such spelling above the call, not only a line that starts with `#[`.
+#[test]
+fn the_own_group_pin_refuses_an_attribute_however_it_is_spelled() {
+    let source = |attribute: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n{attribute}\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    for attribute in [
+        "    # /* c */ [cfg(unix)]",
+        "    #\n    [cfg(unix)]",
+        "    #[cfg(all(\n        unix,\n    ))]",
+        "    # ! [cfg(unix)]",
+    ] {
+        let refused = own_group_pin(&source(attribute), "fn captured_kill(", 4);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("attribute")),
+            "the attribute {attribute:?} was let through: {refused:?}"
+        );
+    }
+    let indexed = "fn captured_kill(\n    let mut command = Command::new(path);\n    let mode = modes[0];\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(indexed, "fn captured_kill(", 4), Ok(()));
+}
+
+// A bracket or `//` inside a string or char literal of an attribute is not code: `reason = "["` must not end the scan
+// for the `[` that opens that attribute early, and `reason = "//"` must not cut the attribute short, so the attribute
+// (and any attribute above it) is still seen.
+#[test]
+fn the_own_group_pin_sees_an_attribute_with_a_bracket_in_a_literal() {
+    let source = |attribute: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n    #[cfg(unix)]\n{attribute}\n    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    for attribute in [
+        r#"    #[cfg_attr(unix, allow(unused, reason = "["))]"#,
+        r#"    #[cfg_attr(unix, allow(unused, reason = "]"))]"#,
+        r#"    #[cfg_attr(unix, allow(unused, reason = r"["))]"#,
+        r#"    #[cfg_attr(unix, allow(unused, reason = "//"))]"#,
+        "    #[cfg_attr(unix, doc = ['[' as u8])]",
+    ] {
+        let refused = own_group_pin(&source(attribute), "fn captured_kill(", 4);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("attribute")),
+            "the attribute {attribute:?} was let through: {refused:?}"
+        );
+    }
+    let literal = "fn captured_kill(\n    let mut command = Command::new(path);\n    let open = \"[\";\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(literal, "fn captured_kill(", 4), Ok(()));
 }
 
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That
