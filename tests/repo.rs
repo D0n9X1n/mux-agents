@@ -367,9 +367,11 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
         .expect("the Windows own_group takes the command");
     let body = &squashed[windows..];
     let body = &body[..body.find('}').expect("its end")];
-    assert!(
-        body.contains("creation_flags(OWN_GROUP)"),
-        "the Windows own_group does not set the flag: {body}"
+    // Exactly these two statements: no condition inside can skip the flag for some binaries.
+    assert_eq!(
+        body,
+        "#[cfg(windows)]fnown_group(command:&mutCommand){usestd::os::windows::process::CommandExt;command.creation_flags(OWN_GROUP);",
+        "the Windows own_group is not exactly the flag"
     );
     assert!(
         squashed.contains(
@@ -398,9 +400,17 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
             .iter()
             .position(|l| l.contains("command.spawn()"))
             .unwrap_or_else(|| panic!("{start} spawns nothing"));
+        let at = body[..spawn]
+            .iter()
+            .position(|l| *l == call)
+            .unwrap_or_else(|| {
+                panic!("{start} does not call own_group at its top level before it spawns")
+            });
+        // No attribute takes the call away on some target (`#[cfg(unix)]` above it).
         assert!(
-            body[..spawn].contains(&call),
-            "{start} does not call own_group at its top level before it spawns"
+            at == 0 || !body[at - 1].trim_start().starts_with("#["),
+            "{start}'s own_group call has an attribute: {}",
+            body[at - 1]
         );
     }
 }
