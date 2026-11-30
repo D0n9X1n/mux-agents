@@ -9,6 +9,7 @@ pub mod link;
 pub mod nudge;
 pub mod rpc;
 pub mod run;
+pub mod start;
 pub mod verb;
 
 use std::collections::BTreeMap;
