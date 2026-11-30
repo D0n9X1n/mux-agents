@@ -1,6 +1,5 @@
 //! The goal keeper's rules (R11 keeper), as pure decisions the keeper loop runs. This file is the tests-as-spec:
-//! every rule the parent set for the keeper is one test here, written before the loop, and each function below is a
-//! stub until the keeper PR implements it.
+//! every rule the parent set for the keeper is one test here, written before the loop.
 //!
 //! The rules:
 //! - One keeper per core, by an exclusive lock named for the core's canonical id.
@@ -42,14 +41,25 @@ pub const GRACE_MS: u64 = 30_000;
 
 /// Whether the keeper keeps running: goals left, and its own core answering (or not yet gone for the grace).
 pub fn next(goals_left: bool, core_id: &str, seen: &Seen<'_>) -> Next {
-    let _ = (goals_left, core_id, seen);
-    todo!("keeper::next")
+    if !goals_left {
+        return Next::End("no goals remain");
+    }
+    match seen.hello_id {
+        Some(id) if id == core_id => Next::Run,
+        Some(_) => Next::End("another core answers on this endpoint"),
+        None if seen.down_ms >= GRACE_MS => Next::End("the core is gone"),
+        None => Next::Run,
+    }
 }
 
 /// The lock that makes a keeper the only one of its core.
 pub fn lock_key(canonical_core_id: &str) -> String {
-    let _ = canonical_core_id;
-    todo!("keeper::lock_key")
+    // A canonical id is `a-z0-9-`; the lock name keeps only its letters and digits.
+    let id: String = canonical_core_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    format!("goal-keeper-{id}")
 }
 
 /// One terminal as `terminal.list` or an event reports it: its address, labels, state and what runs in it.
@@ -70,31 +80,57 @@ pub struct Member<'a> {
     pub generation: &'a str,
 }
 
+/// A label of `t`.
+fn label<'t>(t: &'t Term, k: &str) -> Option<&'t str> {
+    t.labels
+        .iter()
+        .find(|(name, _)| name == k)
+        .map(|(_, v)| v.as_str())
+}
+
 /// The one live terminal that is `member`, by its `mux.team`, `mux.id` and `mux.gen` labels, and not a kept shell
 /// (`mux.kept`). None when there is none, or more than one.
 pub fn resolve<'t>(member: &Member<'_>, terms: &'t [Term]) -> Option<&'t Term> {
-    let _ = (member, terms);
-    todo!("keeper::resolve")
+    let mut found = terms.iter().filter(|t| {
+        t.live
+            && label(t, crate::agents::kept::KEPT).is_none()
+            && label(t, "mux.team") == Some(member.team)
+            && label(t, "mux.id") == Some(member.id)
+            && label(t, "mux.gen") == Some(member.generation)
+    });
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
 }
 
 /// What one goal change becomes for one client: the text to send, or nothing.
 pub fn message(client: Client, before: Option<&str>, after: Option<&str>) -> Option<String> {
-    let _ = (client, before, after);
-    todo!("keeper::message")
+    match client {
+        Client::Claude => match (before, after) {
+            (_, Some(text)) => Some(format!("/goal {text}")),
+            (Some(_), None) => Some("/goal clear".into()),
+            (None, None) => None,
+        },
+        // No goal mode: the goal as a message, and nothing to clear.
+        Client::Copilot => after.map(|text| format!("Your goal: {text}")),
+    }
 }
 
 /// The core check right before a send, made under the goals lock: the record's core id must be the keeper's, and
 /// the core must answer with it.
 pub fn may_send(record_core_id: &str, keeper_core_id: &str, hello_id: Option<&str>) -> bool {
-    let _ = (record_core_id, keeper_core_id, hello_id);
-    todo!("keeper::may_send")
+    record_core_id == keeper_core_id && hello_id == Some(keeper_core_id)
 }
 
 /// The raw `terminal.send` request the keeper makes: never `force`, so hc's draft rule and a blocked program hold
 /// it; a nudge only while the agent is idle (`if: "idle"`).
 pub fn send_request(id: u64, terminal: &str, text: &str, nudge: bool) -> serde_json::Value {
-    let _ = (id, terminal, text, nudge);
-    todo!("keeper::send_request")
+    let mut params = serde_json::json!({"terminal": terminal, "text": text});
+    if nudge {
+        params["if"] = "idle".into();
+    }
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "terminal.send", "params": params})
 }
 
 /// What became of one send, from hc's reply.
@@ -108,8 +144,13 @@ pub enum Sent {
 
 /// A `terminal.send` reply (the whole JSON-RPC response line) read as `Sent`.
 pub fn sent(reply: &serde_json::Value) -> Sent {
-    let _ = reply;
-    todo!("keeper::sent")
+    if reply.get("error").is_some() {
+        return Sent::Retry;
+    }
+    match reply["result"]["turn"].as_u64() {
+        Some(turn) => Sent::Received(turn),
+        None => Sent::Retry,
+    }
 }
 
 /// What one agent last received: the hash of the goal text (None: a clear), and the turn it went in at.
@@ -121,22 +162,30 @@ pub struct Received {
 
 /// The hash the last-received record keeps of a goal text.
 pub fn goal_hash(text: &str) -> String {
-    let _ = text;
-    todo!("keeper::goal_hash")
+    crate::util::sha256_hex(text)[..32].to_string()
 }
 
 /// Whether `want` (the goal now in the record, None when cleared) must still be delivered to an agent whose last
 /// received is `last`. A clear is owed only to an agent that received a goal.
 pub fn owed(want: Option<&str>, last: Option<&Received>) -> bool {
-    let _ = (want, last);
-    todo!("keeper::owed")
+    match (want, last) {
+        (Some(text), Some(r)) => r.goal.as_deref() != Some(goal_hash(text).as_str()),
+        (Some(_), None) => true,
+        (None, Some(r)) => r.goal.is_some(),
+        (None, None) => false,
+    }
 }
 
 /// The core's endpoint: `HC_SOCKET` when set, else on Windows the pipe `\\.\pipe\<session>`, else (Unix) the
 /// measured socket paths (`keeper::socket_path`).
 pub fn endpoint(env: &crate::ctx::Env, session: Option<&str>, windows: bool) -> Option<String> {
-    let _ = (env, session, windows);
-    todo!("keeper::endpoint")
+    if let Some(socket) = env.get("HC_SOCKET").filter(|s| !s.is_empty()) {
+        return Some(socket.to_string());
+    }
+    if windows {
+        return Some(format!(r"\\.\pipe\{}", session.unwrap_or("default")));
+    }
+    crate::goals::keeper::socket_path(env, session).map(|p| p.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
