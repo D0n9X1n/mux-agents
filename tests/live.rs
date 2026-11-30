@@ -2545,7 +2545,7 @@ exec claude --dangerously-skip-permissions
     }
 
     // Stop ends core-owned launchers and clients; attachment views disappear without a pane kill or quit file.
-    // The detached Unix child remains fixture-owned and is cleaned up by its Sentinels guard.
+    // The detached Unix child ends by itself with the fixture's quit file (the server's teardown writes it).
     fn stop_leaves_no_surviving_process(mux: Mux) {
         let Some(mut live) = Live::human(mux) else {
             return;
@@ -2562,9 +2562,6 @@ exec claude --dangerously-skip-permissions
         let (code, detached) = live.server.command(worker, &["@detach"]);
         assert_eq!(code, 0, "{mux:?} {detached}");
         let child = detached["pid"].as_u64().unwrap() as u32;
-        let child_start = support::start_of(child);
-        // Killed when the test ends, whatever happened: it outlives the server and is outside its tree by then.
-        let _child = support::Sentinels(vec![(child, child_start)]);
         let row = mux_agent::proc::host()
             .row(child)
             .expect("the detached child");
@@ -4708,8 +4705,7 @@ hc {}:
         let pid = live.worker_pid(&workers[0]);
         let (code, child) = live.server.command(pid, &["@detach"]);
         assert_eq!(code, 0, "{mux:?}");
-        let child = child["pid"].as_u64().unwrap() as u32;
-        let _owned = support::Sentinels(vec![(child, support::start_of(child))]);
+        let _detached = child["pid"].as_u64().unwrap() as u32;
         live.call(&["kill-pane", "-t", s(&workers[0]["pane"])]);
         live.wait_gone(s(&workers[0]["pane"]));
         live.wait_gone(&bar1);
@@ -6247,8 +6243,7 @@ hc {}:
         let pid = live.worker_pid(&w);
         let (code, child) = live.server.command(pid, &["@detach"]);
         assert_eq!(code, 0);
-        let child = child["pid"].as_u64().unwrap() as u32;
-        let _owned = support::Sentinels(vec![(child, support::start_of(child))]);
+        let _detached = child["pid"].as_u64().unwrap() as u32;
         let address = s(&w["hcAddress"]);
         let folder = live.agent_dir(s(&w["id"]));
         let before = json_file(&folder.join("record.json"));
@@ -10314,7 +10309,7 @@ hc {}:
     /// PATH as the private server's, MUX_AGENTS_STATE=<Dir>/state, GO, PIDFILE and FOLDER inside the Dir, and
     /// SOCK=<Dir>/s, this test's own private server: the default server is never reached. `open` there becomes
     /// `<mux> -u -S <Dir>/s attach-session -t =outside`. The outer sh exits at once; once it has, GO is made and the
-    /// orphan, reparented, runs `open`. Detaching its client ends it; a sentinel ends it by its pid and start otherwise.
+    /// orphan, reparented, runs `open`. Detaching its client ends it, and the server's kill-server otherwise.
     fn workspace_attaches_from_outside_a_pane(mux: Mux) {
         use std::io::Read;
         use std::process::Stdio;
@@ -10365,7 +10360,8 @@ hc {}:
         let pid: u32 = ws.live.server.wait("the orphan's pid", || {
             std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
         });
-        let _orphan = support::Sentinels(vec![(pid, support::start_of(pid))]);
+        // It ends with its client: detached below, or with the server's kill-server at teardown. Never signalled.
+        let orphan_start = support::start_of(pid);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut drain, into) = (master.try_clone().unwrap(), seen.clone());
         std::thread::spawn(move || {
@@ -10408,7 +10404,7 @@ hc {}:
         ws.same_core("outside");
         ws.live.call(&["detach-client", "-s", "=outside"]);
         ws.live.server.wait("the orphan's client to end", || {
-            (support::start_of(pid) != _orphan.0[0].1 || !support::alive(pid)).then_some(())
+            (support::start_of(pid) != orphan_start || !support::alive(pid)).then_some(())
         });
         drop(master);
     }
