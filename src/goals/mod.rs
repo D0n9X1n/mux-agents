@@ -4,6 +4,8 @@
 
 pub mod nudge;
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 /// A goal: its text and when it was set.
@@ -18,7 +20,7 @@ pub struct Goal {
 pub struct Goals {
     pub core_id: String,
     pub session: Option<Goal>,
-    pub agents: std::collections::BTreeMap<String, Goal>,
+    pub agents: BTreeMap<String, Goal>,
 }
 
 /// What one change did, for the reply and for delivery: the goal an agent had before and has now.
@@ -44,20 +46,59 @@ impl Goals {
         text: &str,
         now_ms: u64,
     ) -> Result<Change, &'static str> {
-        let _ = (address, text, now_ms);
-        todo!("R11: set")
+        check_text(text)?;
+        if let Some(a) = address {
+            check_address(a)?;
+        }
+        let goal = Goal {
+            text: text.to_string(),
+            set_ms: now_ms,
+        };
+        let before = match address {
+            Some(a) => self.agents.insert(a.to_string(), goal),
+            None => self.session.replace(goal),
+        };
+        Ok(Change {
+            address: address.map(String::from),
+            before: before.map(|g| g.text),
+            after: Some(text.to_string()),
+        })
     }
 
     /// Ends `address`'s goal (`None`: the session goal and every agent goal).
     pub fn clear(&mut self, address: Option<&str>) -> Vec<Change> {
-        let _ = address;
-        todo!("R11: clear")
+        let ended = |address: Option<String>, g: Goal| Change {
+            address,
+            before: Some(g.text),
+            after: None,
+        };
+        match address {
+            Some(a) => self
+                .agents
+                .remove(a)
+                .map(|g| ended(Some(a.to_string()), g))
+                .into_iter()
+                .collect(),
+            None => {
+                let mut out: Vec<Change> = self
+                    .session
+                    .take()
+                    .map(|g| ended(None, g))
+                    .into_iter()
+                    .collect();
+                out.extend(
+                    std::mem::take(&mut self.agents)
+                        .into_iter()
+                        .map(|(a, g)| ended(Some(a), g)),
+                );
+                out
+            }
+        }
     }
 
     /// The goal `address` works toward: its own, else its session's.
     pub fn effective(&self, address: &str) -> Option<&Goal> {
-        let _ = address;
-        todo!("R11: effective")
+        self.agents.get(address).or(self.session.as_ref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -65,17 +106,79 @@ impl Goals {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({})
+        let goal = |g: &Goal| json!({"text": g.text, "setMs": g.set_ms});
+        json!({
+            "coreId": self.core_id,
+            "session": self.session.as_ref().map(goal),
+            "agents": self
+                .agents
+                .iter()
+                .map(|(a, g)| (a.clone(), goal(g)))
+                .collect::<serde_json::Map<_, _>>(),
+        })
     }
 
+    /// A record as written, or None when it is not one (no core id, or a goal that is not).
     pub fn from_json(v: &Value) -> Option<Goals> {
-        let _ = v;
-        None
+        let goal = |v: &Value| -> Option<Goal> {
+            Some(Goal {
+                text: v.get("text")?.as_str()?.to_string(),
+                set_ms: v.get("setMs")?.as_u64()?,
+            })
+        };
+        let core_id = v
+            .get("coreId")?
+            .as_str()
+            .filter(|c| !c.is_empty())?
+            .to_string();
+        let session = match v.get("session") {
+            None | Some(Value::Null) => None,
+            Some(g) => Some(goal(g)?),
+        };
+        let mut agents = BTreeMap::new();
+        if let Some(map) = v.get("agents") {
+            for (a, g) in map.as_object()? {
+                agents.insert(a.clone(), goal(g)?);
+            }
+        }
+        Some(Goals {
+            core_id,
+            session,
+            agents,
+        })
     }
 }
 
 /// The longest goal text: Claude Code's own limit for `/goal` (measured, 2.1.326).
 pub const MAX_TEXT: usize = 4000;
+
+/// A goal is one line of text (a newline would submit it early), not blank, at most `MAX_TEXT` characters.
+fn check_text(text: &str) -> Result<(), &'static str> {
+    if text.trim().is_empty() {
+        return Err("a goal needs some text");
+    }
+    if text.contains(['\n', '\r']) {
+        return Err("a goal is one line");
+    }
+    if text.chars().count() > MAX_TEXT {
+        return Err("a goal is at most 4000 characters");
+    }
+    Ok(())
+}
+
+/// A terminal address as hc names one (`t7`), never a flag.
+fn check_address(address: &str) -> Result<(), &'static str> {
+    let ok = !address.is_empty()
+        && !address.starts_with('-')
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'));
+    if ok {
+        Ok(())
+    } else {
+        Err("not a terminal address")
+    }
+}
 
 #[cfg(test)]
 mod tests;

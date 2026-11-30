@@ -32,8 +32,10 @@ pub fn due(
     draft: bool,
     nudged: Option<Period>,
 ) -> bool {
-    let _ = (goal, status, period, now_ms, idle_ms, draft, nudged);
-    todo!("R11: the nudge rule")
+    goal && matches!(status, Status::Idle | Status::Done)
+        && !draft
+        && nudged != Some(period)
+        && now_ms.saturating_sub(period.idle_since_ms) >= idle_ms
 }
 
 #[cfg(test)]
