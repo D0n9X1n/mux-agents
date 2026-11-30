@@ -27,8 +27,12 @@ fn literal_end(b: &[u8], i: usize) -> Option<usize> {
             }
             Some((k + 1).min(b.len()))
         }
-        // r"..", r#".."#, br".."; not the end of an identifier such as `for`.
-        b'r' if i == 0 || !ident(b[i - 1]) || (b[i - 1] == b'b' && (i < 2 || !ident(b[i - 2]))) => {
+        // r"..", r#".."#, br"..", cr"..", any number of `#`; not the end of an identifier such as `for`. A `b"..",
+        // c"..", b'.' prefix needs nothing: the literal is read from its quote.
+        b'r' if i == 0
+            || !ident(b[i - 1])
+            || (matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]))) =>
+        {
             let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
             if at(i + 1 + hashes) != Some(b'"') {
                 return None;
@@ -394,7 +398,8 @@ fn rust_code_lines(text: &str) -> Vec<String> {
 }
 
 // The pin of one function of `text`: the function that starts at the line `start` calls `own_group(&mut command);` on a
-// line of its own, indented `inner` (its top level), before it spawns, and no attribute takes the call away.
+// line of its own, indented `inner` (its top level), as a statement of its own, before it spawns, and no attribute
+// takes the call away.
 fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
     let code = rust_code_lines(text);
     // The body of the function, by its indentation: up to the line that closes it.
@@ -420,12 +425,24 @@ fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
     // comment and blank lines (comments are blank here), and its tokens may be split by whitespace and comments over
     // several lines, so the check is on the code above the call as one text.
     let above: Vec<&str> = body[..at].iter().map(|l| l.as_str()).collect();
-    match attribute_before(&above.join("\n")) {
-        Some(attribute) => Err(format!(
+    let above = above.join("\n");
+    if let Some(attribute) = attribute_before(&above) {
+        return Err(format!(
             "{start}'s own_group call has an attribute: {attribute}"
-        )),
-        None => Ok(()),
+        ));
     }
+    // The call is its own statement: from it back to the previous statement boundary there is only whitespace, so no
+    // `let () =` (and no attribute above that) holds it.
+    let prefix = above
+        .rfind([';', '{', '}'])
+        .map_or(above.as_str(), |b| &above[b + 1..]);
+    if !prefix.trim().is_empty() {
+        return Err(format!(
+            "{start}'s own_group call is not its own statement: {}",
+            prefix.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    Ok(())
 }
 
 // The attribute that ends `code` (comments already blanked), if one does: the code ends with `]`, and the `[` that
@@ -548,6 +565,102 @@ fn the_own_group_pin_sees_an_attribute_with_a_bracket_in_a_literal() {
     }
     let literal = "fn captured_kill(\n    let mut command = Command::new(path);\n    let open = \"[\";\n    own_group(&mut command);\n    command.spawn()\n}\n";
     assert_eq!(own_group_pin(literal, "fn captured_kill(", 4), Ok(()));
+}
+
+// The call is its own statement: a statement it is part of can carry an attribute the pin cannot see above the call
+// (`#[cfg(unix)]`, then `let () =`, then the call), so from the call back to the previous `;`, `{` or `}` there is
+// only whitespace.
+#[test]
+fn the_own_group_pin_refuses_a_call_inside_a_statement() {
+    let source = |prefix: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n    #[cfg(unix)]\n{prefix}\n    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    for prefix in [
+        "    let () =",
+        "    let _x =",
+        "    let\n        _x\n        // the call follows\n        =",
+    ] {
+        let refused = own_group_pin(&source(prefix), "fn captured_kill(", 4);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("own statement")),
+            "the call after {prefix:?} was let through: {refused:?}"
+        );
+    }
+    let alone = "fn captured_kill(\n    let mut command = Command::new(path);\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(alone, "fn captured_kill(", 4), Ok(()));
+}
+
+// Every Rust string literal form (plain, raw with any number of `#`, byte, raw byte, C, raw C) and every char and
+// byte-char literal is masked whole, with a `[` inside: in a statement above an attribute it neither hides the
+// attribute nor swallows the call, inside the attribute it does not end the scan for the `[` that opens it, and a
+// lifetime is not taken for a char. Each literal also holds a `"` or `\` that a parse not knowing its form misreads.
+#[test]
+fn the_own_group_pin_masks_every_literal_form() {
+    let forms = [
+        r#""a\"[""#,
+        r#"r"[\""#,
+        r###"r##"a"#["##"###,
+        r#"b"\"[""#,
+        r#"br"[\""#,
+        r###"br#"a"["#"###,
+        r#"c"\"[""#,
+        r#"cr"[\""#,
+        r###"cr##"a"#["##"###,
+        "'['",
+        r"'\''",
+        "('\"', '[')",
+        "b'['",
+        r"(b'\'', b'[')",
+    ];
+    let pin = |body: &str| {
+        own_group_pin(
+            &format!(
+                "fn captured_kill(\n    let mut command = Command::new(path);\n{body}    command.spawn()\n}}\n"
+            ),
+            "fn captured_kill(",
+            4,
+        )
+    };
+    for form in forms {
+        let above = pin(&format!(
+            "    let s = {form};\n    #[cfg(unix)]\n    own_group(&mut command);\n"
+        ));
+        assert!(
+            above.as_ref().is_err_and(|e| e.contains("attribute")),
+            "an attribute below {form} was let through: {above:?}"
+        );
+        let inside = pin(&format!(
+            "    #[cfg(unix)]\n    #[cfg_attr(unix, doc = {form})]\n    own_group(&mut command);\n"
+        ));
+        assert!(
+            inside.as_ref().is_err_and(|e| e.contains("attribute")),
+            "the attribute holding {form} was let through: {inside:?}"
+        );
+        let plain = pin(&format!(
+            "    let s = {form};\n    own_group(&mut command);\n"
+        ));
+        assert_eq!(plain, Ok(()), "{form} above a plain call");
+        assert_eq!(mask(form).len(), form.len(), "{form} masked byte for byte");
+        assert!(
+            !mask(form).contains('['),
+            "{form} left a bracket: {:?}",
+            mask(form)
+        );
+    }
+    // A lifetime is code, not a char: `'a [u8]` keeps its brackets, and a char after it is still masked.
+    let lifetimes = "fn f<'a>(x: &'a [u8], y: &'static [u8]) -> char { '[' }";
+    assert_eq!(
+        mask(lifetimes),
+        "fn f<'a>(x: &'a [u8], y: &'static [u8]) -> char {     }"
+    );
+    let typed =
+        pin("    let s: &'a [u8] = &[b'['];\n    #[cfg(unix)]\n    own_group(&mut command);\n");
+    assert!(
+        typed.as_ref().is_err_and(|e| e.contains("attribute")),
+        "an attribute below a lifetime was let through: {typed:?}"
+    );
 }
 
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That
@@ -4745,4 +4858,167 @@ fn integration_fails_on_a_leftover_private_core_holder() {
         "{step:#?}"
     );
     assert!(step.iter().any(|l| l.contains("exit 1")), "{step:#?}");
+}
+
+// The leftover check's one list of each: `prefixes='..'` (the fixture folder prefixes) and `roots='..'` (the temp roots
+// the fixtures make them under) in scripts/dev/leftovers.sh, which scans the folders of those roots for those prefixes.
+fn leftover_list(script: &str, name: &str) -> Vec<String> {
+    let start = format!("{name}='");
+    let lines: Vec<&str> = script.lines().filter(|l| l.starts_with(&start)).collect();
+    assert_eq!(lines.len(), 1, "leftovers.sh has no single {name}= line");
+    lines[0][start.len()..]
+        .strip_suffix('\'')
+        .unwrap_or_else(|| panic!("leftovers.sh's {name}= is not one quoted list"))
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+// Each fixture folder `src` names, as (line, prefix, roots): a `format!` whose first argument is a string with a path
+// component that starts `mx<letters>-`, and the roots the code around it (8 lines before, 5 after) makes it under:
+// `/tmp`, and `temp_dir` for `std::env::temp_dir`. Comments are not code: one naming a fixture is not a fixture.
+fn fixture_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
+    let code = blanked(src, false);
+    let b = code.as_bytes();
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("format!(") {
+        let open = at + "format!(".len();
+        let Some(quote) = b[open..].iter().position(|c| !c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let quote = open + quote;
+        if b[quote] != b'"' {
+            continue;
+        }
+        let end = literal_end(b, quote).expect("a string starts at its quote");
+        let body = &code[quote + 1..end.saturating_sub(1)];
+        let prefix = body.char_indices().find_map(|(k, _)| {
+            let starts = k == 0 || body[..k].ends_with(['/', '\\']);
+            let rest = &body[k..];
+            let letters = rest.strip_prefix("mx")?;
+            let len = letters.bytes().take_while(u8::is_ascii_lowercase).count();
+            (starts && letters[len..].starts_with('-')).then(|| rest[..2 + len + 1].to_string())
+        });
+        let Some(prefix) = prefix else { continue };
+        let line = code[..quote].matches('\n').count();
+        let near = lines[line.saturating_sub(8)..(line + 6).min(lines.len())].join("\n");
+        let roots = [("\"/tmp", "/tmp"), ("temp_dir()", "temp_dir")]
+            .into_iter()
+            .filter(|(code, _)| near.contains(code))
+            .map(|(_, root)| root)
+            .collect();
+        out.push((line + 1, prefix, roots));
+    }
+    out
+}
+
+// Every fixture folder of `files` (path, source) that the leftover check would not see: a prefix missing from
+// `prefixes`, a root missing from `roots`, or no root the check knows near it.
+fn leftover_drift(
+    files: &[(String, String)],
+    prefixes: &[String],
+    roots: &[String],
+) -> Vec<String> {
+    let mut drift = Vec::new();
+    for (path, src) in files {
+        for (line, prefix, near) in fixture_folders(src) {
+            if !prefixes.contains(&prefix) {
+                drift.push(format!(
+                    "{path}:{line}: the prefix {prefix} is not in leftovers.sh's prefixes"
+                ));
+            }
+            if near.is_empty() {
+                drift.push(format!(
+                    "{path}:{line}: {prefix} has no root near it (/tmp or std::env::temp_dir)"
+                ));
+            }
+            for root in near.iter().filter(|r| !roots.iter().any(|x| x == *r)) {
+                drift.push(format!(
+                    "{path}:{line}: the root {root} is not in leftovers.sh's roots"
+                ));
+            }
+        }
+    }
+    drift
+}
+
+// The leftover check scans every fixture folder: each prefix and each root a fixture in src/ or tests/ uses is on the
+// script's one list of it.
+#[test]
+fn every_fixture_folder_is_one_the_leftover_check_scans() {
+    let script = repo_file("scripts/dev/leftovers.sh");
+    let (prefixes, roots) = (
+        leftover_list(&script, "prefixes"),
+        leftover_list(&script, "roots"),
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = Vec::new();
+    rust_files(&root.join("src"), &mut paths);
+    rust_files(&root.join("tests"), &mut paths);
+    let files: Vec<(String, String)> = paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (name, std::fs::read_to_string(p).unwrap())
+        })
+        .collect();
+    let seen: std::collections::BTreeSet<String> = files
+        .iter()
+        .flat_map(|(_, src)| fixture_folders(src).into_iter().map(|(_, p, _)| p))
+        .collect();
+    for prefix in ["mxb-", "mxc-", "mxh-", "mxit-", "mxl-"] {
+        assert!(
+            seen.contains(prefix),
+            "no fixture names a folder {prefix}: the scan of src/ and tests/ is broken"
+        );
+    }
+    let drift = leftover_drift(&files, &prefixes, &roots);
+    assert!(drift.is_empty(), "{}", drift.join("\n"));
+}
+
+// The drift check sees a fixture whose prefix or root is not on the lists, a fixture with no root it knows, and a
+// `format!` that spans lines; a comment or a string outside `format!` is no fixture.
+#[test]
+fn the_leftover_drift_check_sees_a_missing_prefix_or_root() {
+    let lists = |p: &[&str], r: &[&str]| -> (Vec<String>, Vec<String>) {
+        (
+            p.iter().map(|s| s.to_string()).collect(),
+            r.iter().map(|s| s.to_string()).collect(),
+        )
+    };
+    let (prefixes, roots) = lists(&["mxb-"], &["/tmp", "temp_dir"]);
+    let drift = |src: &str, prefixes: &[String], roots: &[String]| {
+        leftover_drift(&[("f.rs".into(), src.into())], prefixes, roots)
+    };
+    for src in [
+        "let d = std::env::temp_dir().join(format!(\"mxz-{}\", id));",
+        "let d = std::env::temp_dir().join(format!(\n    \"mxz-{}-{}\",\n    a,\n    b\n));",
+        "let d = PathBuf::from(format!(\"/tmp/mxz-{}\", n));",
+    ] {
+        let found = drift(src, &prefixes, &roots);
+        assert!(
+            found.len() == 1 && found[0].contains("mxz-"),
+            "{src}: {found:?}"
+        );
+    }
+    let tmp_only = "let d = PathBuf::from(\"/tmp\").join(format!(\"mxb-{}\", n));";
+    let (_, temp_dir_only) = lists(&[], &["temp_dir"]);
+    let found = drift(tmp_only, &prefixes, &temp_dir_only);
+    assert!(
+        found.len() == 1 && found[0].contains("the root /tmp"),
+        "{found:?}"
+    );
+    let rootless = "let d = Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(format!(\"mxb-{}\", n));";
+    let found = drift(rootless, &prefixes, &roots);
+    assert!(
+        found.len() == 1 && found[0].contains("no root"),
+        "{found:?}"
+    );
+    let clean = "// format!(\"mxz-{}\")\nlet s = \"mxz-1\";\nlet d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
+    assert_eq!(drift(clean, &prefixes, &roots), Vec::<String>::new());
 }
