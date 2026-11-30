@@ -4,7 +4,8 @@
 #[path = "support/private_env.rs"]
 mod private_env;
 
-use private_env::{fixture_dir, private_env};
+use private_env::{fixture_dir, locks_for, private_env};
+use std::path::Path;
 use std::process::Command;
 
 #[test]
@@ -56,6 +57,27 @@ fn the_private_env_drops_an_inherited_hc_socket_and_session() {
         assert_eq!(get("LOCALAPPDATA"), local.to_str());
     }
     assert_eq!(get("TMUX"), None);
+}
+
+// The lock root a child takes: an inherited absolute root wins (a gate names one for its whole run); else, or for a
+// relative one, `<dir>/locks` with `dir` resolved, so a fixture reached through a link (macOS /tmp) is not refused.
+#[cfg(unix)]
+#[test]
+fn the_lock_root_is_the_inherited_absolute_one_else_the_resolved_fixture() {
+    let dir = fixture_dir("mxit-");
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let resolved = std::fs::canonicalize(dir.join("real"))
+        .unwrap()
+        .join("locks");
+    assert_eq!(locks_for(None, &dir.join("link")), resolved);
+    let relative = std::ffi::OsStr::new("relative/locks");
+    assert_eq!(locks_for(Some(relative), &dir.join("link")), resolved);
+    let gate = std::ffi::OsStr::new("/gate/locks");
+    assert_eq!(
+        locks_for(Some(gate), &dir.join("link")),
+        Path::new("/gate/locks")
+    );
 }
 
 /// `<passwd home of the effective uid>/.local/state/mux-agents/locks`, as a release build resolves it: read only.

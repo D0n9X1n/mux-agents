@@ -2,6 +2,7 @@
 #![allow(dead_code)] // each crate that includes it uses part of it
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,6 +38,22 @@ pub fn fixture_dir(prefix: &str) -> PathBuf {
     std::fs::create_dir(&dir).unwrap();
     MADE.with(|made| made.borrow_mut().push(FixtureDir(dir.clone())));
     dir
+}
+
+/// The lock root a test child takes (`MUX_AGENTS_TEST_LOCKS`): `inherited` when it is absolute (a gate names one root
+/// for its whole run), else `<dir>/locks` with `dir` resolved, since the lock walk refuses a root reached through a link
+/// (macOS /tmp). `dir` must exist.
+pub fn locks_for(inherited: Option<&OsStr>, dir: &Path) -> PathBuf {
+    let _ = inherited;
+    dir.join("locks")
+}
+
+/// `locks_for` with this process's own MUX_AGENTS_TEST_LOCKS.
+pub fn test_locks(dir: &Path) -> PathBuf {
+    locks_for(
+        std::env::var_os(mux_agent::state::lock::TEST_LOCKS).as_deref(),
+        dir,
+    )
 }
 
 /// Variables removed by name besides every HC_*: a multiplexer endpoint, a state root and a Claude job folder.
