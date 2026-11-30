@@ -74,15 +74,16 @@ const REMOVED: [&str; 5] = [
     "CLAUDE_JOB_DIR",
 ];
 
-/// Gives `cmd` a private environment under the fixture folder `dir`: every HC_* it would inherit or was given is
-/// removed by name (any case: Windows names ignore it), and so are `REMOVED`; HOME (on Windows also USERPROFILE,
+/// Gives `cmd` a private environment under the fixture folder `dir`: every HC_* it would inherit or was given, and every
+/// name of `REMOVED`, is removed by name in any case (mux-agent reads them so, and Windows names ignore case); HOME (on Windows also USERPROFILE,
 /// APPDATA and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh folders under `dir`, HC_SESSION is a random `mt-<hex>`, and
 /// MUX_AGENTS_TEST_LOCKS (the only lock root a test build takes) is `test_locks(dir)`. Nothing else is cleared.
 pub fn private_env(cmd: &mut Command, dir: &Path) {
     let given: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
     for name in std::env::vars_os().map(|(k, _)| k).chain(given) {
         let text = name.to_string_lossy();
-        if text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("HC_")) {
+        let hc = text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("HC_"));
+        if hc || REMOVED.iter().any(|r| r.eq_ignore_ascii_case(&text)) {
             cmd.env_remove(&name);
         }
     }
