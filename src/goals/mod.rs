@@ -5,6 +5,8 @@
 pub mod keeper;
 pub mod keeper_spec;
 pub mod nudge;
+pub mod rpc;
+pub mod run;
 pub mod verb;
 
 use std::collections::BTreeMap;
