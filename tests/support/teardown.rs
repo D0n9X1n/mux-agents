@@ -396,12 +396,19 @@ impl Handle {
         if let Some(p) = pids.iter().find(|p| !again.contains(p)) {
             return Err(format!("pid {p} is no longer named by this fixture's core"));
         }
+        let mut sent = false;
         for (p, w) in &watches {
-            // A zero-timeout look right before the signal: a queued exit means the pid may name another process now.
+            // A zero-timeout look right before the signal: a queued exit means the pid may name another process now,
+            // so nothing goes to it. Before any signal that refuses the call; after one, it is a process that ended
+            // with an earlier one (a client whose holder was just killed), which is what the crash wanted.
             if w.exited(Duration::ZERO) {
+                if sent {
+                    continue;
+                }
                 return Err(format!("pid {p}: its exit was queued before the signal; nothing sent"));
             }
             w.signal().map_err(|e| format!("pid {p}: {e}"))?;
+            sent = true;
             if !w.exited(GONE) {
                 return Err(format!("pid {p} did not exit within {GONE:?} of its signal"));
             }
