@@ -10,17 +10,18 @@ use crate::session::Session;
 /// Whether `name` is one of hc's variables, as the OS has it: a Unix name that is not UTF-8 is matched by its bytes;
 /// Windows names are not case-sensitive, so neither is the match there.
 pub fn is_hc(name: &OsStr) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        name.as_bytes().starts_with(b"HC_")
-    }
-    #[cfg(windows)]
-    {
-        name.to_string_lossy()
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case("HC_"))
-    }
+    is_hc_on(name, cfg!(windows))
+}
+
+/// `is_hc` with the OS's rule given: any case when `windows`, exact bytes otherwise.
+pub fn is_hc_on(name: &OsStr, windows: bool) -> bool {
+    name.as_encoded_bytes().get(..3).is_some_and(|p| {
+        if windows {
+            p.eq_ignore_ascii_case(b"HC_")
+        } else {
+            p == b"HC_"
+        }
+    })
 }
 
 /// `vars` without any `HC_*`, then the session's own: its `HC_SESSION` (named), or the recorded `HC_SOCKET`
@@ -29,7 +30,19 @@ pub fn env_for(
     session: &Session,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    let mut out: Vec<(OsString, OsString)> = vars.into_iter().filter(|(k, _)| !is_hc(k)).collect();
+    env_for_on(session, vars, cfg!(windows))
+}
+
+/// `env_for` with the OS's name rule given (`is_hc_on`).
+pub fn env_for_on(
+    session: &Session,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    windows: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut out: Vec<(OsString, OsString)> = vars
+        .into_iter()
+        .filter(|(k, _)| !is_hc_on(k, windows))
+        .collect();
     if let Some(core) = &session.core {
         out.push(("HC_SESSION".into(), core.into()));
     } else if let Some(socket) = &session.hc_socket {
@@ -200,6 +213,38 @@ mod tests {
         let out = env_for(&named(), [(odd, "1".into()), (kept.clone(), "2".into())]);
         assert_eq!(out[0].0, kept);
         assert_eq!(out.len(), 2);
+    }
+
+    // Windows names have no case: `hC_sOcKeT` and `Hc_Session` are hc's there and are dropped for a named session, so
+    // only its registered HC_SESSION remains. Elsewhere the same names are not hc's and are kept.
+    #[test]
+    fn mixed_case_hc_names_are_dropped_by_the_windows_rule() {
+        let vars = || {
+            os(&[
+                ("hC_sOcKeT", "foreign"),
+                ("Hc_Session", "x"),
+                ("PATH", "/bin"),
+            ])
+        };
+        assert_eq!(
+            env_for_on(&named(), vars(), true),
+            os(&[("PATH", "/bin"), ("HC_SESSION", "sw-0123abcd")])
+        );
+        assert_eq!(env_for_on(&named(), vars(), false).len(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_case_hc_names_are_dropped_on_windows() {
+        let vars = os(&[
+            ("hC_sOcKeT", "foreign"),
+            ("Hc_Session", "x"),
+            ("PATH", "/bin"),
+        ]);
+        assert_eq!(
+            env_for(&named(), vars),
+            os(&[("PATH", "/bin"), ("HC_SESSION", "sw-0123abcd")])
+        );
     }
 
     #[test]

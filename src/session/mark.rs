@@ -19,12 +19,16 @@ pub struct Spec {
     pub socket: String,
     /// The session's own core (`HC_SESSION`), or none for the user's `default`.
     pub core: Option<String>,
+    /// `default` only (no `core`): the `HC_SOCKET` its record holds, the one the user exported when it was first
+    /// opened.
+    pub hc_socket: Option<String>,
     pub argv: Vec<String>,
 }
 
 impl Spec {
     pub fn to_json(&self) -> Value {
-        json!({"nonce": self.nonce, "pane": self.pane, "socket": self.socket, "core": self.core, "argv": self.argv})
+        json!({"nonce": self.nonce, "pane": self.pane, "socket": self.socket, "core": self.core,
+            "hcSocket": self.hc_socket, "argv": self.argv})
     }
 
     pub fn from_json(v: &Value) -> Option<Spec> {
@@ -38,11 +42,18 @@ impl Spec {
             Value::String(c) if crate::session::is_core_name(c) => Some(c.clone()),
             _ => return None,
         };
+        // A socket only for `default`, never beside a core, never empty.
+        let hc_socket = match v.get("hcSocket") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(h)) if core.is_none() && !h.is_empty() => Some(h.clone()),
+            Some(_) => return None,
+        };
         Some(Spec {
             nonce: v["nonce"].as_str()?.to_string(),
             pane: v["pane"].as_str()?.to_string(),
             socket: v["socket"].as_str().filter(|s| !s.is_empty())?.to_string(),
             core,
+            hc_socket,
             argv,
         })
     }
@@ -91,8 +102,8 @@ pub fn refusal(
     None
 }
 
-/// The program's environment: `vars` without any inherited `HC_*`, then the spec's own core (as a session's hc calls
-/// get it).
+/// The program's environment: `vars` without any inherited `HC_*`, then the spec's own core, or for `default` the
+/// recorded `HC_SOCKET` (as a session's hc calls get it).
 pub fn program_env(
     spec: &Spec,
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -103,6 +114,8 @@ pub fn program_env(
         .collect();
     if let Some(core) = &spec.core {
         out.push(("HC_SESSION".into(), core.into()));
+    } else if let Some(socket) = &spec.hc_socket {
+        out.push(("HC_SOCKET".into(), socket.into()));
     }
     out
 }
@@ -255,6 +268,7 @@ mod place_tests {
             pane: "%3".into(),
             socket: "/tmp/tmux-501/srv".into(),
             core: Some("sw-0123abcd".into()),
+            hc_socket: None,
             argv: vec!["hc".into(), "attach".into(), "t1".into()],
         }
     }
@@ -317,6 +331,61 @@ mod place_tests {
 }
 
 #[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn default_spec() -> Spec {
+        Spec {
+            nonce: format!("swn-{}", "e".repeat(32)),
+            pane: "%3".into(),
+            socket: "/tmp/tmux-501/srv".into(),
+            core: None,
+            hc_socket: Some("/run/u/h.sock".into()),
+            argv: vec!["hc".into()],
+        }
+    }
+
+    // A default spec carries the HC_SOCKET recorded for `default`: its program gets that one, and every inherited
+    // HC_* is dropped. A named session's spec never carries a socket (it has its own core).
+    #[test]
+    fn a_default_spec_gives_its_program_the_recorded_socket() {
+        let inherited: Vec<(OsString, OsString)> = [
+            ("PATH", "/bin"),
+            ("HC_SOCKET", "/elsewhere/h.sock"),
+            ("HC_SESSION", "other"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).into(), (*v).into()))
+        .collect();
+        let env = program_env(&default_spec(), inherited.clone());
+        let hc: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| crate::session::hcenv::is_hc(k))
+            .collect();
+        assert_eq!(hc, [&("HC_SOCKET".into(), "/run/u/h.sock".into())]);
+        let mut none = default_spec();
+        none.hc_socket = None;
+        assert!(
+            program_env(&none, inherited)
+                .iter()
+                .all(|(k, _)| !crate::session::hcenv::is_hc(k))
+        );
+        // Round trip, and a socket beside a core is no spec.
+        assert_eq!(
+            Spec::from_json(&default_spec().to_json()),
+            Some(default_spec())
+        );
+        let mut both = default_spec().to_json();
+        both["core"] = "sw-0123abcd".into();
+        assert_eq!(Spec::from_json(&both), None, "a core and a socket");
+        let mut empty = default_spec().to_json();
+        empty["hcSocket"] = "".into();
+        assert_eq!(Spec::from_json(&empty), None, "an empty socket");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -329,6 +398,7 @@ mod tests {
             pane: "%3".into(),
             socket: SOCKET.into(),
             core: None,
+            hc_socket: None,
             argv: vec!["hc".into(), "attach".into(), "t1".into()],
         }
     }
@@ -489,6 +559,7 @@ mod open_tests {
             pane: "%3".into(),
             socket: SOCKET.into(),
             core: None,
+            hc_socket: None,
             argv: vec!["/bin/true".into()],
         };
         std::fs::write(file, spec.to_json().to_string()).unwrap();

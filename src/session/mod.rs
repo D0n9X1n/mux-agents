@@ -156,8 +156,6 @@ fn unreadable(name: &str) -> Refusal {
     Refusal::internal(&format!("the record of session {name} is not readable"))
 }
 
-/// The record of `name`, if registered. A record that is not one, or names another session, is an error, never
-/// read as absent.
 /// The registry folder, checked private and never a link, made when `create`; refused otherwise.
 fn private_registry(root: &Path, create: bool) -> Res<Option<PathBuf>> {
     let sessions = dir(root);
@@ -187,13 +185,18 @@ fn record_name(name: &str) -> Res<()> {
     Err(Refusal::internal("not a session name"))
 }
 
+/// The record of `name`, if registered. A record that is not one, or names another session, is an error, never
+/// read as absent; so is anything at its name that is not a regular file.
 pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
     record_name(name)?;
     if private_registry(root, false)?.is_none() {
         return Ok(None);
     }
-    let Some(v) = fs::read_json(&path(root, name))? else {
-        return Ok(None);
+    // A regular file only: a link (dangling or not), a FIFO or a folder at the name is unreadable, never opened.
+    let v = match crate::state::evidence::read(&path(root, name)) {
+        crate::state::evidence::Evidence::Present(v) => v,
+        crate::state::evidence::Evidence::Absent => return Ok(None),
+        crate::state::evidence::Evidence::Unreadable => return Err(unreadable(name)),
     };
     match Session::from_json(&v) {
         Some(s) if s.name == name => Ok(Some(s)),
@@ -201,23 +204,33 @@ pub fn read(root: &Path, name: &str) -> Res<Option<Session>> {
     }
 }
 
-/// `session` as its record, only when `read` would take it back as it is: the same rules, refused with the same
-/// error, so nothing is written that a later read refuses.
+/// `session` as its record, only when `read` would take it back as it is: the same rules and the state reader's size
+/// cap (`fs::STATE_MAX`), refused with the same error, so nothing is written that a later read refuses.
 fn record(session: &Session) -> Res<Value> {
     record_name(&session.name)?;
     let v = session.to_json();
-    if Session::from_json(&v).as_ref() != Some(session) {
+    if Session::from_json(&v).as_ref() != Some(session)
+        || v.to_string().len() as u64 > fs::STATE_MAX
+    {
         return Err(unreadable(&session.name));
     }
     Ok(v)
 }
 
 /// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
-/// makes it.
+/// makes it. A record this call made is on disk when it returns: the folder is flushed after the name is linked.
 pub fn claim(root: &Path, session: &Session) -> Res<bool> {
     let v = record(session)?;
-    private_registry(root, true)?;
-    fs::claim_json(&path(root, &session.name), &v)
+    let Some(sessions) = private_registry(root, true)? else {
+        return Err(Refusal::internal(
+            "the session registry folder cannot be made",
+        ));
+    };
+    let made = fs::claim_json(&path(root, &session.name), &v)?;
+    if made {
+        fs::sync_dir(&sessions)?;
+    }
+    Ok(made)
 }
 
 /// Replaces the registered record of `session.name` (the caller holds the session's op lock); refused when that

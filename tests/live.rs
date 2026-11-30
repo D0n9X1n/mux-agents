@@ -358,6 +358,170 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// The retry and a replacement installed during its delay: the board refreshes its pane, the start fails (the pane is
+// dead), and before the retry is due a second marked job (the same launch and token) takes the pane. The first due
+// retry then runs, and the replacement's process survives it.
+#[cfg(unix)]
+#[test]
+fn the_retry_leaves_a_replacement_installed_during_its_delay() {
+    use mux_agent::session::panes;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = mux_agent::session::quote::nonce().unwrap();
+        // The board's next program: exits at once the first time (a failed start), then stays.
+        let agent = dir.join("bin").join("agent");
+        let once = dir.join("once");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{o}' ]; then : > '{o}'; exit 3; fi\nexec sleep 60\n",
+                o = once.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let before = panes::Launch::new(&["/bin/sh", "-c", "exec sleep 60"], false).unwrap();
+        let launched =
+            panes::Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        server.call(&["set-option", "-g", "remain-on-exit", "on"]);
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", before.line()])
+            .trim()
+            .to_string();
+        server.call(&["set-option", "-p", "-t", &pane, "@swarm-nonce", &nonce]);
+        let dead = || {
+            server
+                .call(&["display-message", "-p", "-t", &pane, "#{pane_dead}"])
+                .trim()
+                == "1"
+        };
+        let pid = || server.call(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
+        let run = |args: Vec<String>| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        // The refresh: its start fails.
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
+        let mut when = panes::Retry::default();
+        when.refreshed(0);
+        run(panes::refresh(&pane, &before, &nonce, &launched, false).unwrap());
+        server.wait("the failed start", || dead().then_some(()));
+        // During the delay: a second marked job takes the pane, and runs.
+        server.call(&["respawn-pane", "-k", "-t", &pane, launched.line()]);
+        server.wait("the replacement", || (!dead()).then_some(()));
+        let replacement = pid();
+        assert!(
+            ms() < panes::RETRY_MS,
+            "{mux:?}: the replacement came after the delay ({} ms); the case was not exercised",
+            ms()
+        );
+        while !when.due(ms()) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        run(panes::retry(&pane, &launched, &nonce, false).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!dead(), "{mux:?}: the replacement died");
+        assert_eq!(
+            pid(),
+            replacement,
+            "{mux:?}: the retry respawned the replacement"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// An inherited token binds nothing by itself: a window-level `@swarm-nonce` equal to the token shows through
+// `#{@swarm-nonce}` in each of its panes, but the guard also requires the pane's whole reported start command, which
+// holds the token. A pane respawned with another program under that window token is refused: neither refreshed nor
+// killed.
+#[cfg(unix)]
+#[test]
+fn the_pane_guard_refuses_a_respawned_pane_under_a_window_token() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+        let launched = panes::Launch::new(
+            &[
+                "/bin/sh",
+                "-c",
+                "exec sleep 60",
+                "mark",
+                &nonce,
+                spec.to_str().unwrap(),
+            ],
+            false,
+        )
+        .unwrap();
+        let next = panes::Launch::new(&["/bin/sh", "-c", "exec sleep 61"], false).unwrap();
+        let pane = server
+            .call(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                launched.line(),
+            ])
+            .trim()
+            .to_string();
+        // The token on the window only, never on the pane.
+        server.call(&["set-option", "-w", "-t", &pane, "@swarm-nonce", &nonce]);
+        let shown = server.call(&["display-message", "-p", "-t", &pane, "#{@swarm-nonce}"]);
+        assert_eq!(
+            shown.trim(),
+            nonce,
+            "{mux:?}: the window token does not show in the pane"
+        );
+        server.call(&["respawn-pane", "-k", "-t", &pane, "/bin/sh -c 'sleep 60'"]);
+        let guard = quote::guard(launched.line(), &nonce).unwrap();
+        let check = server.call(&["display-message", "-p", "-t", &pane, &guard]);
+        assert_eq!(
+            check.trim(),
+            "0",
+            "{mux:?}: a respawned pane matched by the window token"
+        );
+        let start = || {
+            server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane,
+                "#{pane_start_command}",
+            ])
+        };
+        let before = start();
+        for args in [
+            panes::refresh(&pane, &launched, &nonce, &next, false).unwrap(),
+            panes::kill(&pane, &launched, &nonce, false).unwrap(),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let alive = server
+            .call(&["list-panes", "-a", "-F", "#{pane_id}"])
+            .lines()
+            .any(|l| l == pane);
+        assert!(alive, "{mux:?}: the respawned pane was killed");
+        assert_eq!(start(), before, "{mux:?}: the respawned pane was refreshed");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // Spec B decision 1: `open`'s multiplexer side. The session is made and marked in one sequence with its core; then
 // every HC_* is scrubbed from the global environment (a server copies the starting client's) and from the
 // session's, HC_SESSION included, and the same sequence sets the session's own core again. A value with a CR is no
@@ -387,7 +551,7 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
             server
                 .call(&["show-options", "-v", "-t", "=eng:", "@swarm-session"])
                 .trim(),
-            "1",
+            "sw-0123abcd",
             "{mux:?}"
         );
         assert_eq!(
@@ -406,24 +570,32 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
             "sw-0123abcd\r",
         ]);
         server.call(&["set-environment", "-t", "=eng:", "HC_SCOPE", "x"]);
+        server.call(&["set-environment", "-g", "-h", "HC_HIDDEN_G", "x"]);
+        server.call(&["set-environment", "-h", "-t", "=eng:", "HC_HIDDEN_S", "y"]);
         for session in [None, Some("eng")] {
-            let mut list = vec!["show-environment"];
-            let target;
-            match session {
-                Some(s) => {
-                    target = format!("={s}:");
-                    list.extend(["-t", target.as_str()]);
-                }
-                None => list.push("-g"),
+            let mut vars = Vec::new();
+            for list in open::listings(session) {
+                vars.extend(open::hc_vars(&server.call_os(&list), false).unwrap());
             }
-            let vars = open::hc_vars(&server.call_os(&os(&list)), false);
             let scrub = open::scrub(&vars, session.map(|s| (s, "sw-0123abcd")), false).unwrap();
             if !scrub.is_empty() {
                 server.call_os(&scrub);
             }
         }
-        let global = open::hc_vars(&server.call_os(&os(&["show-environment", "-g"])), false);
+        let global =
+            open::hc_vars(&server.call_os(&os(&["show-environment", "-g"])), false).unwrap();
         assert!(global.is_empty(), "{mux:?}: global HC_* left: {global:?}");
+        // Hidden variables (`-h`) are scrubbed too, globally and in the session.
+        for list in [
+            &["show-environment", "-g", "-h"][..],
+            &["show-environment", "-h", "-t", "=eng:"],
+        ] {
+            let hidden = open::hc_vars(&server.call_os(&os(list)), false).unwrap();
+            assert!(
+                hidden.is_empty(),
+                "{mux:?}: hidden HC_* left by {list:?}: {hidden:?}"
+            );
+        }
         // Read raw, split at newlines only: a CR left in the value would show.
         let session = server.call_os(&os(&["show-environment", "-t", "=eng:"]));
         let hc: Vec<&[u8]> = session
@@ -456,6 +628,15 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+/// `open`'s lookup through the production builders: one listing, then the candidate's own mark, compared to `core`.
+#[cfg(unix)]
+fn look_up(server: &Server, name: &str, core: &str) -> (bool, bool) {
+    let listing = server.call_os(&mux_agent::session::open::sessions());
+    mux_agent::session::open::find(&listing, name, core, false, |args| {
+        Some(server.call_os(args))
+    })
+}
+
 #[cfg(unix)]
 fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
     args.iter().map(std::ffi::OsString::from).collect()
@@ -476,8 +657,7 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
             continue;
         };
         // The production builders: one listing, the exact-name find.
-        let look =
-            |name: &str| open::found(open::find(&server.call_os(&open::sessions()), name), true);
+        let look = |name: &str| open::found(look_up(&server, name, "sw-0123abcd"), true);
         // A longer name never answers for a shorter one.
         server.call(&["new-session", "-d", "-s", "engx", "sh"]);
         assert_eq!(look("eng"), Found::Create, "{mux:?}: eng matched engx");
@@ -491,9 +671,14 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
                 .filter(|l| !l.is_empty())
         });
         let short = name.rsplit('/').next().unwrap().to_string();
+        let listing = server.call_os(&open::sessions());
         for n in [name.as_str(), short.as_str()] {
+            assert!(
+                !listing.split(|&b| b == b'\n').any(|l| l == n.as_bytes()),
+                "{mux:?}: client {n} listed as a session"
+            );
             assert_eq!(
-                open::find(&server.call_os(&open::sessions()), n),
+                open::find(&listing, n, "sw-0123abcd", false, |_| None),
                 (false, false),
                 "{mux:?}: client {n} found as a session"
             );
@@ -516,6 +701,152 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// The lookup reads the session's OWN mark and compares it to the registered core: a global `@swarm-session` shows
+// through `#{@swarm-session}` in every session (measured on tmux 3.8, tmux 3.2a and rmux 0.10), so a user's `eng`
+// with no mark of its own is refused while a global one is set.
+#[cfg(unix)]
+#[test]
+fn open_finds_no_session_by_a_global_mark() {
+    use mux_agent::session::open::{self, Found};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        server.call(&["set-option", "-g", "@swarm-session", "1"]);
+        server.call(&["new-session", "-d", "-s", "eng", "sh"]);
+        let got = open::found(look_up(&server, "eng", "sw-0123abcd"), true);
+        assert!(
+            matches!(got, Found::Refused(_)),
+            "{mux:?}: a global mark made the user's eng ours: {got:?}"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+/// `<mux> -S <socket> -N <args>` from a client outside the server (no TMUX), in the C locale and without `-u`: how
+/// tmux 3.2a then writes a listing (a tab as `_`, measured).
+#[cfg(unix)]
+fn call_c_locale(server: &Server, args: &[std::ffi::OsString]) -> Vec<u8> {
+    let mut command = std::process::Command::new(server.binary());
+    command
+        .env_clear()
+        .env("HOME", server.dir().join("home"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .arg("-S")
+        .arg(server.socket())
+        .arg("-N")
+        .args(args);
+    let out = support::bounded::output(&mut command, support::bounded::LIMIT).unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    out.stdout
+}
+
+// The lookup's listing holds no tab or control byte: tmux 3.2a, asked by a C-locale client, prints a tab as `_`, so a
+// tab-separated listing never finds the session. Ours is found by a C-locale client on every multiplexer.
+#[cfg(unix)]
+#[test]
+fn open_finds_its_session_from_a_c_locale_client() {
+    use mux_agent::session::open::{self, Found};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let first = mux_agent::session::panes::Launch::new(&["sh"], false).unwrap();
+        server.call_os(&open::create("eng", "sw-0123abcd", &first));
+        let listing = call_c_locale(&server, &open::sessions());
+        let found = open::find(&listing, "eng", "sw-0123abcd", false, |args| {
+            Some(call_c_locale(&server, args))
+        });
+        let got = open::found(found, true);
+        assert_eq!(
+            got,
+            Found::Ours,
+            "{mux:?}: not found from a C-locale client"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+/// The one lock every `ptsname` call of this binary holds (macOS has no `ptsname_r`, and libc exposes no
+/// `TIOCPTYGNAME` there): its answer is one static buffer, copied out before the lock is released.
+#[cfg(unix)]
+static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The name of the pty whose master is `fd`: `ptsname_r` on Linux, `ptsname` under `PTSNAME` elsewhere.
+#[cfg(unix)]
+fn pts_name(fd: std::os::fd::RawFd) -> std::ffi::CString {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `buf` is valid for its whole length, which is the length given.
+        let rc = unsafe { libc::ptsname_r(fd, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "ptsname_r: {}",
+            std::io::Error::from_raw_os_error(rc)
+        );
+        // SAFETY: ptsname_r succeeded, so `buf` holds a NUL-terminated name.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _held = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `ptsname` takes any descriptor; its answer, a static buffer only this lock's holder uses, is copied
+        // before the lock is released.
+        unsafe {
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null(), "ptsname");
+            std::ffi::CStr::from_ptr(name).to_owned()
+        }
+    }
+}
+
+// `ptsname` answers from one static buffer, so two threads that call it at once can read each other's name. Every pty
+// name this binary reads goes through `pts_name`: `ptsname_r` on Linux, and elsewhere (macOS) `ptsname` only under
+// one process-wide lock. A name read waits while that lock is held, and answers once it is released.
+#[cfg(unix)]
+#[test]
+fn ptsname_reads_wait_for_the_process_wide_lock() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: posix_openpt, grantpt and unlockpt take the descriptor just returned.
+    let master = unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::grantpt(fd), 0, "grantpt");
+        assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+        OwnedFd::from_raw_fd(fd)
+    };
+    let fd = master.as_raw_fd();
+    let name = pts_name(fd);
+    assert!(name.to_bytes().starts_with(b"/dev/"), "{name:?}");
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    let held = PTSNAME.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let read = std::thread::spawn(move || tx.send(pts_name(fd)).unwrap());
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "a pty name was read while the ptsname lock was held"
+    );
+    drop(held);
+    let again = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the pty name read never ran");
+    assert_eq!(again, name);
+    read.join().unwrap();
+    drop(master);
+}
+
 /// A real client attached to `target` on a pty of its own (so it has a client name, `/dev/ttys<n>`); killed on drop.
 #[cfg(unix)]
 struct TtyClient {
@@ -529,8 +860,7 @@ impl TtyClient {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
-        // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `ptsname` returned for it,
-        // read before any other call (no other thread of this binary calls `ptsname` meanwhile).
+        // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `pts_name` copied for it.
         let (master, slave) = unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
             assert!(
@@ -543,9 +873,11 @@ impl TtyClient {
             assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
             assert_eq!(libc::grantpt(fd), 0, "grantpt");
             assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
-            let name = libc::ptsname(fd);
-            assert!(!name.is_null(), "ptsname");
-            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            let name = pts_name(fd);
+            let slave = libc::open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
             assert!(
                 slave >= 0,
                 "open slave: {}",
@@ -599,6 +931,17 @@ impl Drop for TtyClient {
     }
 }
 
+/// A spec as `mark` takes it: private (0600) whatever the umask, checked so a fixture that leaves it open to the group
+/// or others fails here, by name, instead of as a refused spec and a timeout.
+#[cfg(unix)]
+fn write_spec(path: &std::path::Path, spec: &mux_agent::session::mark::Spec) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, spec.to_json().to_string()).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "the spec fixture is not private: {mode:o}");
+}
+
 // Spec B decision 3: `mux-agent mark <token> <spec>` runs the spec's program only in the pane the spec names; in any
 // other pane it refuses and runs nothing. The program it runs gets only its spec's core of every HC_*.
 #[cfg(unix)]
@@ -625,13 +968,14 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
                 pane: pane_for.into(),
                 socket: server.socket().to_string_lossy().into_owned(),
                 core: None,
+                hc_socket: None,
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
                     format!("echo \"$TMUX_PANE\" >> '{}'; sleep 30", out.display()),
                 ],
             };
-            std::fs::write(&spec, program.to_json().to_string()).unwrap();
+            write_spec(&spec, &program);
             let line =
                 quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
             (nonce, line)
@@ -690,6 +1034,7 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
             pane: pane.clone(),
             socket: server.socket().to_string_lossy().into_owned(),
             core: Some("sw-0123abcd".into()),
+            hc_socket: None,
             argv: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -699,7 +1044,7 @@ fn mark_runs_its_spec_only_in_its_own_pane() {
                 ),
             ],
         };
-        std::fs::write(&spec, program.to_json().to_string()).unwrap();
+        write_spec(&spec, &program);
         let line = quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
         let inherited = server.call(&["show-environment", "-g"]);
         assert!(
@@ -5645,8 +5990,8 @@ hc {}:
             use std::os::unix::process::CommandExt;
             use std::process::Stdio;
 
-            // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `ptsname` returned
-            // for it, read before any other call (no other thread of this binary calls `ptsname`).
+            // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `crate::pts_name`
+            // copied for it.
             let (master, slave) = unsafe {
                 let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
                 assert!(
@@ -5659,9 +6004,11 @@ hc {}:
                 assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
                 assert_eq!(libc::grantpt(fd), 0, "grantpt");
                 assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
-                let name = libc::ptsname(fd);
-                assert!(!name.is_null(), "ptsname");
-                let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+                let name = crate::pts_name(fd);
+                let slave = libc::open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                );
                 assert!(
                     slave >= 0,
                     "open slave: {}",

@@ -378,3 +378,60 @@ fn update_replaces_only_a_registered_record() {
     assert!(!path(&d.0, "ops").exists(), "update made a record");
     assert_eq!(read(&d.0, "ops").unwrap(), None);
 }
+
+// A record is never written past the 1 MiB the state reader takes (`fs::STATE_MAX`): a claim or an update over it is
+// refused, and nothing on disk changes.
+#[test]
+fn a_record_over_the_readers_cap_is_never_written() {
+    let d = Dir(temp());
+    let mut big = session("eng", "sw-0123abcd");
+    big.mux_socket = Some("s".repeat(crate::state::fs::STATE_MAX as usize));
+    assert!(claim(&d.0, &big).is_err(), "claimed a record read refuses");
+    assert!(
+        !path(&d.0, "eng").exists(),
+        "claim wrote an oversized record"
+    );
+    let good = session("eng", "sw-0123abcd");
+    assert!(claim(&d.0, &good).unwrap());
+    assert!(update(&d.0, &big).is_err(), "updated past the cap");
+    assert_eq!(read(&d.0, "eng").unwrap(), Some(good));
+}
+
+// A record is read only as a regular file, never through a link, never by opening a FIFO: a dangling link or a FIFO
+// at `sessions/<name>.json` is unreadable (an error, never absent) to read and to list, and neither hangs. Bounded:
+// the reads run on a thread with a 5 s limit, so an opened FIFO fails the test instead of hanging it.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_or_a_fifo_record_is_refused_never_absent() {
+    let d = Dir(temp());
+    claim(&d.0, &session("ops", "sw-00000001")).unwrap();
+    for kind in ["link", "fifo"] {
+        let at = path(&d.0, "eng");
+        let _ = std::fs::remove_file(&at);
+        if kind == "link" {
+            std::os::unix::fs::symlink(dir(&d.0).join("gone.json"), &at).unwrap();
+        } else {
+            crate::testing::fifo(&at);
+        }
+        let root = d.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((read(&root, "eng").is_err(), list(&root).is_err()));
+        });
+        let (read_refused, list_refused) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{kind}: a registry read blocked"));
+        assert!(read_refused, "{kind}: read took it as absent");
+        assert!(list_refused, "{kind}: list skipped it");
+    }
+}
+
+// The claimed name is on disk when claim returns: the registry folder is flushed after the final name is linked.
+#[test]
+fn a_claim_flushes_the_registry_folder() {
+    let d = Dir(temp());
+    let (made, syncs) =
+        crate::state::fs::record_syncs(|| claim(&d.0, &session("eng", "sw-00000001")));
+    assert!(made.unwrap());
+    assert_eq!(syncs, [dir(&d.0)], "the folder was not flushed");
+}

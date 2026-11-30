@@ -7,10 +7,10 @@ use std::ffi::OsString;
 
 use crate::session::panes::Launch;
 
-/// `new-session` of `name` for the session's core, marked `@swarm-session`, kept when unattached; one command
-/// sequence, so no client sees the session unmarked. Its first program is a `Launch` (in practice `mux-agent mark`,
-/// which gives the program its environment from the spec, so nothing the server inherited reaches it before the
-/// scrub).
+/// `new-session` of `name` for the session's core, marked `@swarm-session <core>` (the session's own option, its
+/// value the registered core), kept when unattached; one command sequence, so no client sees the session unmarked.
+/// Its first program is a `Launch` (in practice `mux-agent mark`, which gives the program its environment from the
+/// spec, so nothing the server inherited reaches it before the scrub).
 ///
 /// `remain-on-exit off` is a window option, so it covers only the session's first window (`-w -t =<name>:`, its
 /// current and only window here). Every window the board makes must set `remain-on-exit off` too; slice 4, which
@@ -30,7 +30,7 @@ pub fn create(name: &str, core: &str, first: &Launch) -> Vec<OsString> {
         "-t",
         &target,
         "@swarm-session",
-        "1",
+        core,
         ";",
         "set-option",
         "-t",
@@ -50,38 +50,86 @@ pub fn create(name: &str, core: &str, first: &Launch) -> Vec<OsString> {
     .collect()
 }
 
-/// One listing of every session on the server: its name, a tab, and `1` when its `@swarm-session` is exactly `1`
-/// (else `0`). The format compares the mark itself, so no mark value (a newline in it included) adds a line. A
-/// listing, never a target: `has-session -t =<name>` on tmux 3.2a also resolves a client's name (`=ttys001`).
+/// One listing of every session on the server: its name alone on each line. No separator: tmux 3.2a prints a tab as
+/// `_` to a C-locale client, and tmux 3.8 takes `:` in a session name (both measured), so a line holds only the name.
+/// A listing, never a target: `has-session -t =<name>` on tmux 3.2a also resolves a client's name (`=ttys001`).
 pub fn sessions() -> Vec<OsString> {
+    ["list-sessions", "-F", "#{session_name}"]
+        .into_iter()
+        .map(OsString::from)
+        .collect()
+}
+
+/// The session's own `@swarm-session`: no `-g` and no `-A`, so a global mark never shows (on tmux 3.8, tmux 3.2a and
+/// rmux 0.10 `#{@swarm-session}` shows a global one in every session; this is empty there, measured); `-q`, so an
+/// unset mark is empty, not an error.
+pub fn mark(name: &str) -> Vec<OsString> {
     [
-        "list-sessions",
-        "-F",
-        "#{session_name}\t#{==:#{@swarm-session},1}",
+        "show-options",
+        "-q",
+        "-v",
+        "-t",
+        &format!("={name}:"),
+        "@swarm-session",
     ]
-    .into_iter()
+    .iter()
     .map(OsString::from)
     .collect()
 }
 
-/// Whether `listing` (from `sessions()`) has a session named exactly `name`, and whether that one is marked ours:
-/// `(exists, marked)`. A name that is empty or holds a tab, a CR or a newline is never matched: no listing line can
-/// hold it whole. A trailing CR (Windows) ends the mark, never the name.
-pub fn find(listing: &[u8], name: &str) -> (bool, bool) {
-    if name.is_empty() || name.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+/// Whether `listing` (from `sessions()`) has a session named exactly `name`, and whether that one is ours on `core`:
+/// `(exists, marked)`. Only then is its own mark read, through `run` (`mark(name)`'s output; None when it failed),
+/// and it is ours only when that is exactly `core` and its line end (CRLF only on a Windows server, `windows`): never
+/// a mere mark, never another core. A name that is not one of ours (`check_name`), or a core that is not one, never
+/// matches.
+pub fn find(
+    listing: &[u8],
+    name: &str,
+    core: &str,
+    windows: bool,
+    run: impl FnOnce(&[OsString]) -> Option<Vec<u8>>,
+) -> (bool, bool) {
+    if crate::session::check_name(name).is_err() {
         return (false, false);
     }
-    for line in listing.split(|&b| b == b'\n') {
-        let Some(at) = line.iter().rposition(|&b| b == b'\t') else {
-            continue;
-        };
-        if &line[..at] == name.as_bytes() {
-            let mark = &line[at + 1..];
-            let mark = mark.strip_suffix(b"\r").unwrap_or(mark);
-            return (true, mark == b"1");
+    let line_end = |line: &[u8]| -> Vec<u8> {
+        match line.strip_suffix(b"\r") {
+            Some(rest) if windows => rest.to_vec(),
+            _ => line.to_vec(),
+        }
+    };
+    let exists = listing
+        .split(|&b| b == b'\n')
+        .any(|line| line_end(line) == name.as_bytes());
+    if !exists {
+        return (false, false);
+    }
+    let marked = crate::session::is_core_name(core)
+        && run(&mark(name)).is_some_and(|out| {
+            out.strip_suffix(b"\n")
+                .is_some_and(|value| line_end(value) == core.as_bytes())
+        });
+    (true, marked)
+}
+
+/// The listings the scrub of one scope reads: globally (`None`) or session `name`'s, the plain variables and then the
+/// hidden ones (`-h`), which a plain listing never shows (tmux 3.8, tmux 3.2a and rmux 0.10, measured). `-u` unsets
+/// a hidden variable as it does a plain one.
+pub fn listings(session: Option<&str>) -> [Vec<OsString>; 2] {
+    let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    match session {
+        None => [
+            os(&["show-environment", "-g"]),
+            os(&["show-environment", "-g", "-h"]),
+        ],
+        Some(name) => {
+            let target = format!("={name}:");
+            [
+                os(&["show-environment", "-t", &target]),
+                os(&["show-environment", "-h", "-t", &target]),
+            ]
         }
     }
-    (false, false)
 }
 
 /// Whether `name` is one of hc's variables, as `windows` has names: any case there, exact bytes elsewhere.
@@ -96,31 +144,44 @@ fn is_hc(name: &[u8], windows: bool) -> bool {
 }
 
 /// The `HC_*` variables of a `show-environment` listing, as bytes (`NAME=value`, or `-NAME` for one marked removed,
-/// which has no value). A name is kept as its bytes, so `scrub` sees exactly what the listing held (and refuses a name
-/// it cannot unset safely). A CR ends a line only in a Windows listing (`windows`), where lines end in CRLF.
-pub fn hc_vars(listing: &[u8], windows: bool) -> Vec<(OsString, Option<OsString>)> {
+/// which has no value). A name is kept as its bytes, so `scrub` sees exactly what the listing held. A CR ends a line
+/// only in a Windows listing (`windows`), where lines end in CRLF.
+///
+/// Refused whole when any line is not `-NAME` or `NAME=value` with NAME in `[A-Za-z0-9_]` (only the empty end after
+/// the last newline is no line): a newline in a name (`HC_A\nB=x`, which rmux lists raw as two lines, measured) must
+/// never pass as variables it is not.
+pub fn hc_vars(listing: &[u8], windows: bool) -> Result<Vec<(OsString, Option<OsString>)>, String> {
     let mut out: Vec<(OsString, Option<OsString>)> = Vec::new();
-    for line in listing.split(|&b| b == b'\n') {
+    let body = listing.strip_suffix(b"\n").unwrap_or(listing);
+    if body.is_empty() {
+        return Ok(out);
+    }
+    for line in body.split(|&b| b == b'\n') {
         // Only a Windows listing ends its lines in CRLF; elsewhere a CR is a byte of the line.
         let line = match line.strip_suffix(b"\r") {
             Some(rest) if windows => rest,
             _ => line,
         };
-        let (line, removed) = match line.strip_prefix(b"-") {
-            Some(rest) => (rest, true),
-            None => (line, false),
+        let (name, value) = match line.strip_prefix(b"-") {
+            Some(name) => (name, None),
+            None => match line.iter().position(|&b| b == b'=') {
+                Some(at) => (&line[..at], Some(&line[at + 1..])),
+                None => return Err(NOT_A_LINE.into()),
+            },
         };
-        let (name, value) = match line.iter().position(|&b| b == b'=') {
-            Some(at) if !removed => (&line[..at], Some(&line[at + 1..])),
-            _ => (line, None),
-        };
+        if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            return Err(NOT_A_LINE.into());
+        }
         if is_hc(name, windows) && !out.iter().any(|(n, _)| n.as_encoded_bytes() == name) {
             out.push((os(name), value.map(os)));
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
+
+const NOT_A_LINE: &str = "an environment listing line is not -NAME or NAME=value with NAME in A-Z, a-z, 0-9 and _, \
+     so no HC_ variable was scrubbed";
 
 fn os(bytes: &[u8]) -> OsString {
     #[cfg(unix)]
@@ -196,8 +257,8 @@ pub enum Found {
     Refused(&'static str),
 }
 
-/// From `find` of the session's name in `sessions()` (`exists`, `marked`), and whether this server is the one the
-/// registry records for it (`same_server`; true when nothing is recorded yet).
+/// From `find` of the session's name and registered core in `sessions()` (`exists`, `marked`), and whether this
+/// server is the one the registry records for it (`same_server`; true when nothing is recorded yet).
 pub fn found((exists, marked): (bool, bool), same_server: bool) -> Found {
     match (exists, marked, same_server) {
         (false, _, true) => Found::Create,
@@ -266,48 +327,124 @@ mod tests {
         );
     }
 
-    // One listing of every session on the server. The mark is compared by the format itself (`1` or `0`), so a mark
-    // value holding a newline and a forged `<name>\t1` line can never add a line to the listing.
+    // The listing holds names only, one per line: no separator, so no tab (which tmux prints as `_` to a C-locale
+    // client) and no `:` (a tmux 3.8 session name may hold one) is ever read. The mark is read per candidate, from
+    // the session itself (no -g, no -A: a global mark never shows), quietly (an unset mark is empty).
     #[test]
-    fn the_listing_is_one_builder() {
+    fn the_listing_and_the_mark_are_builders() {
         assert_eq!(
             strs(&sessions()),
-            [
-                "list-sessions",
-                "-F",
-                "#{session_name}\t#{==:#{@swarm-session},1}"
-            ]
+            ["list-sessions", "-F", "#{session_name}"]
+        );
+        assert_eq!(
+            strs(&mark("eng")),
+            ["show-options", "-q", "-v", "-t", "=eng:", "@swarm-session"]
+        );
+        let c = create("eng", "sw-0123abcd", &first());
+        assert!(
+            strs(&c)
+                .windows(5)
+                .any(|w| w == ["set-option", "-t", "=eng:", "@swarm-session", "sw-0123abcd"]),
+            "the mark is the core: {c:?}"
         );
     }
 
-    // Only a line whose name is exactly `name`: never a longer name, never a client's, never a name with a tab or a
-    // newline (a listing line cannot hold one, so it is never looked for).
+    const CORE: &str = "sw-0123abcd";
+
+    // A mark runner that answers `out` for the one session it may be asked about, and records that it was.
+    fn answer(out: &'static [u8]) -> impl FnOnce(&[OsString]) -> Option<Vec<u8>> {
+        move |args: &[OsString]| {
+            assert_eq!(strs(args), strs(&mark("eng")));
+            Some(out.to_vec())
+        }
+    }
+
+    fn never(_: &[OsString]) -> Option<Vec<u8>> {
+        panic!("the mark of a session the listing does not hold was read")
+    }
+
+    // Only a line that is exactly `name`: never a longer name, never a client's, never a name a session cannot have.
+    // Its mark is read only then, and is ours only when it is exactly the registered core.
     #[test]
-    fn find_matches_only_the_exact_name() {
-        let listing = b"engx\t1\nops\t0\n";
-        assert_eq!(find(listing, "eng"), (false, false));
-        assert_eq!(find(listing, "engx"), (true, true));
-        assert_eq!(find(listing, "ops"), (true, false));
-        assert_eq!(find(listing, "en"), (false, false));
-        assert_eq!(find(b"", "eng"), (false, false));
-        // A line that only starts or ends with the name is another session's.
-        assert_eq!(find(b"xeng\t1\neng x\t1\n", "eng"), (false, false));
-        // Names a listing line cannot hold: never matched, whatever the listing says.
-        assert_eq!(find(b"a\tb\t1\n", "a\tb"), (false, false));
-        assert_eq!(find(b"a\nb\t1\n", "a\nb"), (false, false));
-        assert_eq!(find(b"a\t1\n", "a\t1"), (false, false));
-        assert_eq!(find(b"\t1\n", ""), (false, false));
-        // tmux 3.2a and rmux list a tab or a newline in a name escaped (`a\tb` as `a\\tb`): never the name itself.
-        assert_eq!(find(b"a\\tb\t1\n", "a\tb"), (false, false));
-        // The mark is the format's `1`, nothing else; a Windows listing's CRLF is its line end.
-        assert_eq!(find(b"eng\t1x\n", "eng"), (true, false));
-        assert_eq!(find(b"eng\t1\r\n", "eng"), (true, true));
+    fn find_matches_only_the_exact_name_and_its_own_core() {
+        let listing = b"engx\nops\n";
+        assert_eq!(find(listing, "eng", CORE, false, never), (false, false));
+        assert_eq!(find(b"", "eng", CORE, false, never), (false, false));
+        assert_eq!(
+            find(b"xeng\neng x\neng:1\n", "eng", CORE, false, never),
+            (false, false)
+        );
+        // Names no session of ours can have: never looked for.
+        for bad in ["", "a\tb", "a\nb", "a:b", "Eng"] {
+            assert_eq!(
+                find(b"a\tb\na\nb\na:b\nEng\n\n", bad, CORE, false, never),
+                (false, false),
+                "{bad:?}"
+            );
+        }
+        let listing = b"eng\nops\n";
+        assert_eq!(
+            find(listing, "eng", CORE, false, answer(b"sw-0123abcd\n")),
+            (true, true)
+        );
+        // No mark of its own (a global one never shows), another core, a mark with more bytes: not ours.
+        for out in [
+            &b""[..],
+            b"\n",
+            b"1\n",
+            b"sw-ffffffff\n",
+            b"sw-0123abcd\r\n",
+            b"sw-0123abcd\nx\n",
+            b"sw-0123abcd",
+        ] {
+            let run = move |_: &[OsString]| Some(out.to_vec());
+            assert_eq!(
+                find(listing, "eng", CORE, false, run),
+                (true, false),
+                "{out:?}"
+            );
+        }
+        // The mark could not be read: not ours.
+        assert_eq!(find(listing, "eng", CORE, false, |_| None), (true, false));
+        // A Windows server ends its lines in CRLF.
+        assert_eq!(
+            find(b"eng\r\n", "eng", CORE, true, answer(b"sw-0123abcd\r\n")),
+            (true, true)
+        );
+        // The expected core must be one.
+        assert_eq!(
+            find(listing, "eng", "1", false, |_| Some(b"1\n".to_vec())),
+            (true, false)
+        );
+    }
+
+    // The scrub reads both listings of a scope, the plain one and the hidden one (`-h`): a hidden HC_* is unset too.
+    #[test]
+    fn the_scrub_lists_plain_and_hidden_variables() {
+        let global = listings(None);
+        let got: Vec<Vec<&str>> = global.iter().map(|l| strs(l)).collect();
+        assert_eq!(
+            got,
+            [
+                vec!["show-environment", "-g"],
+                vec!["show-environment", "-g", "-h"]
+            ]
+        );
+        let session = listings(Some("eng"));
+        let got: Vec<Vec<&str>> = session.iter().map(|l| strs(l)).collect();
+        assert_eq!(
+            got,
+            [
+                vec!["show-environment", "-t", "=eng:"],
+                vec!["show-environment", "-h", "-t", "=eng:"]
+            ]
+        );
     }
 
     #[test]
     fn every_hc_variable_is_scrubbed_globally() {
         let listing = b"PATH=/bin\nHC_SCOPE=x\nHC_TERMINAL_ID=t1\n-HC_SOCKET\nHC_SESSION=sw-1\nXHC_A=1\nHC_SCOPE=y\n";
-        let vars = hc_vars(listing, false);
+        let vars = hc_vars(listing, false).unwrap();
         let names: Vec<&str> = vars.iter().map(|(n, _)| n.to_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -339,14 +476,14 @@ mod tests {
         );
         assert!(scrub(&[], None, false).unwrap().is_empty());
         // Exact bytes on Unix: lower case is not hc's there.
-        assert!(hc_vars(b"hc_scope=x\n", false).is_empty());
+        assert!(hc_vars(b"hc_scope=x\n", false).unwrap().is_empty());
     }
 
     // The session scrub keeps nothing by its value: every HC_* goes, HC_SESSION included, and the same sequence
     // then sets the registration's core. A value with a CR, or one cut at a newline, can never pass as the core.
     #[test]
     fn the_session_scrub_unsets_every_hc_variable_then_sets_its_core() {
-        let ours = hc_vars(b"HC_SESSION=sw-0123abcd\nHC_SCOPE=x\n", false);
+        let ours = hc_vars(b"HC_SESSION=sw-0123abcd\nHC_SCOPE=x\n", false).unwrap();
         assert_eq!(
             strs(&scrub(&ours, Some(("eng", "sw-0123abcd")), false).unwrap()),
             [
@@ -381,7 +518,7 @@ mod tests {
             ]
         );
         // A CR is a byte of the value on Unix: never stripped, and the variable is unset and set again.
-        let cr = hc_vars(b"HC_SESSION=sw-0123abcd\r\n", false);
+        let cr = hc_vars(b"HC_SESSION=sw-0123abcd\r\n", false).unwrap();
         assert_eq!(cr, [("HC_SESSION".into(), Some("sw-0123abcd\r".into()))]);
         let s = scrub(&cr, Some(("eng", "sw-0123abcd")), false).unwrap();
         assert!(
@@ -391,7 +528,7 @@ mod tests {
             "{s:?}"
         );
         // Windows: any case is hc's and is unset by its own name; its listing's CRLF is the line end.
-        let win = hc_vars(b"hc_session=sw-1\r\nHc_Scope=x\r\nPATH=/x\r\n", true);
+        let win = hc_vars(b"hc_session=sw-1\r\nHc_Scope=x\r\nPATH=/x\r\n", true).unwrap();
         assert_eq!(
             win,
             [
@@ -429,9 +566,10 @@ mod tests {
             b"HC_A=1\nHC_\xff=1\n",
             b"HC_A=1\nHC_{x}=1\n",
         ] {
-            let vars = hc_vars(listing, false);
             for session in [None, Some(("eng", "sw-0123abcd"))] {
-                let why = scrub(&vars, session, false).unwrap_err();
+                let why = hc_vars(listing, false)
+                    .and_then(|vars| scrub(&vars, session, false))
+                    .unwrap_err();
                 assert!(why.contains("HC_"), "{why}");
                 assert!(
                     why.is_ascii() && !why.contains(';') && !why.contains('\r'),
@@ -439,7 +577,36 @@ mod tests {
                 );
             }
         }
-        assert!(scrub(&hc_vars(b"HC_A_9z=1\n", false), None, false).is_ok());
+        assert!(scrub(&hc_vars(b"HC_A_9z=1\n", false).unwrap(), None, false).is_ok());
+        // A name scrub is given directly is checked there too.
+        let bad = [(OsString::from("HC_SCOPE;"), None)];
+        assert!(scrub(&bad, None, false).is_err());
+    }
+
+    // A listing line that is not `-NAME` or `NAME=value` with NAME in [A-Za-z0-9_] refuses the whole scrub: a newline
+    // in a name (`HC_A\nB=x`, which rmux lists raw as two lines) must never pass as two variables, one of them `HC_A`.
+    #[test]
+    fn a_listing_line_that_is_no_variable_refuses_the_scrub() {
+        for listing in [
+            &b"PATH=/bin\nHC_A\nB=x\n"[..],
+            b"HC_A=1\n\nPATH=/bin\n",
+            b"HC_A=1\n=x\n",
+            b"HC_A=1\n-\n",
+            b"HC_A=1\nA B=1\n",
+            b"HC_A=1\nX;=1\n",
+        ] {
+            assert!(
+                hc_vars(listing, false).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(listing)
+            );
+        }
+        assert_eq!(
+            hc_vars(b"PATH=/bin\n-HC_B\nHC_A=x=y\n", false).unwrap(),
+            [("HC_A".into(), Some("x=y".into())), ("HC_B".into(), None)]
+        );
+        assert!(hc_vars(b"", false).unwrap().is_empty());
+        assert!(hc_vars(b"HC_A=1\r\n", true).unwrap().len() == 1);
     }
 
     #[test]
@@ -452,6 +619,9 @@ mod tests {
         assert!(matches!(found((true, true), false), Found::Refused(w) if w.contains("another")));
         assert!(matches!(found((false, false), false), Found::Refused(w) if w.contains("another")));
         // From a listing: a longer name is no answer for a shorter one.
-        assert_eq!(found(find(b"engx\t1\n", "eng"), true), Found::Create);
+        assert_eq!(
+            found(find(b"engx\n", "eng", CORE, false, never), true),
+            Found::Create
+        );
     }
 }
