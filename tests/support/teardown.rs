@@ -169,6 +169,12 @@ enum Stopped {
     NotRunning,
 }
 
+/// Every root made in this process, so a fixture finds the root its folder is in (`Handle::of`).
+fn registry() -> MutexGuard<'static, Vec<std::sync::Weak<Mutex<Inner>>>> {
+    static ROOTS: Mutex<Vec<std::sync::Weak<Mutex<Inner>>>> = Mutex::new(Vec::new());
+    ROOTS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -318,8 +324,27 @@ pub struct Handle(Arc<Mutex<Inner>>);
 impl Handle {
     /// The deepest live root whose folder holds `dir`.
     pub fn of(dir: &Path) -> Option<Handle> {
-        let _ = dir;
-        None
+        let mut live = registry();
+        live.retain(|w| w.strong_count() > 0);
+        let mut best: Option<(usize, Arc<Mutex<Inner>>)> = None;
+        for w in live.iter() {
+            let Some(inner) = w.upgrade() else { continue };
+            let depth = {
+                let i = lock(&inner);
+                if i.gone {
+                    continue;
+                }
+                let held = [&i.path, &i.literal].into_iter().find(|p| dir.starts_with(p));
+                match held {
+                    Some(p) => p.components().count(),
+                    None => continue,
+                }
+            };
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, inner));
+            }
+        }
+        best.map(|(_, inner)| Handle(inner))
     }
     pub fn path(&self) -> PathBuf {
         lock(&self.0).path.clone()
@@ -406,7 +431,7 @@ impl Root {
         let literal = parent.join(root_name(prefix, gate.as_deref(), &hex()));
         make_dir(&literal)?;
         let path = std::fs::canonicalize(&literal)?;
-        Ok(Root {
+        let root = Root {
             path: path.clone(),
             handle: Handle(Arc::new(Mutex::new(Inner {
                 path,
@@ -419,7 +444,9 @@ impl Root {
                 gone: false,
                 broken: None,
             }))),
-        })
+        };
+        registry().push(Arc::downgrade(&root.handle.0));
+        Ok(root)
     }
     /// A new folder inside this one, released before it, and keeping it while the child is kept.
     pub fn child(&self, prefix: &str) -> Root {
