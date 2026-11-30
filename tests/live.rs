@@ -318,21 +318,20 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
         // The board's pane, dead after a failed start: the retry brings it back.
         let ours = new_pane(launched.line());
         server.wait("the failed start", || dead(&ours).then_some(()));
-        // The retry runs when `Retry` says it is due: not before RETRY_MS after the launch, and once.
-        let started = std::time::Instant::now();
-        let ms = || started.elapsed().as_millis() as u64;
+        // The retry runs when `Retry` says it is due, on a test clock: not before RETRY_MS after the refresh, and
+        // once. No wall time is read, so a slow runner changes nothing.
         let mut when = panes::Retry::default();
         when.refreshed(0);
         assert!(
-            !when.due(ms().min(panes::RETRY_MS - 1)),
+            !when.due(panes::RETRY_MS - 1),
             "{mux:?}: due before its delay"
         );
-        while !when.due(ms()) {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(ms() >= panes::RETRY_MS);
+        assert!(
+            when.due(panes::RETRY_MS),
+            "{mux:?}: not due after its delay"
+        );
         retry(&ours, &launched);
-        assert!(!when.due(ms() + panes::RETRY_MS), "{mux:?}: due twice");
+        assert!(!when.due(panes::RETRY_MS * 2), "{mux:?}: due twice");
         server.wait("the retried start", || (!dead(&ours)).then_some(()));
         let pid = server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]);
         // Running now (as a second marked job that took the pane would be): another retry leaves it as it is.
@@ -360,7 +359,8 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
 
 // The retry and a replacement installed during its delay: the board refreshes its pane, the start fails (the pane is
 // dead), and before the retry is due a second marked job (the same launch and token) takes the pane. The first due
-// retry then runs, and the replacement's process survives it.
+// retry then runs, and the replacement's process survives it. `Retry` runs on a test clock that stays inside the delay
+// while the replacement is installed, so the case is exercised whatever the runner's speed.
 #[cfg(unix)]
 #[test]
 fn the_retry_leaves_a_replacement_installed_during_its_delay() {
@@ -371,8 +371,84 @@ fn the_retry_leaves_a_replacement_installed_during_its_delay() {
         let Some(server) = Server::start(mux, &dir) else {
             continue;
         };
+        let case = RetryCase::new(&server, &dir);
+        let mut when = panes::Retry::default();
+        when.refreshed(0);
+        case.refresh_fails();
+        // During the delay (the test clock has not moved): a second marked job takes the pane, and runs.
+        let replacement = case.replace();
+        assert!(
+            !when.due(panes::RETRY_MS - 1),
+            "{mux:?}: due inside the delay"
+        );
+        // The delay ends: the first due retry runs.
+        assert!(
+            when.due(panes::RETRY_MS),
+            "{mux:?}: not due after the delay"
+        );
+        case.retry();
+        assert_eq!(
+            case.pid(),
+            replacement,
+            "{mux:?}: the retry respawned the replacement"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// The same on the wall clock, end to end: the replacement is installed as soon as the failed start shows, the retry runs
+// when `Retry` says it is due by real time (waited for up to 10 s), and the replacement's process survives. Only the
+// pid is asserted, never a duration: on a slow runner the replacement may land after the delay, and is kept all the same.
+#[cfg(unix)]
+#[test]
+fn the_retry_on_the_wall_clock_never_kills_a_replacement() {
+    use mux_agent::session::panes;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let case = RetryCase::new(&server, &dir);
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
+        let mut when = panes::Retry::default();
+        when.refreshed(ms());
+        case.refresh_fails();
+        let replacement = case.replace();
+        server.wait_up_to(
+            std::time::Duration::from_secs(10),
+            "the retry to be due",
+            || when.due(ms()).then_some(()),
+        );
+        case.retry();
+        assert_eq!(
+            case.pid(),
+            replacement,
+            "{mux:?}: the retry respawned the replacement"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+/// One retry case on a private server: a pane carrying the board's token runs `before`; its refresh to the board's
+/// launch fails at once the first time (the program exits 3), then that launch stays up.
+#[cfg(unix)]
+struct RetryCase<'a> {
+    server: &'a Server,
+    pane: String,
+    nonce: String,
+    before: mux_agent::session::panes::Launch,
+    launched: mux_agent::session::panes::Launch,
+}
+
+#[cfg(unix)]
+impl<'a> RetryCase<'a> {
+    fn new(server: &'a Server, dir: &Dir) -> RetryCase<'a> {
+        use mux_agent::session::panes::Launch;
         let nonce = mux_agent::session::quote::nonce().unwrap();
-        // The board's next program: exits at once the first time (a failed start), then stays.
         let agent = dir.join("bin").join("agent");
         let once = dir.join("once");
         std::fs::write(
@@ -385,56 +461,69 @@ fn the_retry_leaves_a_replacement_installed_during_its_delay() {
         .unwrap();
         std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let before = panes::Launch::new(&["/bin/sh", "-c", "exec sleep 60"], false).unwrap();
-        let launched =
-            panes::Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        let before = Launch::new(&["/bin/sh", "-c", "exec sleep 60"], false).unwrap();
+        let launched = Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
         server.call(&["set-option", "-g", "remain-on-exit", "on"]);
         let pane = server
             .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", before.line()])
             .trim()
             .to_string();
         server.call(&["set-option", "-p", "-t", &pane, "@swarm-nonce", &nonce]);
-        let dead = || {
-            server
-                .call(&["display-message", "-p", "-t", &pane, "#{pane_dead}"])
-                .trim()
-                == "1"
-        };
-        let pid = || server.call(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
-        let run = |args: Vec<String>| {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            server.call(&args);
-        };
-        // The refresh: its start fails.
-        let started = std::time::Instant::now();
-        let ms = || started.elapsed().as_millis() as u64;
-        let mut when = panes::Retry::default();
-        when.refreshed(0);
-        run(panes::refresh(&pane, &before, &nonce, &launched, false).unwrap());
-        server.wait("the failed start", || dead().then_some(()));
-        // During the delay: a second marked job takes the pane, and runs.
-        server.call(&["respawn-pane", "-k", "-t", &pane, launched.line()]);
-        server.wait("the replacement", || (!dead()).then_some(()));
-        let replacement = pid();
-        assert!(
-            ms() < panes::RETRY_MS,
-            "{mux:?}: the replacement came after the delay ({} ms); the case was not exercised",
-            ms()
-        );
-        while !when.due(ms()) {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        RetryCase {
+            server,
+            pane,
+            nonce,
+            before,
+            launched,
         }
-        run(panes::retry(&pane, &launched, &nonce, false).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!dead(), "{mux:?}: the replacement died");
-        assert_eq!(
-            pid(),
-            replacement,
-            "{mux:?}: the retry respawned the replacement"
-        );
-        ran += 1;
     }
-    assert!(ran > 0, "no multiplexer was installed");
+
+    fn dead(&self) -> bool {
+        self.server
+            .call(&["display-message", "-p", "-t", &self.pane, "#{pane_dead}"])
+            .trim()
+            == "1"
+    }
+
+    fn pid(&self) -> String {
+        self.server
+            .call(&["display-message", "-p", "-t", &self.pane, "#{pane_pid}"])
+    }
+
+    fn run(&self, args: Vec<String>) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.server.call(&args);
+    }
+
+    /// The guarded refresh to the board's launch, then its failed start (the pane dead).
+    fn refresh_fails(&self) {
+        use mux_agent::session::panes;
+        self.run(
+            panes::refresh(&self.pane, &self.before, &self.nonce, &self.launched, false).unwrap(),
+        );
+        self.server
+            .wait("the failed start", || self.dead().then_some(()));
+    }
+
+    /// A second marked job (the same launch and token) takes the pane and runs: its pid.
+    fn replace(&self) -> String {
+        self.server
+            .call(&["respawn-pane", "-k", "-t", &self.pane, self.launched.line()]);
+        self.server
+            .wait("the replacement", || (!self.dead()).then_some(()));
+        self.pid()
+    }
+
+    /// The guarded retry. The multiplexer runs `if-shell -F` before it answers, so the pane is read after it acted.
+    fn retry(&self) {
+        use mux_agent::session::panes;
+        self.run(panes::retry(&self.pane, &self.launched, &self.nonce, false).unwrap());
+        assert!(
+            !self.dead(),
+            "{:?}: the replacement died",
+            self.server.mux()
+        );
+    }
 }
 
 // An inherited token binds nothing by itself: a window-level `@swarm-nonce` equal to the token shows through
