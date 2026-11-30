@@ -82,7 +82,17 @@ pub(crate) fn real_prefix_with(
     {
         return refuse(1, "state", "the state folder path is not absolute");
     }
-    let unresolved = || refuse(1, "state", "the state folder path cannot be resolved");
+    // The refusal names the folder that could not be resolved and why (the OS error), so a person sees what to fix.
+    let unresolved = |at: &Path, why: &dyn std::fmt::Display| {
+        refuse(
+            1,
+            "state",
+            format!(
+                "the state folder path cannot be resolved: {}: {why}",
+                at.display()
+            ),
+        )
+    };
     let prefix = |count: usize| PathBuf::from(format!("/{}", parts[..count].join("/")));
     let mut count = parts.len();
     // try_exists follows links, so a dangling link counts as missing, as Test-Path did.
@@ -90,14 +100,16 @@ pub(crate) fn real_prefix_with(
         match exists(&prefix(count)) {
             Ok(true) => break,
             Ok(false) if count > 0 => count -= 1,
-            _ => return unresolved(),
+            Ok(false) => return unresolved(&prefix(count), &"nothing is there"),
+            Err(e) => return unresolved(&prefix(count), &e),
         }
     }
-    let Ok(mut real) = realpath(&prefix(count)) else {
-        return unresolved();
+    let mut real = match realpath(&prefix(count)) {
+        Ok(real) => real,
+        Err(e) => return unresolved(&prefix(count), &e),
     };
     if !real.is_absolute() || real.to_string_lossy().contains(['\r', '\n']) {
-        return unresolved();
+        return unresolved(&prefix(count), &"its real path is not one absolute line");
     }
     real.extend(&parts[count..]);
     Ok(real)
@@ -206,14 +218,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn root_unresolvable_prefix_refuses() {
+        // The message goes on with the folder and the reason (see the test after this one): compared by its head.
         let unresolved = state("the state folder path cannot be resolved");
+        let head = |r: (u8, &'static str, String)| {
+            (
+                r.0,
+                r.1,
+                r.2.split(':').next().unwrap_or_default().to_string(),
+            )
+        };
         let dir = crate::testing::TempDir::new();
         let looped = dir.path().join("loop");
         std::os::unix::fs::symlink(&looped, &looped).unwrap();
         for path in [looped.join("s"), looped.clone()] {
             let state = path.to_str().unwrap();
             assert_eq!(
-                refused(&env(&[("MUX_AGENTS_STATE", state)]), OsKind::Unix),
+                head(refused(&env(&[("MUX_AGENTS_STATE", state)]), OsKind::Unix)),
                 unresolved,
                 "{path:?}"
             );
@@ -235,7 +255,7 @@ mod tests {
         assert_eq!(at(only_r, canon), (0, "ok", "/canon/state/k".into()));
         // The probe fails, at the full path or at a shorter prefix: no realpath runs.
         let no_realpath = |_: &Path| -> std::io::Result<PathBuf> { panic!("realpath ran") };
-        assert_eq!(at(|_| Err(denied()), no_realpath), unresolved);
+        assert_eq!(head(at(|_| Err(denied()), no_realpath)), unresolved);
         let fails_at_r = |p: &Path| {
             if p == Path::new("/r") {
                 Err(denied())
@@ -243,11 +263,39 @@ mod tests {
                 Ok(false)
             }
         };
-        assert_eq!(at(fails_at_r, no_realpath), unresolved);
+        assert_eq!(head(at(fails_at_r, no_realpath)), unresolved);
         // realpath fails, or answers a relative or multi-line path.
-        assert_eq!(at(only_r, |_| Err(denied())), unresolved);
-        assert_eq!(at(only_r, |_| Ok(PathBuf::from("canon"))), unresolved);
-        assert_eq!(at(only_r, |_| Ok(PathBuf::from("/a\nb"))), unresolved);
+        assert_eq!(head(at(only_r, |_| Err(denied()))), unresolved);
+        assert_eq!(head(at(only_r, |_| Ok(PathBuf::from("canon")))), unresolved);
+        assert_eq!(head(at(only_r, |_| Ok(PathBuf::from("/a\nb")))), unresolved);
+    }
+
+    // A path that cannot be resolved keeps its error: the refusal names the folder it could not look up and the OS
+    // error, so a person can see which folder to fix.
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_root_names_its_path_and_the_os_error() {
+        let got = real_prefix_with(
+            "/r/state/k",
+            |p| {
+                if p == Path::new("/r/state") {
+                    Err(std::io::Error::from_raw_os_error(libc::EACCES))
+                } else {
+                    Ok(false)
+                }
+            },
+            |_| Ok(PathBuf::from("/canon")),
+        );
+        let why = got.expect_err("resolved");
+        assert_eq!(why.check, "state");
+        assert!(
+            why.message
+                .starts_with("the state folder path cannot be resolved"),
+            "{}",
+            why.message
+        );
+        assert!(why.message.contains("/r/state"), "{}", why.message);
+        assert!(why.message.contains("os error"), "{}", why.message);
     }
 
     #[test]

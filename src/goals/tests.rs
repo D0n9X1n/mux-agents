@@ -1237,7 +1237,13 @@ fn a_read_racing_a_write_sees_the_old_record_or_the_new_one() {
         writes
     });
     let mut reads = 0;
-    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+    // The reader ends with the writer however it ends (a writer that fails before it sets `done` included), and at a
+    // bound of its own.
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done.load(std::sync::atomic::Ordering::SeqCst)
+        && !writer.is_finished()
+        && std::time::Instant::now() < bound
+    {
         let got = crate::agents::team_state::goals_read(&ctx, "core-a")
             .unwrap_or_else(|e| panic!("read {reads} failed during a write: {}", e.message));
         assert!(
@@ -1290,4 +1296,63 @@ fn a_list_on_an_empty_state_root_leaves_no_goals_folder() {
     );
     assert!(!ctx.state_root.exists(), "a list made the state root");
     std::fs::create_dir_all(&ctx.state_root).unwrap();
+}
+
+// The text reply of a list with no goals names the canonical core, as the JSON does.
+#[test]
+fn an_empty_text_list_names_its_core() {
+    let mut reply = serde_json::Map::new();
+    reply.insert("coreId".into(), "core-a".into());
+    reply.insert("session".into(), Value::Null);
+    reply.insert("agents".into(), json!({}));
+    assert_eq!(
+        super::verb::goal_text(&reply, false),
+        "no goals on core core-a"
+    );
+}
+
+// `-Clear -All` with a session goal and an agent goal both present ends both, in one call.
+#[test]
+fn clear_all_ends_the_session_goal_and_every_agent_goal_at_once() {
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        g.set(None, "all", 1)?;
+        g.set(Some("t1"), "one", 2)
+    })
+    .unwrap()
+    .unwrap();
+    fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+    fakes.hc_expect(
+        &["server", "status", "--json"],
+        ok(r#"{"core":{"id":"core-a"}}"#),
+    );
+    let reply = super::verb::goal(&ctx, &request(&[], &["Clear", "All"])).unwrap();
+    assert_eq!(
+        reply["changes"].as_array().map(Vec::len),
+        Some(2),
+        "{reply:?}"
+    );
+    let after = crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
+    assert_eq!((after.session, after.agents.len()), (None, 0));
+}
+
+// A key repeated inside one goal (`text` twice) refuses the whole record, as a repeated address does: every object
+// holds each key once.
+#[test]
+fn a_duplicate_key_inside_a_goal_refuses_the_whole_record() {
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "two", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let raw = r#"{"coreId":"core-a","session":null,"agents":{"t1":{"text":"first","text":"second","setMs":1}}}"#;
+    std::fs::write(&path, raw).unwrap();
+    assert!(
+        crate::agents::team_state::goals_read(&ctx, "core-a").is_err(),
+        "a goal with its text twice was listed"
+    );
+    assert!(
+        crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t2"), "x", 2)).is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
 }

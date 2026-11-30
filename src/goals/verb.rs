@@ -173,7 +173,8 @@ pub fn goal_text(reply: &Map<String, Value>, _color: bool) -> String {
         }
     }
     if lines.is_empty() {
-        "no goals".into()
+        let core = reply.get("coreId").and_then(Value::as_str).unwrap_or("");
+        format!("no goals on core {}", crate::paint::clean(core))
     } else {
         lines.join("\n")
     }

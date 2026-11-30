@@ -4751,8 +4751,11 @@ fn issue_refs(text: &str) -> Vec<String> {
     }
     // An issue named in words: `issue 12`, `Issue 7`, a whole word followed by a number.
     for (i, word) in text.match_indices("ssue ") {
-        let start = i - 1;
-        if i == 0 || !matches!(b[start], b'i' | b'I') {
+        // Nothing before it: no `i`, so no word (checked before the subtraction).
+        let Some(start) = i.checked_sub(1) else {
+            continue;
+        };
+        if !matches!(b[start], b'i' | b'I') {
             continue;
         }
         if start > 0 && b[start - 1].is_ascii_alphanumeric() {
@@ -4788,6 +4791,9 @@ fn issue_refs_finds_issue_numbers_only() {
         "an issue named in words"
     );
     assert!(issue_refs("tissue 3, issues, issue x").is_empty());
+    // A line that starts with the word's tail has nothing before it: no underflow, no citation.
+    assert!(issue_refs("ssue text").is_empty());
+    assert!(issue_refs("ssue 12").is_empty());
     for none in [
         "#1111111111111111",
         "#1e1e1e",

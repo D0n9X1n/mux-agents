@@ -392,6 +392,10 @@ mod tests {
     fn hello_connected_after_its_deadline_writes_nothing() {
         use std::io::Read;
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The read below is bounded (set while both ends are open: macOS refuses it once the peer has closed).
+        theirs
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let mut ours = Some(ours);
         let got = hello_with(
             std::path::Path::new("unused.sock"),
@@ -402,6 +406,8 @@ mod tests {
             },
         );
         assert_eq!(got, None);
+        // Our end is closed whether or not the connect ran (a test descheduled past the deadline never makes it).
+        drop(ours);
         let mut written = Vec::new();
         theirs.read_to_end(&mut written).unwrap();
         assert!(
