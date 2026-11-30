@@ -82,7 +82,7 @@ fn a_diagnostic_on_a_bounded_child_never_blocks_its_watchdog() {
     std::thread::sleep(Duration::from_secs(4)); // the slow diagnostic
     // SAFETY: the child's own process handle, alive while `child` is; a zero timeout only polls.
     let exited_during = unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 };
-    let _ = child.kill();
+    let _ = child.kill_unreaped();
     let _ = child.wait();
     assert!(
         exited_during,
@@ -1104,7 +1104,7 @@ fn an_unreadable_claude_exe_blocks_resume() {
         message.contains(mux_agent::agents::occupancy::Rule::Unbound.phrase()),
         "{message}"
     );
-    let _ = child.kill();
+    let _ = child.kill_unreaped();
     let _ = child.wait();
     native::within_10_s("the copy leaves Toolhelp", || {
         (!mux_agent::proc::host()

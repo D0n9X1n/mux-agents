@@ -63,12 +63,12 @@ fn spawned_cannot_kill_after_a_wait() {
     let dir = fake_root(|| mux_agent::util::hex_id().unwrap()).unwrap();
     let (ok, said) = compiles(
         dir.path(),
-        "pub fn before(mut s: Spawned) { let _ = s.kill(); let _ = s.wait(); }",
+        "pub fn before(mut s: Spawned) { let _ = s.kill_unreaped(); let _ = s.wait(); }",
     );
     assert!(ok, "a kill before the wait must compile: {said}");
     let (ok, said) = compiles(
         dir.path(),
-        "pub fn after(mut s: Spawned) { let _ = s.wait(); let _ = s.kill(); }",
+        "pub fn after(mut s: Spawned) { let _ = s.wait(); let _ = s.kill_unreaped(); }",
     );
     assert!(!ok && said.contains("E0382"), "a kill after a wait compiled: {said}");
 }

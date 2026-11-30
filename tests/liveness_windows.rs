@@ -45,7 +45,7 @@ fn a_live_process_that_denies_queries_is_unknown_and_kept() {
         assert_eq!(live::sweep(&ctx).map_err(|r| r.check), Ok(0), "kept");
         assert!(live::path(&ctx, Client::Claude, pid, start).is_file());
     }));
-    child.kill().unwrap();
+    child.kill_unreaped().unwrap();
     child.wait().unwrap();
     outcome.unwrap();
     // PM call 17: Dead once the pid has left the Toolhelp table; bounded wait, never an immediate assumption.

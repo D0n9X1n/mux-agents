@@ -109,7 +109,7 @@ fn a_reaped_pid_leaves_the_table() {
     let mut child =
         native::bounded::start(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
     let pid = child.id();
-    child.kill().unwrap();
+    child.kill_unreaped().unwrap();
     child.wait().unwrap();
     let os = mux_agent::proc::host();
     assert!(

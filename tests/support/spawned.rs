@@ -1,4 +1,4 @@
-//! A child this test process spawned and has not reaped: the only thing in tests/ that may be killed with `.kill()`.
+//! A child this test process spawned and has not reaped: the only thing in tests/ that may be killed (`kill_unreaped`).
 //! Every wait consumes it, so a kill after a reap does not compile: a reaped pid may name another process by then.
 #![allow(dead_code)] // each crate that includes it uses part of it
 use std::io;
@@ -25,7 +25,7 @@ impl Spawned {
         self.child.id()
     }
     /// SIGKILL (Windows TerminateProcess) of the unreaped child: its pid cannot have been reused.
-    pub fn kill(&mut self) -> io::Result<()> {
+    pub fn kill_unreaped(&mut self) -> io::Result<()> {
         self.child.kill()
     }
     pub fn wait(mut self) -> io::Result<ExitStatus> {

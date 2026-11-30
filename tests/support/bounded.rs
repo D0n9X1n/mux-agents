@@ -362,9 +362,9 @@ impl Watched {
         guard(&self.child).handle
     }
     /// Kills the child while it is unreaped; a child already reaped is not signalled (its pid may be another's).
-    pub fn kill(&mut self) -> io::Result<()> {
+    pub fn kill_unreaped(&mut self) -> io::Result<()> {
         match guard(&self.child).child.as_mut() {
-            Some(c) => c.kill(),
+            Some(c) => c.kill_unreaped(),
             None => Ok(()),
         }
     }

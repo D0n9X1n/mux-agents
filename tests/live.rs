@@ -227,7 +227,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
-        let kill = |pane: &str| {
+        let kill_pane = |pane: &str| {
             let args = panes::kill(pane, &launched, &nonce).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
@@ -235,7 +235,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         let (foreign_before, theirs_before) = (start_of(&foreign), start_of(&theirs));
         for pane in [&foreign, &theirs] {
             refresh(pane);
-            kill(pane);
+            kill_pane(pane);
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
@@ -257,7 +257,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         server.wait("the refresh", || {
             (start_of(&ours) == quote::expected_report(next.line())).then_some(())
         });
-        kill(&ours);
+        kill_pane(&ours);
         assert!(
             alive(&ours),
             "{mux:?}: the old guard still matched after the refresh"
@@ -5819,7 +5819,7 @@ hc {}:
 
     impl Drop for Client {
         fn drop(&mut self) {
-            let _ = self.child.kill();
+            let _ = self.child.kill_unreaped();
             let _ = self.child.wait();
         }
     }

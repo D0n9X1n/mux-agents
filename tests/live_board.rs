@@ -387,9 +387,9 @@ mod pty {
         }
 
         // SIGKILL of the board, this test's own unreaped child.
-        fn kill(&mut self) {
+        fn kill_board(&mut self) {
             if let Some(child) = self.child.as_mut() {
-                let _ = child.kill();
+                let _ = child.kill_unreaped();
             }
         }
 
@@ -534,7 +534,7 @@ mod pty {
             .find(|r| r.ppid == guard)
             .map(|r| r.pid)
             .expect("the feed under the guard");
-        board.kill();
+        board.kill_board();
         // Waited on the condition; the bound only catches a guard that never ends its feed.
         let end = Instant::now() + Duration::from_secs(30);
         let gone = loop {
