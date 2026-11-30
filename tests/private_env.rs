@@ -57,3 +57,87 @@ fn the_private_env_drops_an_inherited_hc_socket_and_session() {
     }
     assert_eq!(get("TMUX"), None);
 }
+
+/// `<passwd home of the effective uid>/.local/state/mux-agents/locks`, as a release build resolves it: read only.
+#[cfg(all(unix, feature = "test-panic"))]
+fn real_lock_root() -> std::path::PathBuf {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero passwd is a valid out value; getpwuid_r fills it from `buf`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: `pwd`, `buf` (with its length) and `found` are valid for the call.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    assert!(rc == 0 && !found.is_null() && !pwd.pw_dir.is_null());
+    // SAFETY: pw_dir points at a NUL-terminated string inside `buf`, still live.
+    let home = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    std::path::Path::new(std::ffi::OsStr::from_bytes(home.to_bytes()))
+        .join(".local/state/mux-agents/locks")
+}
+
+// A test run writes nothing under the account's real lock root: a `goal-keeper` child given the private env (it takes
+// its core's lock outside any multiplexer) and an in-process lock both lock under the private root. Each key is new
+// to this run, so its file is looked up by name in the real folder (read only): other runs may add files there.
+#[cfg(all(unix, feature = "test-panic"))]
+#[test]
+fn a_test_run_locks_nothing_under_the_real_lock_root() {
+    let real = real_lock_root();
+    let core = format!("mt-{}", mux_agent::util::hex_id().unwrap());
+    let keeper = mux_agent::goals::keeper_spec::lock_key(&core);
+    let dir = fixture_dir("mxit-");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut c, &dir);
+    let out = c
+        .args(["goal-keeper", &core])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let private = dir.join("locks");
+    let lock = |root: &std::path::Path, key: &str| mux_agent::state::lock::lock_path(root, key);
+    assert!(
+        lock(&private, &keeper).is_file(),
+        "the keeper did not lock under {private:?}"
+    );
+    assert!(!lock(&real, &keeper).exists());
+
+    let key = format!("private-env|{}", mux_agent::util::hex_id().unwrap());
+    let ctx = |env: mux_agent::ctx::Env| mux_agent::ctx::Ctx {
+        env,
+        pid: std::process::id(),
+        cwd: dir.clone(),
+        home: dir.join("home"),
+        state_root: dir.join("state"),
+        exe: std::env::current_exe().unwrap_or_default(),
+        os: mux_agent::proc::host(),
+        mux: std::cell::RefCell::new(None),
+        member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
+        hc: Box::new(mux_agent::hc::NativeHc),
+        clock: Box::new(mux_agent::ctx::SystemClock),
+        admitted: false,
+        tty: false,
+    };
+    let named = ctx(mux_agent::ctx::Env::from_pairs([(
+        mux_agent::state::lock::TEST_LOCKS,
+        private.to_str().unwrap(),
+    )]));
+    assert_eq!(
+        mux_agent::state::lock::with_lock(&named, &key, || Ok(7)),
+        Ok(7)
+    );
+    assert!(lock(&private, &key).is_file());
+    // Without the named root a test build refuses: it never falls back to the real one.
+    let bare = ctx(mux_agent::ctx::Env::default());
+    let refused = mux_agent::state::lock::with_lock(&bare, &key, || Ok(())).unwrap_err();
+    assert_eq!((refused.code, refused.check), (1, "state"));
+    assert!(!lock(&real, &key).exists());
+}
