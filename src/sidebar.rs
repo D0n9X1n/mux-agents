@@ -15814,9 +15814,11 @@ mod tests {
     }
 
     // The tick never waits on the session's sidebar lock: a resume's post-launch bar step (`keep_bar`) holds it for
-    // as long as it takes. With it held on another thread the bar draws its first frame at once, never after the
-    // lock's 15 s wait: the walk only hands the window without a bar to the worker, which opens it on a later pass,
-    // here once the lock is released after that frame.
+    // as long as it takes. With it held on another thread the bar draws its first frame without waiting on it: the
+    // walk only hands the window without a bar to the worker, which opens it on a later pass, here once the lock is
+    // released after that frame. Checked by the lock's own wait (`hooks::when_held` fires only inside a wait on a held
+    // lock, never for a zero-wait try), not by wall-clock time: the first pane listing takes 300 ms here, as a loaded
+    // machine's can.
     #[test]
     fn the_tick_draws_at_once_while_another_holds_the_sidebar_lock() {
         use std::sync::mpsc;
@@ -15864,7 +15866,9 @@ mod tests {
                 .filter(|c| c[1] == "split-window" && c.iter().any(|a| a == "@6"))
                 .count()
         };
-        let start = std::time::Instant::now();
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let on_wait = waited.clone();
+        crate::state::lock::hooks::when_held(Some(Box::new(move || on_wait.set(true))));
         let (mut first, mut split_at_first) = (None, None);
         let (mut go, mut holder, fakes) = (Some(go_tx), Some(holder), w.fakes.clone());
         run_watch(
@@ -15874,7 +15878,7 @@ mod tests {
             Box::new(NoInput),
             &mut |_: &str| {
                 if first.is_none() {
-                    first = Some(start.elapsed());
+                    first = Some(waited.get());
                     split_at_first = Some(split(&fakes));
                     // The lock is released only once that frame is drawn.
                     go.take().unwrap().send(()).unwrap();
@@ -15883,10 +15887,11 @@ mod tests {
                 Ok(())
             },
         );
-        let first = first.expect("a frame");
+        crate::state::lock::hooks::when_held(None);
+        let waited_before_first = first.expect("a frame");
         assert!(
-            first < Duration::from_millis(200),
-            "the first frame came after {first:?}"
+            !waited_before_first,
+            "the tick waited on the held sidebar lock before its first frame"
         );
         assert_eq!(split_at_first, Some(0), "no bar opened by the first frame");
         assert!(split(&w.fakes) > 0, "the worker opened it on a later pass");
