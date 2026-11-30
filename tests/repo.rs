@@ -349,6 +349,57 @@ fn scanner_flags_every_command_import() {
     }
 }
 
+// Issue 224: on Windows every captured call starts in its own process group (CREATE_NEW_PROCESS_GROUP, which starts
+// with Ctrl-C ignored), so a Ctrl-C at the console never ends take's hc checks. A live check would have to send a
+// console Ctrl-C, which can reach the test runner itself; so it is pinned here, as the board's job list is: the
+// Windows `own_group` sets the flag, and every captured spawn calls `own_group` before it spawns. The live proof is
+// its own issue, on a console of its own.
+#[test]
+fn every_captured_call_starts_in_its_own_process_group_on_windows() {
+    let text = repo_file("src/spawn.rs");
+    let code: String = text
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squashed: String = code.split_whitespace().collect();
+    let windows = squashed
+        .find("#[cfg(windows)]fnown_group(command:&mutCommand){")
+        .expect("the Windows own_group takes the command");
+    let body = &squashed[windows..];
+    let body = &body[..body.find('}').expect("its end")];
+    assert!(
+        body.contains("creation_flags(OWN_GROUP)"),
+        "the Windows own_group does not set the flag: {body}"
+    );
+    assert!(
+        squashed.contains(
+            "constOWN_GROUP:u32=windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;"
+        ),
+        "OWN_GROUP is not CREATE_NEW_PROCESS_GROUP"
+    );
+    // Each std spawn of a captured call names own_group first; none spawns without it.
+    let fns = [
+        "fncaptured_kill(",
+        "fnstart(path:&Path,args:&[&str],env:&[(OsString,OsString)])",
+    ];
+    for f in fns {
+        let Some(at) = squashed.find(f) else {
+            continue;
+        };
+        let rest = &squashed[at..];
+        let spawn = rest.find("command.spawn()").expect("a spawn");
+        assert!(
+            rest[..spawn].contains("own_group(&mutcommand);"),
+            "{f} spawns without own_group"
+        );
+    }
+    assert!(
+        squashed.matches("own_group(&mutcommand);").count() >= 2,
+        "own_group is not called where captured calls are made"
+    );
+}
+
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That
 // cannot be watched from outside (an assignment right after creation wins every race a probe could run), so it is
 // pinned here: the Windows `streamed` creates its process with the job in PROC_THREAD_ATTRIBUTE_JOB_LIST and never

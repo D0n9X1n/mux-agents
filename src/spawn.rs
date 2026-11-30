@@ -1772,41 +1772,6 @@ mod tests {
         );
     }
 
-    // Windows: every captured call starts in its own process group, which starts with Ctrl-C ignored, so a Ctrl-C at
-    // the console never ends take's checks (verified by design and by this test; the live proof is a separate issue).
-    #[cfg(windows)]
-    #[test]
-    fn a_captured_call_starts_in_its_own_process_group() {
-        // The child sends Ctrl-C to its own process group (group 0 is the console's, which would reach this test
-        // too; its own pid is its group only when it leads one). Leading a new group, it starts with Ctrl-C ignored:
-        // it lives to say so. Without the flag the call fails or the event never reaches a group of its own.
-        let out = probe("probe_own_group", &[], Duration::from_secs(10)).unwrap();
-        assert!(
-            out.stdout.contains("\nGROUP sent true\nSURVIVED\n"),
-            "the captured child is not in a process group of its own:\n{}\n{}",
-            out.stdout,
-            out.stderr
-        );
-    }
-
-    // In its own group: Ctrl-C to that group (its pid) and a moment for the event to arrive; it survives only with
-    // Ctrl-C ignored, which a new process group starts with.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "a probe the spawn tests start"]
-    fn probe_own_group() {
-        use windows_sys::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
-        if !probing() {
-            return;
-        }
-        // SAFETY: a Ctrl-C to the group this process leads, if it leads one.
-        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, std::process::id()) } != 0;
-        println!("\nGROUP sent {sent}");
-        std::thread::sleep(Duration::from_millis(1500));
-        println!("SURVIVED");
-        std::process::exit(0);
-    }
-
     #[test]
     fn captured_env_passes_exactly_the_given_environment() {
         let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
