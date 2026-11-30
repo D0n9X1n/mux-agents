@@ -1785,14 +1785,20 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
+            text.contains("\nSENT true\n"),
+            "the Ctrl-C was not sent:\n{text}"
+        );
+        assert!(
             text.contains("\nCALL 0\n"),
             "the captured call was ended:\n{text}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
-    // On its own console: ignores Ctrl-C (as `take` does), starts a captured call of two seconds, sends a Ctrl-C to the
-    // whole console during it, and reports the call's exit code.
+    // On its own console: swallows Ctrl-C with its own handler, as `take` does (a handler is not inherited, so its
+    // children would get the default action and end), starts a captured call, waits until the child is up, sends a
+    // Ctrl-C to the whole console, and reports whether it was sent and the call's exit code. Without the child's own
+    // process group the call ends with STATUS_CONTROL_C_EXIT.
     #[cfg(windows)]
     #[test]
     #[ignore = "a probe the spawn tests start"]
@@ -1800,30 +1806,41 @@ mod tests {
         use windows_sys::Win32::System::Console::{
             CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
         };
+        unsafe extern "system" fn swallow(_: u32) -> windows_sys::core::BOOL {
+            1
+        }
         if !probing() {
             return;
         }
-        // SAFETY: the null handler with TRUE makes this process ignore Ctrl-C.
-        unsafe { SetConsoleCtrlHandler(None, 1) };
-        let call = std::thread::spawn(|| {
-            let args = probe_args("probe_hold", &["2"]);
+        // SAFETY: a valid handler for the process's life.
+        unsafe { SetConsoleCtrlHandler(Some(swallow), 1) };
+        let ready = std::env::temp_dir().join(format!("mxc-{}", crate::util::hex_id().unwrap()));
+        let ready_arg = ready.to_string_lossy().into_owned();
+        let call = std::thread::spawn(move || {
+            let args = probe_args("probe_hold", &[&ready_arg]);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             captured(&me(), &args, Duration::from_secs(20))
         });
-        std::thread::sleep(Duration::from_millis(700));
+        let until = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "the child never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: group 0 is every process on this (the driver's own) console.
-        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } != 0;
         let code = call.join().unwrap().map_or(-1, |o| o.code);
-        println!("\nCALL {code}");
+        let _ = std::fs::remove_file(&ready);
+        println!("\nSENT {sent}\nCALL {code}");
         std::process::exit(0);
     }
 
     #[test]
     #[ignore = "a probe the spawn tests start"]
+    // Says it is up (the file named by its argument), then holds two seconds and exits 0.
     fn probe_hold() {
         if probing() {
-            let secs: u64 = probe_arg().to_string_lossy().parse().unwrap();
-            std::thread::sleep(Duration::from_secs(secs));
+            std::fs::write(probe_arg(), b"up").unwrap();
+            std::thread::sleep(Duration::from_secs(2));
             std::process::exit(0);
         }
     }

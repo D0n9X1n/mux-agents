@@ -306,6 +306,32 @@ mod pty {
         }
     }
 
+    // SIGKILL of `pid` only while it is the process that started at `start`: through its handle where the OS gives one
+    // (a Linux pidfd, which cannot reach a reused pid), else after reading its start once more right before the
+    // signal. Never panics (it runs in Drop, maybe while a test unwinds); a process still listed is reported.
+    fn checked_kill(pid: u32, start: i64) {
+        let host = mux_agent::proc::host();
+        let Some(opened) = host.open(pid).filter(|o| o.start == start) else {
+            return;
+        };
+        if opened.handle().is_some() {
+            host.kill(opened);
+        } else {
+            drop(opened);
+            if host.open(pid).is_some_and(|o| o.start == start) {
+                private_core::kill_pid(pid);
+            }
+        }
+        let left = private_core::wait_gone_in(
+            || host.table().unwrap_or_default(),
+            &[(pid, Some(start))],
+            Duration::from_secs(5),
+        );
+        if !left.is_empty() {
+            eprintln!("the private core {pid} is still listed after its kill");
+        }
+    }
+
     // A Unix socket under `dir`, at most `depth` folders down; links are not followed.
     fn find_socket(dir: &Path, depth: u32) -> Option<PathBuf> {
         use std::os::unix::fs::FileTypeExt;
@@ -337,14 +363,20 @@ mod pty {
                 .filter_map(|l| l.trim().parse().ok())
                 .collect()
         } else {
-            let want = path.to_str()?;
-            let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+            // Bytes: another socket's name need not be UTF-8.
+            use std::os::unix::ffi::OsStrExt;
+            let want = path.as_os_str().as_bytes();
+            let table = std::fs::read("/proc/net/unix").ok()?;
             let inodes: Vec<String> = table
-                .lines()
+                .split(|&b| b == b'\n')
                 .skip(1)
                 .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    (f.len() >= 8 && f[7] == want).then(|| format!("socket:[{}]", f[6]))
+                    let f: Vec<&[u8]> = l
+                        .split(|b| b.is_ascii_whitespace())
+                        .filter(|f| !f.is_empty())
+                        .collect();
+                    (f.len() >= 8 && f[7] == want)
+                        .then(|| format!("socket:[{}]", String::from_utf8_lossy(f[6])))
                 })
                 .collect();
             std::fs::read_dir("/proc")
@@ -379,13 +411,8 @@ mod pty {
             // Never a panic here: a stop that fails or times out falls to the checked kill.
             let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
             // Only a core that would not stop is killed, and only the very process this fixture started.
-            // The process is checked by its start time right before the signal, so a reused pid is never hit.
             if !stopped && let Some((pid, Some(start))) = self.pid {
-                let host = mux_agent::proc::host();
-                if host.open(pid).is_some_and(|o| o.start == start) {
-                    private_core::kill_pid(pid);
-                    private_core::wait_gone(&[(pid, Some(start))], Duration::from_secs(5));
-                }
+                checked_kill(pid, start);
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -484,27 +511,39 @@ mod pty {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let started = std::panic::catch_unwind(|| {
-            let mut core = DefaultCore::new(hc.clone());
-            core.call = Duration::from_secs(2);
-            core.start();
-        });
+        let core = std::sync::Mutex::new(DefaultCore::new(hc.clone()));
+        core.lock().unwrap().call = Duration::from_secs(2);
+        let started =
+            std::panic::catch_unwind(|| core.lock().unwrap_or_else(|p| p.into_inner()).start());
+        let core = core.into_inner().unwrap_or_else(|p| p.into_inner());
+        // Seen by the fixture while it surely ran (before its teardown): the process and its start.
+        let seen = core.pid;
         assert!(started.is_err(), "the status read of a hung core passed");
-        let holder: i32 = std::fs::read_to_string(&held)
+        let holder: u32 = std::fs::read_to_string(&held)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
+        assert_eq!(
+            seen.map(|(p, _)| p),
+            Some(holder),
+            "the fixture found another process"
+        );
+        let Some((_, Some(start))) = seen else {
+            panic!("the fake core {holder} was never seen running");
+        };
+        // Teardown: its stop times out, and the checked kill ends the core.
+        drop(core);
         let _ = std::fs::remove_dir_all(&fake);
-        let end = Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only asks whether the pid is there.
-        while unsafe { libc::kill(holder, 0) } == 0 {
-            if Instant::now() > end {
-                // SAFETY: the holder this test's fake started.
-                unsafe { libc::kill(holder, libc::SIGKILL) };
-                panic!("the hung core {holder} was left running");
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let left = private_core::wait_gone_in(
+            || mux_agent::proc::host().table().unwrap_or_default(),
+            &[(holder, Some(start))],
+            Duration::from_secs(5),
+        );
+        if !left.is_empty() {
+            // The very process the fake started, checked again right before the signal.
+            checked_kill(holder, start);
+            panic!("the hung core {holder} was left running");
         }
     }
 
