@@ -1,0 +1,387 @@
+//! The keeper's driver (R11 keeper): one pass of the loop over a `Host` that carries every side effect (the clock,
+//! the goals record, the raw core calls). `run` repeats passes until `next` says to end. The real host wires the raw
+//! client and team_state; the tests drive a scripted one, so the loop is proven without a core.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::goals::Goals;
+use crate::goals::keeper_spec::{
+    GRACE_MS, Next, Received, Seen, Sent, may_send, next, send_request, sent,
+};
+use crate::goals::nudge::Period;
+use crate::goals::run::{Keeper, Kind, Send};
+
+/// The record as the keeper reads it: the goals, each goal's member identity, and what each agent last received
+/// and was last nudged for.
+#[derive(Debug, Clone, Default)]
+pub struct View {
+    pub goals: Goals,
+    pub members: BTreeMap<String, (String, String, String)>,
+    pub received: BTreeMap<String, Received>,
+    pub nudged: BTreeMap<String, Period>,
+}
+
+/// Everything the keeper does outside its own memory.
+pub trait Host {
+    fn now_ms(&mut self) -> u64;
+    /// The record, read under the goals lock; None when it cannot be read (the keeper then waits).
+    fn read(&mut self) -> Option<View>;
+    /// A raw `hello`: the core id, or None when the core does not answer.
+    fn hello(&mut self) -> Option<String>;
+    /// The terminals hc reports now (`terminal.list`), or None when the core does not answer.
+    fn terminals(&mut self) -> Option<Vec<Value>>;
+    /// The events since the last call (each an `event` notification's params), without waiting past `wait_ms`.
+    fn events(&mut self, wait_ms: u64) -> Option<Vec<Value>>;
+    /// Under the goals lock: re-reads the record and calls `f` with it; `f` says whether to send. Then sends
+    /// `request` when `f` agreed, and answers hc's reply.
+    fn send_checked(
+        &mut self,
+        check: &mut dyn FnMut(&View) -> bool,
+        request: &Value,
+    ) -> Option<Value>;
+    /// Records what one agent received, or the period it was nudged for, under the goals lock.
+    fn received(&mut self, address: &str, got: Received);
+    fn nudged(&mut self, address: &str, period: Period);
+}
+
+/// How long the keeper waits for events between passes.
+pub const PASS_MS: u64 = 1_000;
+/// How long a send that came back `Retry` waits before it is tried again.
+pub const RETRY_MS: u64 = 30_000;
+
+/// The keeper's memory across passes.
+pub struct Driver {
+    pub core_id: String,
+    pub keeper: Keeper,
+    pub idle_ms: u64,
+    request_id: u64,
+    down_since: Option<u64>,
+    retry_at: BTreeMap<String, u64>,
+}
+
+impl Driver {
+    pub fn new(core_id: &str, idle_ms: u64) -> Driver {
+        Driver {
+            core_id: core_id.to_string(),
+            keeper: Keeper::default(),
+            idle_ms,
+            request_id: 0,
+            down_since: None,
+            retry_at: BTreeMap::new(),
+        }
+    }
+
+    /// One pass: the core checked, the facts refreshed, every due send made. What to do next.
+    pub fn pass(&mut self, host: &mut dyn Host) -> Next {
+        let now = host.now_ms();
+        let hello = host.hello();
+        let down_ms = match (&hello, self.down_since) {
+            (Some(_), _) => {
+                self.down_since = None;
+                0
+            }
+            (None, Some(since)) => now.saturating_sub(since),
+            (None, None) => {
+                self.down_since = Some(now);
+                0
+            }
+        };
+        let view = host.read();
+        let goals_left = view
+            .as_ref()
+            .is_none_or(|v| !v.goals.is_empty() || v.received.values().any(|r| r.goal.is_some()));
+        let verdict = next(
+            goals_left,
+            &self.core_id,
+            &Seen {
+                hello_id: hello.as_deref(),
+                down_ms,
+            },
+        );
+        if verdict != Next::Run || hello.is_none() {
+            return verdict;
+        }
+        let Some(view) = view else {
+            return Next::Run;
+        };
+        // Facts: a fresh list each pass after any reconnect or gap, then the events in between.
+        if self.keeper.facts.is_empty()
+            && let Some(list) = host.terminals()
+        {
+            self.keeper.snapshot(&list);
+        }
+        if let Some(events) = host.events(0) {
+            for e in &events {
+                self.keeper.event(e);
+            }
+        }
+        let due = self.keeper.due(
+            &view.goals,
+            &view.members,
+            &view.received,
+            &view.nudged,
+            now,
+            self.idle_ms,
+        );
+        for send in due {
+            if self.retry_at.get(&send.address).is_some_and(|at| now < *at) {
+                continue;
+            }
+            self.make(host, &send, now);
+        }
+        Next::Run
+    }
+
+    fn make(&mut self, host: &mut dyn Host, send: &Send, now: u64) {
+        self.request_id += 1;
+        let nudge = matches!(send.kind, Kind::Nudge(_));
+        let request = send_request(self.request_id, &send.terminal, &send.text, nudge);
+        let core = self.core_id.clone();
+        let address = send.address.clone();
+        let kind = send.kind.clone();
+        let mut check = |v: &View| {
+            // The record still names this core, and the change is still owed (a later set or clear may have moved it).
+            if !may_send(&v.goals.core_id, &core, Some(&core)) {
+                return false;
+            }
+            match &kind {
+                Kind::Deliver(want) => {
+                    let now_want = v
+                        .goals
+                        .agents
+                        .get(&address)
+                        .or(v.goals.session.as_ref())
+                        .map(|g| crate::goals::keeper_spec::goal_hash(&g.text));
+                    &now_want == want
+                }
+                Kind::Nudge(p) => v.nudged.get(&address) != Some(p),
+            }
+        };
+        let reply = host.send_checked(&mut check, &request);
+        match reply.as_ref().map(sent) {
+            Some(Sent::Received(turn)) => {
+                self.retry_at.remove(&send.address);
+                match &send.kind {
+                    Kind::Deliver(goal) => host.received(
+                        &send.address,
+                        Received {
+                            goal: goal.clone(),
+                            turn,
+                        },
+                    ),
+                    Kind::Nudge(p) => host.nudged(&send.address, *p),
+                }
+            }
+            _ => {
+                self.retry_at.insert(send.address.clone(), now + RETRY_MS);
+            }
+        }
+    }
+
+    /// Passes until the keeper ends; the reason.
+    pub fn run(&mut self, host: &mut dyn Host) -> &'static str {
+        loop {
+            if let Next::End(why) = self.pass(host) {
+                return why;
+            }
+            host.events(PASS_MS);
+        }
+    }
+}
+
+/// How long the keeper may go without its core before it ends (re-exported for the process).
+pub const GRACE: u64 = GRACE_MS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goals::keeper_spec::goal_hash;
+    use serde_json::json;
+
+    const CORE: &str = "aaaa1111bbbb2222";
+
+    /// A scripted host: a record, a core that answers or not, terminals, and a log of every send.
+    struct Script {
+        now: u64,
+        view: Option<View>,
+        hello: Option<String>,
+        terminals: Vec<Value>,
+        events: Vec<Value>,
+        replies: Vec<Value>,
+        sent: Vec<Value>,
+        /// The record as `send_checked` re-reads it (None: the same as `view`).
+        under_lock: Option<View>,
+    }
+
+    impl Script {
+        fn new(goals: Goals) -> Script {
+            Script {
+                now: 1_000,
+                view: Some(View {
+                    goals,
+                    ..View::default()
+                }),
+                hello: Some(CORE.into()),
+                terminals: vec![json!({"address": "t1", "state": "live",
+                    "labels": {"mux.managed": "1", "mux.team": "k:$3", "mux.id": "w1", "mux.gen": "1"},
+                    "foreground": {"name": "claude"}, "status": {"state": "working"}, "status_ms": 0, "turn": 1})],
+                events: vec![],
+                replies: vec![],
+                sent: vec![],
+                under_lock: None,
+            }
+        }
+    }
+
+    impl Host for Script {
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+        fn read(&mut self) -> Option<View> {
+            self.view.clone()
+        }
+        fn hello(&mut self) -> Option<String> {
+            self.hello.clone()
+        }
+        fn terminals(&mut self) -> Option<Vec<Value>> {
+            Some(self.terminals.clone())
+        }
+        fn events(&mut self, _wait_ms: u64) -> Option<Vec<Value>> {
+            Some(std::mem::take(&mut self.events))
+        }
+        fn send_checked(
+            &mut self,
+            check: &mut dyn FnMut(&View) -> bool,
+            request: &Value,
+        ) -> Option<Value> {
+            let v = self.under_lock.clone().or(self.view.clone())?;
+            if !check(&v) {
+                return None;
+            }
+            self.sent.push(request.clone());
+            Some(if self.replies.is_empty() {
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": {"turn": 2}})
+            } else {
+                self.replies.remove(0)
+            })
+        }
+        fn received(&mut self, address: &str, got: Received) {
+            if let Some(v) = &mut self.view {
+                v.received.insert(address.into(), got);
+            }
+        }
+        fn nudged(&mut self, address: &str, period: Period) {
+            if let Some(v) = &mut self.view {
+                v.nudged.insert(address.into(), period);
+            }
+        }
+    }
+
+    fn with_goal(text: &str) -> Goals {
+        let mut g = Goals::new(CORE);
+        g.set(Some("t1"), text, 1).unwrap();
+        g
+    }
+
+    #[test]
+    fn a_goal_is_delivered_once_and_recorded_as_received() {
+        let mut host = Script::new(with_goal("ship it"));
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        assert_eq!(d.pass(&mut host), Next::Run);
+        assert_eq!(host.sent.len(), 1);
+        assert_eq!(host.sent[0]["params"]["text"], "/goal ship it");
+        assert_eq!(
+            host.view.as_ref().unwrap().received["t1"].goal,
+            Some(goal_hash("ship it"))
+        );
+        assert_eq!(d.pass(&mut host), Next::Run);
+        assert_eq!(host.sent.len(), 1, "not sent again");
+    }
+
+    #[test]
+    fn a_change_made_since_the_pass_read_is_not_sent_stale() {
+        let mut host = Script::new(with_goal("old"));
+        host.under_lock = Some(View {
+            goals: with_goal("new"),
+            ..View::default()
+        });
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        d.pass(&mut host);
+        assert!(
+            host.sent.is_empty(),
+            "the record moved under the lock: nothing stale goes"
+        );
+    }
+
+    #[test]
+    fn a_record_for_another_core_sends_nothing() {
+        let mut host = Script::new(with_goal("ship it"));
+        host.under_lock = Some(View {
+            goals: {
+                let mut g = Goals::new("cccc");
+                g.set(Some("t1"), "ship it", 1).unwrap();
+                g
+            },
+            ..View::default()
+        });
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        d.pass(&mut host);
+        assert!(host.sent.is_empty());
+    }
+
+    #[test]
+    fn a_held_send_is_retried_later_not_at_once() {
+        let mut host = Script::new(with_goal("ship it"));
+        host.replies = vec![
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "blocked"}}),
+        ];
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 1);
+        host.now += 1_000;
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 1, "too soon");
+        host.now += RETRY_MS;
+        d.pass(&mut host);
+        assert_eq!(host.sent.len(), 2, "retried");
+        assert!(host.view.as_ref().unwrap().received.contains_key("t1"));
+    }
+
+    #[test]
+    fn it_ends_with_no_goals_and_waits_while_its_core_is_down() {
+        let mut host = Script::new(Goals::new(CORE));
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        assert!(matches!(d.pass(&mut host), Next::End(_)), "no goals");
+        let mut host = Script::new(with_goal("a"));
+        host.hello = None;
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        assert_eq!(d.pass(&mut host), Next::Run);
+        host.now += GRACE - 1;
+        assert_eq!(d.pass(&mut host), Next::Run);
+        assert!(host.sent.is_empty(), "nothing sent while the core is down");
+        host.now += 1;
+        assert!(matches!(d.pass(&mut host), Next::End(_)));
+    }
+
+    #[test]
+    fn a_cleared_goal_still_owes_its_clear_before_the_keeper_ends() {
+        let mut host = Script::new(with_goal("a"));
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        d.pass(&mut host);
+        host.view.as_mut().unwrap().goals = Goals::new(CORE);
+        assert_eq!(d.pass(&mut host), Next::Run, "the clear is owed");
+        assert_eq!(host.sent.last().unwrap()["params"]["text"], "/goal clear");
+        assert!(matches!(d.pass(&mut host), Next::End(_)), "nothing left");
+    }
+
+    #[test]
+    fn another_core_on_the_endpoint_ends_it_at_once() {
+        let mut host = Script::new(with_goal("a"));
+        host.hello = Some("ffff".into());
+        let mut d = Driver::new(CORE, crate::goals::nudge::IDLE_MS);
+        assert!(matches!(d.pass(&mut host), Next::End(w) if w.contains("another core")));
+        assert!(host.sent.is_empty());
+    }
+}
