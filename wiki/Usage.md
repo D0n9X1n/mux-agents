@@ -43,6 +43,7 @@ You rarely type these: the skill runs them for you. Every command is `<plugin>/s
 | verb | example | what it does |
 |---|---|---|
 | `spawn` | `spawn -Client copilot -Name add-tests -TaskFile task.md -BriefFile brief.md -Split h` | start an agent where the session's `placement` says (a new window by default); `-Split h\|v` or `-Tab` decides for this one; `-Model <model>` picks its model (else the client's default); `-Effort low\|medium\|high` sets its effort; `-NoFork` or `-Context brief` starts it from the brief instead of a fork of your conversation; `-Role <name>` starts it from one of your client's own agent definitions (see the roles paragraph below) |
+| `goal` | `goal t3 "ship the parser"`, `goal -Session "keep the tests green"`, `goal -Clear t3`, `goal -List` | a standing goal for one agent or for every agent of your core; an agent's own goal wins; Claude Code gets it as `/goal`, Copilot as a message ([Goals](Goals)) |
 | `placement` | `placement h`, `placement tab` | where `spawn` opens agents for the rest of the session: `tab` (a new window, the default), `h` or `v` (a split beside you); `placement` alone shows the choice |
 | `list` | `list -All` | live agents, what each is doing, and each one's unread messages (the reports it sent, counted as the side bar's ✉ badge counts them, never the notice of its own exit); `-All` adds ended ones, each with its `exitCode`; every row ends with `statusAt` (the time of the status it shows), `pingedAt` and `noAnswer` (see `ping`) |
 | `focus` | `focus claude-1`, `focus -Next` | switch to an agent's view, reopening it if it was closed; `-Next` / `-Prev` step through the bar's order |
@@ -74,6 +75,7 @@ A bad verb, flag or value refuses `usage` with that verb's usage line:
 ```text
 usage: mux-agent spawn -Client <claude|copilot> [-Task <text>] [-TaskFile <path>] [-BriefFile <path>] [-Name <name>] [-Model <model>] [-Split <value>] [-Tab] [-NoFork] [-Context <fork|brief>] [-Effort <low|medium|high>] [-Role <name>] [-Text]
 usage: mux-agent placement [tab|h|v] [-Text]
+usage: mux-agent goal <address> <text> | goal -Clear <address> | goal -Session <text> | goal -Clear -Session | goal -List [-Text]
 usage: mux-agent list [-All] [-Text]
 usage: mux-agent focus (<name> | -Next | -Prev) [-Text]
 usage: mux-agent send <name|parent|leader|children|team|%pane> (-Body <text> | -BodyFile <path>) [-Re <id>] [-Id <id>] [-Text]

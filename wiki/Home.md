@@ -14,6 +14,7 @@ It is one native Rust binary, `mux-agent`, on macOS, Linux and Windows. **Start 
 - [Side Bar](Side-Bar) — what the bar shows, its keys and mouse, and how it is drawn
 - [Board](Board) — a full-screen live list of the default core's agents: take one over with Enter, watch one with `p`
 - [Sessions](Sessions) — named, isolated hc cores, their records, and the guarded panes the board starts
+- [Goals](Goals) — standing goals for an agent or a whole core, how each client gets them, and the keeper that nudges idle agents
 - [Messaging and Notebook](Messaging-and-Notebook) — mail between agents, how it reaches each client, and the team notebook
 
 ### How mux-agents works

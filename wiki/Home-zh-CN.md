@@ -14,6 +14,7 @@ mux-agents 是 Claude Code 和 GitHub Copilot CLI 的插件。在 tmux 或 rmux 
 - [侧边栏](Side-Bar-zh-CN) — 侧边栏显示什么、它的按键和鼠标操作，以及它如何绘制
 - [面板](Board-zh-CN) — 默认核心上代理的全屏实时列表：用 Enter 接管一个，用 `p` 观看一个
 - [会话](Sessions-zh-CN) — 命名的、彼此隔离的 hc 核心，它们的记录，以及面板启动的带守卫的窗格
+- [目标](Goals-zh-CN) — 给一个代理或整个核心的长期目标、每个客户端如何收到它们，以及提醒空闲代理的守护进程
 - [消息与笔记本](Messaging-and-Notebook-zh-CN) — 代理之间的邮件、邮件如何到达各客户端，以及团队笔记本
 
 ### mux-agents 如何工作
