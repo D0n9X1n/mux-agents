@@ -215,6 +215,10 @@ impl PrivateCore {
             self.link = Some(link);
         }
     }
+    /// The core's link once started: what its root stops it through.
+    pub fn link(&self) -> Option<std::sync::Arc<teardown::HcCore>> {
+        self.link.clone()
+    }
     /// Stops the core through the one proof; the folder stays for the root's release. False, with a note, when the
     /// proof failed: the core is kept running and the root keeps its folder.
     pub fn stop(&mut self) -> bool {

@@ -335,6 +335,7 @@ impl Runner {
 }
 
 /// How long a detached waiter lives at most when no `quit` file ever appears.
+#[cfg(unix)]
 const DETACH_CAP: Duration = Duration::from_secs(120);
 
 /// A waiter as this client's child, in its own session (no controlling terminal, so no hangup from the pane) with

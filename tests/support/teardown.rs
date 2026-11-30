@@ -224,10 +224,10 @@ impl Inner {
                 why.push(e);
             }
         }
-        if why.is_empty() {
-            if let Err(e) = self.parts.holders.settle(&self.spellings()) {
-                why.push(format!("held: {e}"));
-            }
+        if why.is_empty()
+            && let Err(e) = self.parts.holders.settle(&self.spellings())
+        {
+            why.push(format!("held: {e}"));
         }
         if !why.is_empty() {
             return Verdict::Kept(why);
@@ -362,6 +362,10 @@ impl Handle {
     /// A failure a fixture saw at its own teardown (a server that outlived kill-server): the folder is kept.
     pub fn fault(&self, why: String) {
         lock(&self.0).checks.push(Box::new(move || Err(why.clone())));
+    }
+    /// The root's verdict now, from a handle (the release a `Root` runs on drop); the folder goes if it is Gone.
+    pub fn release_now(&self) -> Verdict {
+        lock(&self.0).release()
     }
     /// The pids the registered cores' own checked replies name now.
     pub fn named(&self) -> Result<Vec<u32>, String> {
