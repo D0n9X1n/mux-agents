@@ -3,6 +3,9 @@
 //! private core are in live_board.rs.
 #![cfg(unix)]
 
+#[path = "support/hc_path.rs"]
+mod hc_path;
+
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
@@ -168,6 +171,7 @@ impl Board {
         };
         command
             .env_clear()
+            // Only the fake hc: never one in /usr/bin or /bin.
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HOME", dir.join("home"))
             .env("TERM", "xterm-256color")
@@ -177,6 +181,18 @@ impl Board {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        // The PATH the board gets, after `extra` (which may replace it): every hc it resolves is the private fake.
+        let path = command
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // A refusal leaves nothing behind: the folder goes before the panic goes on.
+        if let Err(refused) = std::panic::catch_unwind(|| hc_path::assert_private(&path, &dir)) {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::panic::resume_unwind(refused);
+        }
         // SAFETY: async-signal-safe calls only: a new session whose controlling terminal is the pty.
         unsafe {
             command.pre_exec(|| {
@@ -414,6 +430,38 @@ fn an_attach_killed_in_raw_mode_leaves_the_terminal_as_it_was() {
         after.c_lflag & cooked,
         cooked,
         "the board restored the attach's raw mode"
+    );
+}
+
+// The privacy check reads the environment the board gets: a PATH that `extra` puts in place of the private one, and
+// that reaches another hc first, is refused before the board starts, and that hc never runs.
+#[test]
+fn an_extra_path_that_reaches_another_hc_is_refused() {
+    let other = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    std::fs::create_dir(&other).expect("a fresh folder of this test's own");
+    let ran = other.join("ran");
+    let hc = other.join("hc");
+    std::fs::write(&hc, format!("#!/bin/sh\n: > '{}'\nexit 1\n", ran.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", other.display());
+    let started = std::panic::catch_unwind(|| {
+        Board::start_with("", "read", &[("PATH".as_ref(), path.as_ref())]);
+    });
+    let message = started.as_ref().err().map(|p| {
+        p.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    });
+    let reached = ran.exists();
+    let _ = std::fs::remove_dir_all(&other);
+    assert!(!reached, "the board ran an hc outside its private folder");
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|m| m.contains("outside its private folder")),
+        "an extra PATH reaching another hc was not refused: {message:?}"
     );
 }
 
