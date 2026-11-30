@@ -55,7 +55,7 @@ pub fn no_reparse(
 }
 
 #[cfg(windows)]
-pub use win::{check_dir, check_root, private_dirs, user_sid};
+pub use win::{check_dir, check_root, private_dirs, read_handle, user_sid};
 
 #[cfg(windows)]
 mod win {
@@ -66,7 +66,7 @@ mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
@@ -285,6 +285,38 @@ mod win {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
         let _free = Local(sd);
+        entries(owner, dacl)
+    }
+
+    /// `read` of the object an open file is (`GetSecurityInfo` on its handle): never a second lookup by name.
+    pub fn read_handle(file: &std::fs::File) -> io::Result<(String, Option<Vec<Ace>>)> {
+        use std::os::windows::io::AsRawHandle;
+        let handle: HANDLE = file.as_raw_handle();
+        let (mut owner, mut dacl): (PSID, *mut ACL) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `handle` is the open handle `file` owns, alive for this call; the out pointers point into `sd`, freed
+        // below.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _free = Local(sd);
+        entries(owner, dacl)
+    }
+
+    /// The owner SID and the DACL entries a security descriptor's pointers give (`None` for a null DACL).
+    fn entries(owner: PSID, dacl: *mut ACL) -> io::Result<(String, Option<Vec<Ace>>)> {
         if owner.is_null() {
             return Err(io::Error::other("no owner"));
         }

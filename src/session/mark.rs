@@ -120,8 +120,25 @@ pub fn program_env(
     out
 }
 
-#[cfg(unix)]
 const NOT_PRIVATE: &str = "the spec file is not a private file";
+
+/// The Windows spec read's decision on what the open handle says: `attributes` (from the handle, which was opened
+/// without following a reparse point) must be neither a reparse point nor a folder, and the file's owner and DACL
+/// private to `user` (the state folder's rule: the user, SYSTEM and Administrators only; a null DACL refuses).
+#[cfg(any(windows, test))]
+fn windows_private(
+    attributes: u32,
+    user: &str,
+    owner: &str,
+    dacl: Option<&[crate::state::private_windows::Ace]>,
+) -> Result<(), &'static str> {
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE_POINT: u32 = 0x400;
+    if attributes & (DIRECTORY | REPARSE_POINT) != 0 {
+        return Err(NOT_PRIVATE);
+    }
+    crate::state::private_windows::decide_acl(user, owner, dacl).map_err(|_| NOT_PRIVATE)
+}
 
 /// The spec at `path` (the token's, under `state_root`), read only through a handle that is that very file: the
 /// `specs` folder a real folder (never a link), the file opened without following a link at its name, and the open
@@ -169,13 +186,42 @@ fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static st
         .and_then(|v| Spec::from_json(&v)))
 }
 
-/// shortcut: Windows has no `mark` entry yet (`main` is Unix only), so its spec is read by name, with no link or
-/// owner check; the Windows entry needs its own private read before it is wired.
-#[cfg(not(unix))]
-fn read_spec(_state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static str> {
-    Ok(crate::state::fs::read_json(path)
+/// The spec at `path` (the token's, under `state_root`), read on Windows only through a handle that is that very file:
+/// the `specs` folder a real folder (no junction or link), the file opened with FILE_FLAG_OPEN_REPARSE_POINT (a link
+/// or junction at its name is opened as itself, then refused), and the open handle's attributes, owner and DACL
+/// (read from the handle, never by name again) a regular file private to this user (`windows_private`).
+/// `Ok(None)` when there is none or it is not a spec; `Err` with why when it is not a private file.
+#[cfg(windows)]
+fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static str> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    match std::fs::symlink_metadata(state_root.join("specs")) {
+        Ok(m) if m.is_dir() && m.file_attributes() & REPARSE_POINT == 0 => {}
+        Ok(_) => return Err("the specs folder is a link or not a folder"),
+        Err(_) => return Ok(None),
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    let attributes = file.metadata().map_err(|_| NOT_PRIVATE)?.file_attributes();
+    let user = crate::state::private_windows::user_sid().map_err(|_| NOT_PRIVATE)?;
+    let (owner, dacl) =
+        crate::state::private_windows::read_handle(&file).map_err(|_| NOT_PRIVATE)?;
+    windows_private(attributes, &user, &owner, dacl.as_deref())?;
+    let max = crate::state::fs::STATE_MAX;
+    let mut bytes = Vec::new();
+    if file.take(max + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes)
         .ok()
-        .flatten()
         .and_then(|v| Spec::from_json(&v)))
 }
 
@@ -642,5 +688,195 @@ mod open_tests {
             std::io::Error::other("not run")
         });
         assert!(ran, "{out:?}");
+    }
+}
+
+// The Windows spec read's decision, on every host: the handle (opened without following a reparse point) must be no
+// reparse point and no folder, owned by the user, SYSTEM or Administrators, with a DACL that lets no one else in.
+#[cfg(test)]
+mod windows_private_tests {
+    use super::*;
+    use crate::state::private_windows::{ADMINS, Ace, SYSTEM};
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+    const FILE: u32 = 0x20; // FILE_ATTRIBUTE_ARCHIVE: a plain file
+
+    fn allow(sid: &str) -> Ace {
+        Ace {
+            allow: true,
+            flags: 0,
+            sid: Some(sid.into()),
+        }
+    }
+
+    #[test]
+    fn a_windows_spec_must_be_a_private_regular_file() {
+        let ours = [allow(USER), allow(SYSTEM), allow(ADMINS)];
+        assert_eq!(windows_private(FILE, USER, USER, Some(&ours)), Ok(()));
+        // A reparse point (a symlink or a junction at the name, opened as itself), or a folder.
+        for attributes in [FILE | 0x400, 0x10, 0x10 | 0x400] {
+            assert_eq!(
+                windows_private(attributes, USER, USER, Some(&ours)),
+                Err(NOT_PRIVATE),
+                "{attributes:#x}"
+            );
+        }
+        // Another owner; another user allowed in; everyone; a null DACL.
+        assert_eq!(
+            windows_private(FILE, USER, OTHER, Some(&ours)),
+            Err(NOT_PRIVATE)
+        );
+        for dacl in [
+            vec![allow(USER), allow(OTHER)],
+            vec![allow(USER), allow("S-1-1-0")],
+        ] {
+            assert_eq!(
+                windows_private(FILE, USER, USER, Some(&dacl)),
+                Err(NOT_PRIVATE)
+            );
+        }
+        assert_eq!(windows_private(FILE, USER, USER, None), Err(NOT_PRIVATE));
+    }
+}
+
+// The Windows spec read, on a real file: a spec that is a link (a symlink, where one may be made, or a junction), a
+// specs folder that is a junction, and a spec others may write are all refused, and exec never runs.
+#[cfg(all(test, windows))]
+mod windows_open_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SOCKET: &str = r"\\.\pipe\rmux-srv";
+
+    struct Root(PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Made as the state root is: private to the user, SYSTEM and Administrators, so a spec written in it inherits that.
+    fn root() -> Root {
+        let r = std::env::temp_dir().join(format!("mxo-{}", crate::util::hex_id().unwrap()));
+        crate::state::private_windows::private_dirs(&[&r.join("specs")]).unwrap();
+        Root(r)
+    }
+
+    fn n() -> String {
+        format!("swn-{}", "9".repeat(32))
+    }
+
+    fn write_spec(file: &Path) {
+        let spec = Spec {
+            nonce: n(),
+            pane: "%3".into(),
+            socket: SOCKET.into(),
+            core: None,
+            hc_socket: None,
+            argv: vec!["cmd.exe".into()],
+        };
+        std::fs::write(file, spec.to_json().to_string()).unwrap();
+    }
+
+    fn run(root: &Path) -> (i32, String) {
+        let path = quote::spec_path(root, &n()).unwrap();
+        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let here = Some(Place {
+            pane: "%3",
+            socket: SOCKET,
+        });
+        main_with(&args, root, here, |_| {
+            panic!("exec ran a spec that was refused")
+        })
+        .unwrap()
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    // A private regular spec of this user's, in the private specs folder: read, and its program run.
+    #[test]
+    fn a_private_spec_runs() {
+        let r = root();
+        let path = quote::spec_path(&r.0, &n()).unwrap();
+        write_spec(&path);
+        let here = Some(Place {
+            pane: "%3",
+            socket: SOCKET,
+        });
+        let args = ["mark".to_string(), n(), path.to_str().unwrap().to_string()];
+        let mut ran = false;
+        let out = main_with(&args, &r.0, here, |_| {
+            ran = true;
+            std::io::Error::other("not run")
+        });
+        assert!(ran, "{out:?}");
+    }
+
+    #[test]
+    fn a_spec_that_is_a_symlink_is_refused() {
+        let r = root();
+        let elsewhere = r.0.join("elsewhere.json");
+        write_spec(&elsewhere);
+        // Making a file symlink needs developer mode or the privilege; without it there is nothing to test.
+        if std::os::windows::fs::symlink_file(&elsewhere, quote::spec_path(&r.0, &n()).unwrap())
+            .is_err()
+        {
+            eprintln!("no symlink privilege: skipped");
+            return;
+        }
+        let (code, why) = run(&r.0);
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("not a private file"), "{why}");
+    }
+
+    #[test]
+    fn a_spec_that_is_a_junction_is_refused() {
+        let r = root();
+        let target = r.0.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        junction(&quote::spec_path(&r.0, &n()).unwrap(), &target);
+        let (code, why) = run(&r.0);
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("not a private file"), "{why}");
+    }
+
+    #[test]
+    fn a_specs_folder_that_is_a_junction_is_refused() {
+        let r = root();
+        let real = r.0.join("real-specs");
+        std::fs::create_dir_all(&real).unwrap();
+        write_spec(&real.join(format!("{}.json", n())));
+        std::fs::remove_dir_all(r.0.join("specs")).unwrap();
+        junction(&r.0.join("specs"), &real);
+        let (code, why) = run(&r.0);
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("specs folder"), "{why}");
+    }
+
+    #[test]
+    fn a_spec_others_may_write_is_refused() {
+        let r = root();
+        let path = quote::spec_path(&r.0, &n()).unwrap();
+        write_spec(&path);
+        // Everyone (S-1-1-0) may write it.
+        let out = Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (code, why) = run(&r.0);
+        assert_eq!(code, 2, "{why}");
+        assert!(why.contains("not a private file"), "{why}");
     }
 }
