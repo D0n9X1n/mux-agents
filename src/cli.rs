@@ -570,6 +570,14 @@ fn success(def: &VerbDef, data: Map<String, Value>) -> Map<String, Value> {
 /// the tokens (`wants_text`); an unknown verb has neither. A panic in the verb is 1 `internal`; unwinding has already
 /// released its locks.
 pub fn run<C: Borrow<Ctx>>(args: &[String], ctx: impl FnOnce() -> Res<C>) -> (u8, String) {
+    // The goal keeper's process (`goal-keeper <core id>`, started hidden by `goal`): no reply, only its exit code.
+    if args.first().map(String::as_str) == Some(crate::goals::start::VERB) {
+        let code = match ctx() {
+            Ok(c) => crate::goals::keeper::main(c.borrow(), args),
+            Err(_) => 1,
+        };
+        return (code, String::new());
+    }
     // `report -Quiet` or `sidebar -Auto -Quiet` (a client's hook): nothing printed and success whatever happens, so no hook needs a shell
     // to discard its output or its exit code.
     let outcome = answer(args, ctx);

@@ -71,8 +71,83 @@ fn goal_json(g: &Goal) -> Value {
     json!({"text": g.text, "setMs": g.set_ms})
 }
 
-/// What the reply says of delivery while the goal keeper is not running: the goal is kept, not yet given.
-pub const DELIVERY: &str = "recorded; delivered when the goal keeper runs";
+/// What the reply says of delivery once the change is recorded and the core's goal keeper runs.
+pub const DELIVERY: &str = "recorded; the goal keeper delivers it";
+
+/// What the reply says when the keeper could not be started: the change stands, nothing is given yet.
+pub const NOT_STARTED: &str = "recorded; the goal keeper could not be started, so nothing is delivered yet: the next goal change tries again";
+
+/// Makes sure the goal keeper of `core_id` runs: one raw `terminal.run` on the caller's core (never the hc CLI), hidden
+/// and unique by name, with this state root. `started`, `running` (its name is taken: one runs), or `not started`
+/// (no answer or another refusal; the change stays recorded).
+pub fn start_keeper(ctx: &Ctx, core_id: &str) -> &'static str {
+    let Ok(endpoint) = crate::hc::endpoint(ctx) else {
+        return "not started";
+    };
+    let root = ctx.state_root.to_string_lossy().into_owned();
+    let mut env = vec![("MUX_AGENTS_STATE", root.as_str())];
+    if let Some(idle) = ctx.env.get(crate::goals::keeper::IDLE_VAR) {
+        env.push((crate::goals::keeper::IDLE_VAR, idle));
+    }
+    let request =
+        crate::goals::start::run_request(1, &ctx.exe.to_string_lossy(), core_id, &root, &env);
+    let reply = ctx
+        .hc
+        .raw(&endpoint, &request, std::time::Duration::from_secs(10));
+    match reply.as_ref().map(crate::goals::start::started) {
+        Some(crate::goals::start::Started::New(_)) => "started",
+        Some(crate::goals::start::Started::Running) => "running",
+        _ => "not started",
+    }
+}
+
+/// The reply fields of a recorded change: the keeper's start and what it means for delivery.
+fn keeper_reply(ctx: &Ctx, core_id: &str, reply: &mut Map<String, Value>) {
+    let keeper = start_keeper(ctx, core_id);
+    reply.insert("keeper".into(), keeper.into());
+    let delivery = if keeper == "not started" {
+        NOT_STARTED
+    } else {
+        DELIVERY
+    };
+    reply.insert("delivery".into(), delivery.into());
+}
+
+/// `open -Goal`'s entry: records `text` as the session goal of the named core `core_id` (any case; the record's id is
+/// canonical) with the verb's own checks (a person only, the text rules, the cap), then starts that core's keeper as
+/// `goal -Session` does. The reply is `goal -Session`'s.
+pub fn record_session_goal(ctx: &Ctx, core_id: &str, text: &str) -> Res<Map<String, Value>> {
+    crate::sandbox::assert_unsandboxed(ctx)?;
+    let caller = crate::caller::resolve(ctx)?;
+    if let Err(why) = person_only(
+        caller.member.is_some(),
+        caller.kind == crate::caller::Kind::Agent,
+    ) {
+        return refuse(2, "authority", why);
+    }
+    let core_id = crate::agents::team_state::canonical_core_id(core_id)
+        .map_err(crate::error::Refusal::internal)?;
+    let now = now_ms(ctx);
+    let changes = match crate::agents::team_state::goals(ctx, &core_id, |g| {
+        g.set(None, text, now).map(|c| vec![c])
+    })? {
+        Ok(c) => c,
+        Err(why) => return refuse(2, "usage", why),
+    };
+    let mut reply = Map::new();
+    reply.insert("coreId".into(), core_id.clone().into());
+    reply.insert("changes".into(), changes_json(&changes));
+    keeper_reply(ctx, &core_id, &mut reply);
+    Ok(reply)
+}
+
+fn changes_json(changes: &[Change]) -> Value {
+    changes
+        .iter()
+        .map(|c| json!({"address": c.address, "before": c.before, "after": c.after}))
+        .collect::<Vec<_>>()
+        .into()
+}
 
 pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     let form = match form(request) {
@@ -113,7 +188,7 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             );
             return Ok(reply);
         }
-        // Recorded only: the goal keeper gives each agent its goal (and ends one) from the record.
+        // Recorded, then the keeper started: it gives each agent its goal (and ends one) from the record.
         Form::Set(address, text) => crate::agents::team_state::goals(ctx, &core_id, |g| {
             g.set(address.as_deref(), &text, now).map(|c| vec![c])
         })?,
@@ -128,15 +203,8 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         Ok(c) => c,
         Err(why) => return refuse(2, "usage", why),
     };
-    reply.insert(
-        "changes".into(),
-        changes
-            .iter()
-            .map(|c| json!({"address": c.address, "before": c.before, "after": c.after}))
-            .collect::<Vec<_>>()
-            .into(),
-    );
-    reply.insert("delivery".into(), DELIVERY.into());
+    reply.insert("changes".into(), changes_json(&changes));
+    keeper_reply(ctx, &core_id, &mut reply);
     Ok(reply)
 }
 

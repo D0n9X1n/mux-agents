@@ -121,13 +121,11 @@ pub fn connect(ctx: &Ctx) -> Res<Core<'_>> {
 /// (`goals::keeper_spec::endpoint`): never the hc CLI, so a stopped core stays stopped. Refused 1 `hc` when there is no
 /// endpoint or nothing answers.
 pub fn core_id(ctx: &Ctx) -> Res<String> {
-    let session = ctx.env.get("HC_SESSION").filter(|s| !s.is_empty());
-    let endpoint = crate::goals::keeper_spec::endpoint(&ctx.env, session, cfg!(windows))
-        .ok_or_else(|| failure("the hc core's endpoint is unknown: set HOME or XDG_RUNTIME_DIR"))?;
+    let endpoint = endpoint(ctx)?;
     let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {}});
     let reply = ctx
         .hc
-        .raw(Path::new(&endpoint), &request, Duration::from_secs(5))
+        .raw(&endpoint, &request, Duration::from_secs(5))
         .ok_or_else(|| {
             failure("the hc core is not running; start it (hc server start), then try again")
         })?;
@@ -136,6 +134,15 @@ pub fn core_id(ctx: &Ctx) -> Res<String> {
         .and_then(|r| r["core"]["id"].as_str().map(String::from))
         .filter(|id| !id.is_empty())
         .ok_or_else(|| failure("the hc core's hello gave no core id"))
+}
+
+/// The caller's core's own endpoint (`HC_SESSION`, else `default`): `goals::keeper_spec::endpoint`. Refused 1 `hc`
+/// when it cannot be known.
+pub fn endpoint(ctx: &Ctx) -> Res<PathBuf> {
+    let session = ctx.env.get("HC_SESSION").filter(|s| !s.is_empty());
+    crate::goals::keeper_spec::endpoint(&ctx.env, session, cfg!(windows))
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("the hc core's endpoint is unknown: set HOME or XDG_RUNTIME_DIR"))
 }
 
 pub(crate) fn version_ok(text: &str) -> bool {

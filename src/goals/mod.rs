@@ -1,8 +1,9 @@
 //! Agent and session goals (R11): one goals record per hc core, written only through team_state under
-//! the state lock. An agent's own goal wins over its session's. The keeper's nudge rule is pure here; the keeper
-//! process and delivery come later.
+//! the state lock. An agent's own goal wins over its session's. The goal keeper (one process per core) delivers each
+//! change in the client's own form and nudges an idle agent.
 
 pub mod driver;
+pub mod host;
 pub mod keeper;
 pub mod keeper_spec;
 pub mod link;
@@ -322,7 +323,7 @@ pub const CLEAR_WORDS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "ca
 pub const MAX_TEXT: usize = 4000;
 
 /// A goal is one line of text (a newline would submit it early), not blank, at most `MAX_TEXT` characters.
-fn check_text(text: &str) -> Result<(), &'static str> {
+pub fn check_text(text: &str) -> Result<(), &'static str> {
     // One line, plain: no control character (a newline would submit it early, an escape would reach the terminal),
     // no Unicode line or paragraph separator.
     if text

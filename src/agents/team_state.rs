@@ -93,6 +93,50 @@ pub fn goals_read(ctx: &Ctx, core_id: &str) -> Res<crate::goals::Goals> {
     read_goals(ctx, &dir, &path, &core_id).map(|(g, _)| g)
 }
 
+/// Under the goals lock, records what the goal keeper gave the agent at `address`: the change it received, and the
+/// idle period it was nudged for (each when given). A clear received ends the agent's entry (nothing is owed to it
+/// any more), so a record whose goals are all cleared and given ends up empty. Written as every change is
+/// (`goals`): durably, within the cap.
+pub fn goals_delivered(
+    ctx: &Ctx,
+    core_id: &str,
+    address: &str,
+    received: Option<crate::goals::keeper_spec::Received>,
+    nudged: Option<crate::goals::nudge::Period>,
+) -> Res<()> {
+    let changed = goals(ctx, core_id, |g| {
+        let cleared = received.as_ref().is_some_and(|r| r.goal.is_none());
+        if cleared {
+            g.delivery.remove(address);
+            return Ok::<_, &'static str>(());
+        }
+        let entry = g.delivery.entry(address.to_string()).or_default();
+        if received.is_some() {
+            entry.received = received;
+        }
+        if nudged.is_some() {
+            entry.nudged = nudged;
+        }
+        Ok(())
+    })?;
+    changed.map_err(Refusal::internal)
+}
+
+/// The goals record of hc core `core_id`, read under the goals lock and given to `f`; nothing is written or flushed.
+/// The goal keeper's check right before a send: no change lands between this read and `f`'s answer.
+pub fn goals_checked<T>(
+    ctx: &Ctx,
+    core_id: &str,
+    f: impl FnOnce(&crate::goals::Goals) -> T,
+) -> Res<T> {
+    let core_id = canonical_core_id(core_id).map_err(Refusal::internal)?;
+    let dir = ctx.state_root.join("goals");
+    let path = dir.join(format!("{core_id}.json"));
+    goals_lock(ctx, &dir, &core_id, || {
+        read_goals(ctx, &dir, &path, &core_id).map(|(g, _)| f(&g))
+    })
+}
+
 /// The record's lock. Unix: the per-user lock of the core id. Windows: a lock file in the goals folder itself
 /// (`state::lock::admission_in`: a private folder, LockFileEx through `File::try_lock`), so every logon session of
 /// the account that reaches this record takes the same lock; a `Local\` mutex is one logon session's only.

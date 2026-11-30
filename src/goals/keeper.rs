@@ -3,6 +3,40 @@
 //! (a stopped core refuses it and starts nothing, measured), never through `hc server status|start|events`, which
 //! start one. It ends when no goals remain and when its core is gone.
 
+/// The variable that sets the idle time before a nudge, in milliseconds (default `nudge::IDLE_MS`, 5 minutes). `goal`
+/// passes its own value to the keeper it starts.
+pub const IDLE_VAR: &str = "MUX_AGENTS_GOAL_IDLE_MS";
+
+/// `mux-agent goal-keeper <canonical core id>`: the keeper of that core, under its one-keeper lock (`lock_key`). A
+/// keeper that finds the lock held exits 0 at once, asking the core nothing. Its exit code: 0 when it ended (no goals,
+/// another core, or its core gone for the grace), 2 for arguments that are not `goal-keeper <canonical id>`, 1 when
+/// its core's endpoint is unknown or the lock cannot be taken.
+pub fn main(ctx: &crate::ctx::Ctx, args: &[String]) -> u8 {
+    let Some(core) = crate::goals::start::args(args) else {
+        return 2;
+    };
+    let idle = ctx
+        .env
+        .get(IDLE_VAR)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(crate::goals::nudge::IDLE_MS);
+    let Ok(endpoint) = crate::hc::endpoint(ctx) else {
+        return 1;
+    };
+    let key = crate::goals::keeper_spec::lock_key(core);
+    let ran = crate::agents::try_lock(ctx, &key, || {
+        let link = crate::goals::link::Link::new(endpoint);
+        let mut host = crate::goals::host::Real::new(ctx, core, link);
+        Ok(crate::goals::driver::Driver::new(core, idle).run(&mut host))
+    });
+    match ran {
+        // Ended, or another keeper holds the lock.
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
 /// How the keeper may reach its core: the argv of every hc CLI call it makes. None may start a core.
 pub fn starts_a_core(argv: &[&str]) -> bool {
     // Measured (hc 0.1.22): `server start`, `server status` and `events` start a core when none runs; `run` starts

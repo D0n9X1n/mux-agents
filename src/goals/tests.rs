@@ -228,6 +228,11 @@ fn ok(stdout: &str) -> crate::error::Res<crate::spawn::Out> {
     })
 }
 
+// The core answers the keeper's start (`terminal.run`) with a new terminal.
+fn keeper_starts(fakes: &crate::testing::Fakes) {
+    fakes.hc_expect(&["@raw", "terminal.run"], ok(r#"{"address":"t9"}"#));
+}
+
 fn request(positional: &[&str], switches: &[&'static str]) -> crate::cli::Request {
     crate::cli::Request {
         verb: "goal",
@@ -239,21 +244,26 @@ fn request(positional: &[&str], switches: &[&'static str]) -> crate::cli::Reques
     }
 }
 
-// `goal t1 "<text>"`: the caller's core (by its status) gets the goal in its record. Nothing is sent: delivery is
-// the goal keeper's, and the reply says so.
+// `goal t1 "<text>"`: the caller's core (by its hello) gets the goal in its record, and its keeper is started. The
+// verb sends the agent nothing: delivery is the goal keeper's, and the reply says so.
 #[test]
-fn the_goal_verb_records_one_agent_goal_and_sends_nothing() {
+fn the_goal_verb_records_one_agent_goal_and_starts_the_keeper() {
     let (fakes, ctx, root) = goal_world();
     fakes.hc_expect(
         &["@raw", "hello"],
         ok(r#"{"core":{"id":"core-a"},"pid":1}"#),
     );
+    keeper_starts(&fakes);
     let reply = super::verb::goal(&ctx, &request(&["t1", "ship the parser"], &[])).unwrap();
     assert_eq!(reply["coreId"], "core-a");
     assert_eq!(reply["changes"][0]["after"], "ship the parser");
-    assert_eq!(
-        reply["delivery"],
-        "recorded; delivered when the goal keeper runs"
+    assert_eq!(reply["delivery"], "recorded; the goal keeper delivers it");
+    assert!(
+        fakes
+            .raw_requests()
+            .iter()
+            .all(|r| r["method"] != "terminal.send"),
+        "the verb sent the agent something"
     );
     fakes.hc_done().unwrap();
     let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
@@ -263,14 +273,15 @@ fn the_goal_verb_records_one_agent_goal_and_sends_nothing() {
     drop(root);
 }
 
-// `-Clear t1`: the record forgets it; the client's own goal is ended by the keeper.
+// `-Clear t1`: the record forgets it; the client's own goal is ended by the keeper, which the clear starts.
 #[test]
-fn the_goal_verb_clears_the_record_and_sends_nothing() {
+fn the_goal_verb_clears_the_record_and_starts_the_keeper() {
     let (fakes, ctx, root) = goal_world();
     crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
         .unwrap()
         .unwrap();
     fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    keeper_starts(&fakes);
     super::verb::goal(&ctx, &request(&["t1"], &["Clear"])).unwrap();
     fakes.hc_done().unwrap();
     let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
@@ -359,7 +370,7 @@ fn the_length_is_counted_as_claude_counts_it() {
     );
 }
 
-// A session set and a session clear, through the parser: recorded, nothing sent.
+// A session set and a session clear, through the parser: recorded, and the keeper started for each.
 #[test]
 fn a_session_goal_is_set_and_cleared_through_the_verb() {
     let (fakes, ctx, root) = goal_world();
@@ -368,6 +379,7 @@ fn a_session_goal_is_set_and_cleared_through_the_verb() {
         (&[], &["Clear", "Session"]),
     ] {
         fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+        keeper_starts(&fakes);
         super::verb::goal(&ctx, &request(pos, sw)).unwrap();
         if sw == ["Session"] {
             let kept =
@@ -513,9 +525,9 @@ fn a_clear_needs_a_real_address() {
     assert!(g.clear_checked(Some("t1")).is_ok());
 }
 
-// `-Text` says nothing was delivered, and never prints a stored control character.
+// `-Text` says the keeper delivers the change, and never prints a stored control character.
 #[test]
-fn the_text_reply_says_nothing_was_delivered_and_stays_plain() {
+fn the_text_reply_says_the_keeper_delivers_and_stays_plain() {
     let mut reply = serde_json::Map::new();
     reply.insert(
         "changes".into(),
@@ -523,10 +535,7 @@ fn the_text_reply_says_nothing_was_delivered_and_stays_plain() {
     );
     reply.insert("delivery".into(), super::verb::DELIVERY.into());
     let t = super::verb::goal_text(&reply, false);
-    assert!(
-        t.contains("recorded; delivered when the goal keeper runs"),
-        "{t}"
-    );
+    assert!(t.contains("recorded; the goal keeper delivers it"), "{t}");
     let mut empty = serde_json::Map::new();
     empty.insert("changes".into(), json!([]));
     empty.insert("delivery".into(), super::verb::DELIVERY.into());
@@ -871,6 +880,7 @@ fn a_session_clear_leaves_agent_goals_and_only_clear_all_ends_them() {
     let kept = || crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
     for _ in 0..2 {
         fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+        keeper_starts(&fakes);
     }
     super::verb::goal(&ctx, &request(&[], &["Clear", "Session"])).unwrap();
     let after = kept();
@@ -1423,4 +1433,182 @@ fn the_record_keeps_what_each_agent_received_and_was_nudged_for() {
         v["delivery"] = bad.clone();
         assert_eq!(Goals::from_json(&v), None, "{bad}");
     }
+}
+
+// What the keeper gave an agent is written into the record under the goals lock: the change it received, and the
+// idle period it was nudged for. A clear received ends the agent's entry, so a cleared record ends up empty.
+#[test]
+fn the_keeper_records_what_it_gave_under_the_goals_lock() {
+    use crate::goals::keeper_spec::{Received, goal_hash};
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
+        .unwrap()
+        .unwrap();
+    let before = fakes.locks().len();
+    let got = Received {
+        goal: Some(goal_hash("ship it")),
+        turn: 3,
+    };
+    crate::agents::team_state::goals_delivered(&ctx, "core-a", "t1", Some(got.clone()), None)
+        .unwrap();
+    let p = crate::goals::nudge::Period {
+        turn: 3,
+        idle_since_ms: 50,
+    };
+    crate::agents::team_state::goals_delivered(&ctx, "core-a", "t1", None, Some(p)).unwrap();
+    let g = crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
+    assert_eq!(g.delivery["t1"].received, Some(got));
+    assert_eq!(g.delivery["t1"].nudged, Some(p));
+    assert!(
+        fakes.locks()[before..].iter().any(|l| l == "+goals-core-a"),
+        "{:?}",
+        fakes.locks()
+    );
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.clear_checked(Some("t1")))
+        .unwrap()
+        .unwrap();
+    crate::agents::team_state::goals_delivered(
+        &ctx,
+        "core-a",
+        "t1",
+        Some(Received {
+            goal: None,
+            turn: 4,
+        }),
+        None,
+    )
+    .unwrap();
+    let g = crate::agents::team_state::goals_read(&ctx, "core-a").unwrap();
+    assert!(g.is_empty() && g.delivery.is_empty(), "{g:?}");
+}
+
+// The keeper's check right before a send reads the record under the goals lock and writes and flushes nothing.
+#[test]
+fn the_keepers_check_reads_under_the_lock_and_writes_nothing() {
+    let (fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let before = fakes.locks().len();
+    let (got, syncs) = crate::state::fs::record_syncs(|| {
+        crate::agents::team_state::goals_checked(&ctx, "core-a", |g| g.agents.len())
+    });
+    assert_eq!(got.unwrap(), 1);
+    assert!(syncs.is_empty(), "{syncs:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(fakes.locks()[before..].iter().any(|l| l == "+goals-core-a"));
+}
+
+// A change starts the core's keeper over the raw API (`terminal.run`, hidden, unique by name, with the starter's state
+// root); a keeper already running (its name taken) is fine. The reply says the keeper delivers it. A list starts none.
+#[test]
+fn a_change_starts_the_keeper_and_a_list_does_not() {
+    let (fakes, ctx, _w) = goal_world();
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    fakes.hc_expect(&["@raw", "terminal.run"], ok(r#"{"address":"t9"}"#));
+    let reply = super::verb::goal(&ctx, &request(&["t1", "ship it"], &[])).unwrap();
+    assert_eq!(reply["delivery"], "recorded; the goal keeper delivers it");
+    assert_eq!(reply["keeper"], "started");
+    let run = &fakes.raw_requests()[1];
+    assert_eq!(run["method"], "terminal.run");
+    assert_eq!(
+        run["params"]["argv"],
+        json!([ctx.exe.to_string_lossy(), "goal-keeper", "core-a"])
+    );
+    assert_eq!(
+        run["params"]["env"]["MUX_AGENTS_STATE"],
+        ctx.state_root.to_string_lossy().as_ref()
+    );
+    // Already running: hc refuses the name.
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    fakes.hc_expect(
+        &["@raw", "terminal.run"],
+        ok(r#"{"error":{"code":-32000,"data":{"kind":"name_taken"},"message":"taken"}}"#),
+    );
+    let reply = super::verb::goal(&ctx, &request(&["t1"], &["Clear"])).unwrap();
+    assert_eq!(reply["keeper"], "running");
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    super::verb::goal(&ctx, &request(&[], &["List"])).unwrap();
+    assert_eq!(fakes.raw_requests().len(), 5, "a list started a keeper");
+    fakes.hc_done().unwrap();
+}
+
+// A keeper that could not be started leaves the change recorded and says so; the next change tries again.
+#[test]
+fn a_keeper_that_cannot_start_leaves_the_change_recorded() {
+    let (fakes, ctx, _w) = goal_world();
+    fakes.hc_expect(&["@raw", "hello"], ok(r#"{"core":{"id":"core-a"}}"#));
+    fakes.hc_expect(
+        &["@raw", "terminal.run"],
+        Ok(crate::spawn::Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+    );
+    let reply = super::verb::goal(&ctx, &request(&["t1", "ship it"], &[])).unwrap();
+    assert_eq!(reply["keeper"], "not started");
+    assert!(
+        reply["delivery"]
+            .as_str()
+            .unwrap()
+            .contains("could not be started"),
+        "{reply:?}"
+    );
+    assert_eq!(
+        crate::agents::team_state::goals_read(&ctx, "core-a")
+            .unwrap()
+            .agents["t1"]
+            .text,
+        "ship it"
+    );
+}
+
+// The core-targeted entry `open -Goal` uses: a session goal recorded on a named core, with the verb's checks (a person
+// only, the text rules, the cap), and that core's keeper started as `goal -Session` starts it.
+#[test]
+fn a_session_goal_is_recorded_on_a_named_core_and_its_keeper_started() {
+    let (fakes, ctx, _w) = goal_world();
+    fakes.hc_expect(&["@raw", "terminal.run"], ok(r#"{"address":"t9"}"#));
+    let reply = super::verb::record_session_goal(&ctx, "Core-B", "keep the tests green").unwrap();
+    assert_eq!(reply["coreId"], "core-b");
+    assert_eq!(reply["keeper"], "started");
+    assert_eq!(
+        crate::agents::team_state::goals_read(&ctx, "core-b")
+            .unwrap()
+            .session
+            .map(|g| g.text),
+        Some("keep the tests green".into())
+    );
+    assert_eq!(fakes.raw_requests()[0]["params"]["argv"][2], "core-b");
+    for bad in ["", "clear", "two\nlines"] {
+        let why = super::verb::record_session_goal(&ctx, "core-b", bad).unwrap_err();
+        assert_eq!(why.check, "usage", "{bad:?}");
+    }
+    assert_eq!(
+        fakes.raw_requests().len(),
+        1,
+        "a refused goal started a keeper"
+    );
+    fakes.hc_done().unwrap();
+    let (_f, agent, _w2) = person_or_agent(true);
+    let why = super::verb::record_session_goal(&agent, "core-b", "x y").unwrap_err();
+    assert_eq!(why.check, "authority");
+}
+
+// A second keeper of the same core takes no lock and exits 0 at once, asking the core nothing.
+#[test]
+fn a_second_keeper_exits_at_once() {
+    let (fakes, ctx, _w) = goal_world();
+    fakes.lock_timeout(&crate::goals::keeper_spec::lock_key("core-a"));
+    let args: Vec<String> = ["goal-keeper", "core-a"].map(String::from).to_vec();
+    assert_eq!(super::keeper::main(&ctx, &args), 0);
+    assert!(fakes.raw_requests().is_empty() && fakes.hc_calls().is_empty());
+    assert_eq!(
+        super::keeper::main(&ctx, &["goal-keeper".into(), "Core-A".into()]),
+        2,
+        "not a canonical id"
+    );
 }
