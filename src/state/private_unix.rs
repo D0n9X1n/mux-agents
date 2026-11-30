@@ -373,6 +373,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Removes every ACL entry of `path` (`chmod -N`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn chmod_n(path: &Path) {
+        let status = std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod -N");
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn chmod_a(path: &Path, ace: &str) {
         let status = std::process::Command::new("/bin/chmod")

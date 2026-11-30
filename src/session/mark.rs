@@ -629,12 +629,7 @@ mod open_tests {
             let (code, why) = run(&r.0).unwrap();
             assert_eq!(code, 2, "an ACL: {why}");
             assert!(why.contains("not a private file"), "an ACL: {why}");
-            let status = std::process::Command::new("/bin/chmod")
-                .args(["-N"])
-                .arg(&path)
-                .status()
-                .unwrap();
-            assert!(status.success(), "chmod -N");
+            crate::state::private_unix::tests::chmod_n(&path);
         }
         let path_s = path.to_str().unwrap().to_string();
         let mut ran = false;
