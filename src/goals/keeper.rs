@@ -5,14 +5,14 @@
 
 /// How the keeper may reach its core: the argv of every hc CLI call it makes. None may start a core.
 pub fn starts_a_core(argv: &[&str]) -> bool {
-    let _ = argv;
-    todo!("R11: the keeper's no-start rule")
+    // Measured (hc 0.1.22): `server start`, `server status` and `events` start a core when none runs; `run` starts
+    // a terminal in one. Only calls on a terminal of a running core (`send`, `get`, `read`) are safe.
+    !matches!(argv.first(), Some(&("send" | "get" | "read")))
 }
 
 /// Whether the keeper keeps running: goals remain and its core answers (or answered within the grace).
 pub fn keeps_running(goals_left: bool, core_answers: bool, down_ms: u64, grace_ms: u64) -> bool {
-    let _ = (goals_left, core_answers, down_ms, grace_ms);
-    todo!("R11: the keeper's end rule")
+    goals_left && (core_answers || down_ms < grace_ms)
 }
 
 #[cfg(test)]
