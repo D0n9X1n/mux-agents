@@ -15,12 +15,7 @@ pub fn main(ctx: &crate::ctx::Ctx, args: &[String]) -> u8 {
     let Some(core) = crate::goals::start::args(args) else {
         return 2;
     };
-    let idle = ctx
-        .env
-        .get(IDLE_VAR)
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .unwrap_or(crate::goals::nudge::IDLE_MS);
+    let idle = idle_ms(&ctx.env);
     let Ok(endpoint) = crate::hc::endpoint(ctx) else {
         return 1;
     };
@@ -35,6 +30,15 @@ pub fn main(ctx: &crate::ctx::Ctx, args: &[String]) -> u8 {
         Ok(_) => 0,
         Err(_) => 1,
     }
+}
+
+/// The idle time before a nudge: `MUX_AGENTS_GOAL_IDLE_MS` when it is a positive number of milliseconds, else
+/// `nudge::IDLE_MS` (5 minutes).
+pub fn idle_ms(env: &crate::ctx::Env) -> u64 {
+    env.get(IDLE_VAR)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(crate::goals::nudge::IDLE_MS)
 }
 
 /// How the keeper may reach its core: the argv of every hc CLI call it makes. None may start a core.
@@ -220,6 +224,22 @@ fn hello_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The idle time before a nudge is 5 minutes unless MUX_AGENTS_GOAL_IDLE_MS sets it; a value that is not a positive
+    // number of milliseconds keeps the default.
+    #[test]
+    fn the_idle_time_is_five_minutes_unless_set() {
+        use crate::ctx::Env;
+        assert_eq!(idle_ms(&Env::default()), 5 * 60 * 1000);
+        assert_eq!(idle_ms(&Env::from_pairs([(IDLE_VAR, "2000")])), 2000);
+        for bad in ["", "0", "-5", "5m", "1e3"] {
+            assert_eq!(
+                idle_ms(&Env::from_pairs([(IDLE_VAR, bad)])),
+                300_000,
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn nothing_the_keeper_runs_may_start_a_core() {
