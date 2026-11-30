@@ -409,26 +409,35 @@ fn outside_binary(ctx: &Ctx) -> Res<(PathBuf, crate::mux::Kind)> {
     crate::mux::binary(None, cfg!(windows), ctx.env.get("PATH"))
 }
 
-/// The default server's socket outside a pane.
+/// Why `open` outside a pane on Windows needs `-Socket`: the default rmux pipe name is not measured, so none is
+/// guessed.
+pub const NEEDS_SOCKET: &str =
+    "outside a pane on Windows, open needs -Socket: the default rmux pipe name is not measured";
+
+/// The default server outside a pane, as `open` uses it without `-Socket`: `default_socket` on Unix; on Windows
+/// (`windows`) refused with `NEEDS_SOCKET`.
+pub fn default_server(
+    kind: crate::mux::Kind,
+    env: &crate::ctx::Env,
+    uid: u32,
+    windows: bool,
+) -> Result<String, &'static str> {
+    if windows {
+        return Err(NEEDS_SOCKET);
+    }
+    Ok(default_socket(kind, env, uid)
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// The default server's socket outside a pane, for this process's user.
 fn default_for(kind: crate::mux::Kind, ctx: &Ctx) -> Res<String> {
     #[cfg(unix)]
-    {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        Ok(default_socket(kind, &ctx.env, uid)
-            .to_string_lossy()
-            .into_owned())
-    }
-    // shortcut: the Windows rmux default pipe is not measured, so outside a pane Windows needs -Socket.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
     #[cfg(windows)]
-    {
-        let _ = (kind, ctx);
-        refuse(
-            1,
-            "endpoint",
-            "on Windows, open outside a pane needs -Socket",
-        )
-    }
+    let uid = 0;
+    default_server(kind, &ctx.env, uid, cfg!(windows)).or_else(|why| refuse(1, "endpoint", why))
 }
 
 /// `mux-agent open`: only a person. Inside a pane, the pane's own server (a `-Socket` naming another is refused);
@@ -943,6 +952,24 @@ mod tests {
         assert_eq!(
             default_socket(Kind::Tmux, &env(&[("TMUX_TMPDIR", "")]), 0),
             PathBuf::from("/tmp/tmux-0/default")
+        );
+    }
+
+    // Without -Socket outside a pane: the default server on Unix; on Windows a refusal that says why, never a guessed
+    // pipe name.
+    #[test]
+    fn outside_a_pane_windows_needs_a_socket() {
+        use crate::mux::Kind;
+        let env = crate::ctx::Env::default();
+        assert_eq!(
+            default_server(Kind::Tmux, &env, 501, false).as_deref(),
+            Ok("/tmp/tmux-501/default")
+        );
+        assert_eq!(
+            default_server(Kind::Rmux, &env, 0, true),
+            Err(
+                "outside a pane on Windows, open needs -Socket: the default rmux pipe name is not measured"
+            )
         );
     }
 

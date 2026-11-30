@@ -38,7 +38,7 @@
 
 ## 它的多路复用器会话
 
-`open` 只在一个多路复用器服务器上工作。在窗格内，就是该窗格自己的服务器（指向其他服务器的 `-Socket` 会被拒绝）。在窗格外，是平台的多路复用器（macOS 上是 tmux，Windows 上是 rmux），位于 `-Socket`；不带 `-Socket` 时就是你的默认服务器，位于该多路复用器使用的路径。在 Windows 上，窗格外的 `open` 需要 `-Socket`。
+`open` 只在一个多路复用器服务器上工作。在窗格内，就是该窗格自己的服务器（指向其他服务器的 `-Socket` 会被拒绝）。在窗格外，是平台的多路复用器（macOS 上是 tmux，Windows 上是 rmux），位于 `-Socket`；不带 `-Socket` 时就是你的默认服务器，位于该多路复用器使用的路径。在 Windows 上，窗格外不带 `-Socket` 的 `open` 会被拒绝（“outside a pane on Windows, open needs -Socket: the default rmux pipe name is not measured”）：不猜测任何管道名。
 
 - **创建会话。** 一个命令序列在工作区文件夹中以 `HC_SESSION=<core>` 创建 `=<name>`，给它打标记（`@swarm-session <core>`），设置 `destroy-unattached off`，在它的第一个窗口上设置 `remain-on-exit off`，并给第一个窗格它的令牌。该窗格运行 `mux-agent standby`，它只是等待，并在 20 s 内自行结束。然后从服务器和会话中清除每个 `HC_*`（会话随后设置它的核心），为该窗格写入面板的规格，再由带守卫的刷新把 standby 换成 `mark … board <name>`。只有窗格仍显示 standby 的启动字符串和它的令牌时才会执行，之后面板启动字符串的守卫必须正好读出 `1`。在这段时间里有人输入过或替换过的窗格从不被覆盖：`open` 会拒绝。
 - **到达会话。** 从外部，`open` 变成附加的客户端（`attach-session -t =<name>`；在 Windows 上它运行客户端并等待）。在窗格内，客户端切换过去（`switch-client -t =<name>`）。
