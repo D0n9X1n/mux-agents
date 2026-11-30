@@ -342,7 +342,7 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
 }
 
 // Spec B decision 1: `open`'s multiplexer side. The session is made and marked in one sequence with its core; then
-// every HC_* is scrubbed from the global environment (a server copies the starting client's, M0 #8) and from the
+// every HC_* is scrubbed from the global environment (a server copies the starting client's) and from the
 // session's, except the session's own HC_SESSION. A window opened in it afterwards sees only that core.
 #[cfg(unix)]
 #[test]

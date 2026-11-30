@@ -1,6 +1,6 @@
 //! The multiplexer side of `open` (spec B decision 1, the plan's R1): the session `=<name>` made in one command
 //! sequence with its core and its mark, and every `HC_*` scrubbed from the server's global environment and the
-//! session's after it (a server takes the environment of the client that started it, M0 #8). Argument lists only;
+//! session's after it (a server takes the environment of the client that started it). Argument lists only;
 //! the caller runs them.
 
 /// `new-session` of `name` for the session's core, marked `@swarm-session`, kept when unattached, panes not kept
