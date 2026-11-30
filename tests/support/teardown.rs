@@ -658,13 +658,13 @@ impl CoreLink for HcCore {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut child = super::spawned::Spawned::start(&mut c).map_err(|e| e.to_string())?;
+        let mut child = super::bounded::Spawned::start(&mut c).map_err(|e| e.to_string())?;
         let end = Instant::now() + CALL;
         loop {
             child = match child.try_wait() {
-                Ok(super::spawned::Waited::Exited(s)) if s.success() => return Ok(()),
-                Ok(super::spawned::Waited::Exited(s)) => return Err(format!("hc server stop: {s}")),
-                Ok(super::spawned::Waited::Running(c)) => c,
+                Ok(super::bounded::Waited::Exited(s)) if s.success() => return Ok(()),
+                Ok(super::bounded::Waited::Exited(s)) => return Err(format!("hc server stop: {s}")),
+                Ok(super::bounded::Waited::Running(c)) => c,
                 Err((c, e)) => {
                     let _ = c.end();
                     return Err(e.to_string());

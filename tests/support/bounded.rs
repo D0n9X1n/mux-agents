@@ -5,10 +5,14 @@
 #![allow(dead_code)] // each crate that includes it uses part of it
 use std::fs::File;
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
+
+#[path = "spawned.rs"]
+pub mod spawned;
+pub use spawned::{Spawned, Waited};
 
 /// The bound of one multiplexer, core or client call (the harness's own reply wait).
 pub const LIMIT: Duration = Duration::from_secs(60);
@@ -29,9 +33,9 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// `command.spawn()` under `SPAWNING`, so no start lands inside another's pipe window. The lock is held for the start
 /// itself, never while the child runs.
-pub fn start(command: &mut Command) -> io::Result<Child> {
+pub fn start(command: &mut Command) -> io::Result<Spawned> {
     let _alone = spawning();
-    command.spawn()
+    Spawned::start(command)
 }
 
 /// The lock `start` holds. A start that does not go through `start` holds it itself: `PrivateCore::installed` holds it
@@ -54,16 +58,18 @@ pub fn output(command: &mut Command, limit: Duration) -> io::Result<Output> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;
-    let mut out = Drain::start(child.stdout.take().map(file_of));
-    let mut err = Drain::start(child.stderr.take().map(file_of));
+    let mut out = Drain::start(child.stdout().map(file_of));
+    let mut err = Drain::start(child.stderr().map(file_of));
     let end = Instant::now() + limit;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < end => std::thread::sleep(TICK),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+        child = match child.try_wait() {
+            Ok(Waited::Exited(status)) => break status,
+            Ok(Waited::Running(c)) if Instant::now() < end => {
+                std::thread::sleep(TICK);
+                c
+            }
+            Ok(Waited::Running(c)) => {
+                let _ = c.end();
                 out.release();
                 err.release();
                 return Err(io::Error::new(
@@ -71,14 +77,13 @@ pub fn output(command: &mut Command, limit: Duration) -> io::Result<Output> {
                     format!("{what} ran past {limit:?}"),
                 ));
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+            Err((c, e)) => {
+                let _ = c.end();
                 out.release();
                 err.release();
                 return Err(e);
             }
-        }
+        };
     };
     let grace = Instant::now() + GRACE;
     let stdout = out.finish(grace);
@@ -242,28 +247,48 @@ fn cancel(pipe: Option<&File>, reader: &std::thread::JoinHandle<()>) {
 }
 
 /// A child a test keeps, with a watchdog that kills and reaps it at its bound. Dropping it neither kills nor waits
-/// (a detached child outlives its handle); the watchdog still bounds it while this process runs.
+/// (a detached child outlives its handle); the watchdog still bounds it while this process runs. Once reaped (by a
+/// wait or by the watchdog) the child is gone from it, so nothing can be sent to its pid again.
 pub struct Watched {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Slot>>,
     id: u32,
 }
+
+struct Slot {
+    child: Option<Spawned>,
+    status: Option<ExitStatus>,
+    #[cfg(windows)]
+    handle: std::os::windows::io::RawHandle,
+}
+
+// SAFETY (Windows): the raw handle is only read while the `Spawned` that owns it is alive in the slot or this test
+// process still holds the `Watched`; it is a plain value otherwise.
+#[cfg(windows)]
+unsafe impl Send for Slot {}
 
 /// `command.spawn()`, its stdio as the caller set it, with a watchdog that kills the child at `limit`.
 pub fn spawn(command: &mut Command, limit: Duration) -> io::Result<Watched> {
     let child = start(command)?;
     let id = child.id();
-    let child = Arc::new(Mutex::new(child));
+    let slot = Slot {
+        #[cfg(windows)]
+        handle: child.handle(),
+        child: Some(child),
+        status: None,
+    };
+    let child = Arc::new(Mutex::new(slot));
     let dog = child.clone();
     let end = Instant::now() + limit;
     std::thread::spawn(move || {
         loop {
             {
-                let mut c = guard(&dog);
-                match c.try_wait() {
+                let mut slot = guard(&dog);
+                match slot.poll() {
                     Ok(None) if Instant::now() < end => {}
                     Ok(None) => {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        if let Some(c) = slot.child.take() {
+                            slot.status = c.end().ok();
+                        }
                         return;
                     }
                     _ => return,
@@ -275,7 +300,31 @@ pub fn spawn(command: &mut Command, limit: Duration) -> io::Result<Watched> {
     Ok(Watched { child, id })
 }
 
-fn guard(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+impl Slot {
+    // The exit once reaped (kept, so a later look sees it again); None while the child runs.
+    fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.take() else {
+            return self.status.ok_or_else(|| io::Error::other("the child was ended and its exit not read"))
+                .map(Some);
+        };
+        match child.try_wait() {
+            Ok(Waited::Exited(s)) => {
+                self.status = Some(s);
+                Ok(Some(s))
+            }
+            Ok(Waited::Running(c)) => {
+                self.child = Some(c);
+                Ok(None)
+            }
+            Err((c, e)) => {
+                self.child = Some(c);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn guard(child: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
     child
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -286,17 +335,20 @@ impl Watched {
         self.id
     }
     /// o3 call 34 N4: the child's process handle, the lock released before it returns, so a diagnostic run on it
-    /// never holds the watchdog off. Valid while this `Watched` lives (the `Child` owning it drops only with it).
+    /// never holds the watchdog off. Valid while this `Watched` lives and the child is not reaped.
     #[cfg(windows)]
     pub fn handle(&self) -> std::os::windows::io::RawHandle {
-        use std::os::windows::io::AsRawHandle;
-        guard(&self.child).as_raw_handle()
+        guard(&self.child).handle
     }
+    /// Kills the child while it is unreaped; a child already reaped is not signalled (its pid may be another's).
     pub fn kill(&mut self) -> io::Result<()> {
-        guard(&self.child).kill()
+        match guard(&self.child).child.as_mut() {
+            Some(c) => c.kill(),
+            None => Ok(()),
+        }
     }
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        guard(&self.child).try_wait()
+        guard(&self.child).poll()
     }
     /// Polls without holding the child, so the watchdog can still kill it: bounded by the watchdog.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {

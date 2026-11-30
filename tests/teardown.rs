@@ -1,8 +1,6 @@
 //! The teardown authority's own tests: its maker, `Spawned`, and every rule of a release, with fakes.
 #[path = "support/bounded.rs"]
 mod bounded;
-#[path = "support/spawned.rs"]
-mod spawned;
 #[path = "support/teardown.rs"]
 mod teardown;
 
@@ -582,7 +580,7 @@ fn a_real_watch_that_saw_the_exit_refuses_the_signal() {
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
-    let mut child = spawned::Spawned::start(&mut command).unwrap();
+    let mut child = bounded::Spawned::start(&mut command).unwrap();
     let watch = teardown::HostOs
         .watch(child.id(), true)
         .expect("a handle on a running child");
