@@ -1102,6 +1102,33 @@ mod tests {
         w
     }
 
+    // The state root reaches the multiplexer only as its `-e MUX_AGENTS_STATE` value, never in a launch: a root with
+    // characters no launch may hold (a `~` short name, parentheses, a space, non-ASCII; on Windows the canonical
+    // `\\?\` prefix) opens, and neither the swap nor its check names it.
+    #[test]
+    fn a_state_root_outside_the_launch_allowlist_opens_and_stays_out_of_the_launch() {
+        let w = world_rooted("RUNNER~1 (x) \u{e9}");
+        #[cfg(windows)]
+        assert!(
+            w.ctx.state_root.to_str().unwrap().starts_with(r"\\?\"),
+            "{:?}",
+            w.ctx.state_root
+        );
+        let host = Fake::default();
+        made(&host);
+        let r = open_with(&w.ctx, &host, None, &w.at("x/app"), false, EXE).unwrap();
+        assert!(r.created);
+        let root = w.ctx.state_root.to_str().unwrap();
+        let calls = host.calls.borrow();
+        let launched: Vec<&String> = calls
+            .iter()
+            .map(|(c, _)| c)
+            .filter(|c| c.starts_with("if-shell") || c.starts_with("display-message -p -t %7"))
+            .collect();
+        assert!(!launched.is_empty(), "{calls:?}");
+        assert!(launched.iter().all(|c| !c.contains(root)), "{launched:?}");
+    }
+
     // A state root with '#' (a tmux format in its `-e` value) refuses before any core starts.
     #[test]
     fn a_state_root_with_a_hash_refuses_before_any_core_starts() {
