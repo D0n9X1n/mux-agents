@@ -158,57 +158,99 @@ mod tests {
     use std::io::{BufRead, Write};
 
     // A fake core on a private socket: it answers each request by method, and on subscribe sends a snapshot then
-    // the given notification lines.
+    // the given notification lines and keeps that connection open, as a real core does. Each accepted connection is
+    // served on its own thread, so a held subscription never delays another call. The handle answers the methods
+    // seen, once the client sends `done` or at the 10 s bound.
     fn fake(notes: Vec<Value>) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
         let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("c.sock");
         let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        l.set_nonblocking(false).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<String>();
+        let acceptor = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                for s in l.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(s) = s else { continue };
+                    let (tx, stop, notes) = (tx.clone(), stop.clone(), notes.clone());
+                    std::thread::spawn(move || serve(s, &tx, &stop, &notes));
+                }
+            })
+        };
+        let wake = path.clone();
         let t = std::thread::spawn(move || {
             let mut methods = Vec::new();
             let end = Instant::now() + Duration::from_secs(10);
-            l.set_nonblocking(true).unwrap();
-            // Ends once the client sends `done` (a request of that method), or at the bound.
-            while Instant::now() < end && !methods.iter().any(|m: &String| m == "done") {
-                let Ok((s, _)) = l.accept() else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                s.set_nonblocking(false).unwrap();
-                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let v: Value = serde_json::from_str(&line).unwrap();
-                let method = v["method"].as_str().unwrap().to_string();
-                methods.push(method.clone());
-                let mut s = s;
-                let reply = match method.as_str() {
-                    "hello" => json!({"core": {"id": "core-a"}}),
-                    "terminal.list" => json!({"terminals": [{"address": "t1"}]}),
-                    "terminal.send" => json!({"turn": 4}),
-                    "events.subscribe" => json!({"seq": 1, "terminals": [{"address": "t9"}]}),
-                    _ => json!({}),
-                };
-                writeln!(
-                    s,
-                    "{}",
-                    json!({"jsonrpc": "2.0", "id": v["id"], "result": reply})
-                )
-                .unwrap();
-                if method == "events.subscribe" {
-                    for n in &notes {
-                        writeln!(s, "{n}").unwrap();
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(m) => {
+                        let done = m == "done";
+                        methods.push(m);
+                        if done {
+                            break;
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(300));
+                    Err(_) => break,
                 }
             }
+            stop.store(true, Ordering::SeqCst);
+            // One connect wakes the acceptor so it sees `stop`.
+            let _ = std::os::unix::net::UnixStream::connect(&wake);
+            let _ = acceptor.join();
             let _ = std::fs::remove_dir_all(&dir);
             methods
         });
         (path, t)
+    }
+
+    // One connection of the fake core: its request answered; a subscription then held open until the fake stops (at
+    // most 10 s).
+    fn serve(
+        s: std::os::unix::net::UnixStream,
+        tx: &std::sync::mpsc::Sender<String>,
+        stop: &std::sync::atomic::AtomicBool,
+        notes: &[Value],
+    ) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        let method = v["method"].as_str().unwrap_or_default().to_string();
+        let reply = match method.as_str() {
+            "hello" => json!({"core": {"id": "core-a"}}),
+            "terminal.list" => json!({"terminals": [{"address": "t1"}]}),
+            "terminal.send" => json!({"turn": 4}),
+            "events.subscribe" => json!({"seq": 1, "terminals": [{"address": "t9"}]}),
+            _ => json!({}),
+        };
+        let mut s = s;
+        let _ = writeln!(
+            s,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": v["id"], "result": reply})
+        );
+        if method == "events.subscribe" {
+            for n in notes {
+                let _ = writeln!(s, "{n}");
+            }
+        }
+        let held = method == "events.subscribe";
+        let _ = tx.send(method);
+        let end = Instant::now() + Duration::from_secs(10);
+        while held && !stop.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn event(seq: u64, kind: &str) -> Value {
