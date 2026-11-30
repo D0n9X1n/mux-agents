@@ -317,6 +317,16 @@ pub static VERBS: &[VerbDef] = &[
         handler: crate::agents::kept::kept,
         text: json::lines,
     },
+    VerbDef {
+        name: "open",
+        values: &["Cwd", "Socket"],
+        switches: &["List"],
+        min: 0,
+        max: 1,
+        usage: crate::session::verb::USAGE,
+        handler: crate::session::verb::open,
+        text: crate::session::verb::open_text,
+    },
 ];
 
 /// This binary's version. `run` answers it before any provider is built, so it reads no multiplexer, state root or
@@ -903,7 +913,8 @@ mod tests {
                 "watch",
                 "board",
                 "version",
-                "kept"
+                "kept",
+                "open"
             ]
         );
         for name in names {
@@ -945,6 +956,7 @@ mod tests {
             ("version", 0, 0),
             ("kept", 0, 0),
             ("goal", 0, 2),
+            ("open", 0, 1),
         ];
         assert_eq!(bounds.len(), VERBS.len());
         let pos = ["p1", "p2", "p3"];
@@ -1063,6 +1075,7 @@ mod tests {
             "board" => vec!["board"],
             "version" => vec!["version"],
             "kept" => vec!["kept"],
+            "open" => vec!["open", "-List"],
             other => panic!("no valid call for {other}"),
         }
     }
@@ -1189,6 +1202,49 @@ mod tests {
         );
         assert!(w.fakes.mux_calls().is_empty());
         assert!(w.fakes.hc_calls().is_empty());
+    }
+
+    // `open`: its forms (a name, or `-List` with nothing but `-Socket`), and only a person runs it: an agent is refused
+    // inside a pane (as `up` refuses one) and outside (a client above the caller), before any multiplexer call.
+    #[test]
+    fn open_takes_its_forms_and_only_a_person() {
+        for bad in [
+            &["open", "a", "b"][..],
+            &["open", "-List", "eng"],
+            &["open", "-List", "-Cwd", "/x"],
+            &["open", "-Bogus"],
+            &["open", "-Cwd"],
+        ] {
+            let w = World::human("");
+            let (code, out) = call(&w, bad);
+            assert_eq!(code, 2, "{bad:?}: {out}");
+            assert!(out.contains(r#""check":"usage""#), "{bad:?}: {out}");
+            assert!(w.fakes.mux_calls().is_empty(), "{bad:?}");
+        }
+        let w = World::agent("");
+        w.fakes.clear_log();
+        let (code, out) = call(&w, &["open", "-List"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains(r#""check":"tagged""#), "{out}");
+        // Outside any pane: the agent is the client above the caller.
+        let mut w = World::agent("");
+        w.ctx.env = crate::ctx::Env::default();
+        w.fakes.clear_log();
+        let (code, out) = call(&w, &["open", "-List"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains(r#""check":"tagged""#), "{out}");
+        assert!(w.fakes.mux_calls().is_empty());
+        // A person outside a pane gets past the check, to the multiplexer (none on this test's PATH).
+        let mut w = World::human("");
+        w.ctx.env = crate::ctx::Env::default();
+        let (code, out) = call(&w, &["open", "-List"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains(r#""check":"endpoint""#), "{out}");
+        // A pane of one server cannot open a session on another.
+        let w = World::human("");
+        let (code, out) = call(&w, &["open", "-Socket", "/elsewhere/s"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("another server"), "{out}");
     }
 
     // `goal`: a repeated switch is a usage refusal, never a second reading of the first; a text that starts with `-`

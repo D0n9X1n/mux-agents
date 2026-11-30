@@ -281,6 +281,351 @@ pub fn list_with(ctx: &Ctx, host: &dyn Host) -> Res<Vec<serde_json::Value>> {
     Ok(rows)
 }
 
+pub const USAGE: &str = "usage: mux-agent open [<name>] [-Cwd <folder>] [-Socket <path>] [-Text] | open -List [-Socket <path>] [-Text]";
+
+/// How long one multiplexer call, and one hc call, may take; an hc start keeps a longer budget.
+const CALL: std::time::Duration = std::time::Duration::from_secs(15);
+const START: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The real host: one multiplexer server through its own binary (`-u -S <socket>`), hc through the session's own
+/// environment only.
+struct Real<'a> {
+    ctx: &'a Ctx,
+    bin: PathBuf,
+    socket: String,
+}
+
+/// The process environment without any `HC_*`.
+fn no_hc() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(k, _)| !hcenv::is_hc(k))
+        .collect()
+}
+
+impl Host for Real<'_> {
+    fn mux(&self, args: &[OsString], start: bool) -> Option<(i32, Vec<u8>)> {
+        let mut argv: Vec<&str> = vec!["-u", "-S", &self.socket];
+        if !start {
+            argv.push("-N");
+        }
+        for a in args {
+            argv.push(a.to_str()?);
+        }
+        crate::spawn::captured(&self.bin, &argv, CALL)
+            .ok()
+            .map(|o| (o.code, o.stdout.into_bytes()))
+    }
+
+    fn server_up(&self) -> bool {
+        matches!(
+            self.mux(&["display-message".into(), "-p".into(), "1".into()], false),
+            Some((0, _))
+        )
+    }
+
+    fn socket(&self) -> String {
+        self.socket.clone()
+    }
+
+    fn start_core(&self, core: &str) -> Option<String> {
+        let hc = crate::hc::locate(self.ctx).ok()?;
+        let session = Session {
+            core: Some(core.to_string()),
+            ..Session::default()
+        };
+        let env = hcenv::env_for(&session, std::env::vars_os());
+        // One bounded start; whether it found the core running or started it, the status read after it decides.
+        let _ = crate::spawn::captured_start(&hc, &["server", "start"], START, &env);
+        crate::spawn::captured_env(&hc, &["server", "status", "--json"], CALL, &env)
+            .ok()
+            .filter(|o| o.code == 0)
+            .map(|o| o.stdout)
+    }
+
+    fn core_free(&self, core: &str) -> bool {
+        let env = crate::ctx::Env::from_os(no_hc());
+        let socket = crate::goals::keeper::socket_path(&env, Some(core));
+        let set = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let state = set("XDG_STATE_HOME").or_else(|| set("HOME").map(|h| h.join(".local/state")));
+        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        !socket.as_deref().is_some_and(there)
+            && !state.is_some_and(|s| there(&s.join("herdr-core").join(core)))
+    }
+
+    fn write_spec(&self, spec: &Spec) -> Res<PathBuf> {
+        let root = &self.ctx.state_root;
+        let Some(path) = crate::session::quote::spec_path(root, &spec.nonce) else {
+            return refuse(1, "session", "the pane token is not one");
+        };
+        let specs = root.join("specs");
+        #[cfg(unix)]
+        crate::state::private_unix::private_dirs(root, &[&specs])?;
+        #[cfg(windows)]
+        crate::state::private_windows::private_dirs(&[&specs])?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        use std::io::Write;
+        options
+            .open(&path)
+            .and_then(|mut f| f.write_all(spec.to_json().to_string().as_bytes()))?;
+        Ok(path)
+    }
+
+    fn nonce(&self) -> Res<String> {
+        Ok(crate::session::quote::nonce()?)
+    }
+
+    fn windows(&self) -> bool {
+        cfg!(windows)
+    }
+}
+
+/// `folder` as a canonical absolute path (Windows: without the `\\?\` canonicalize adds), or refused when it is not
+/// there.
+fn canonical(folder: &Path) -> Res<PathBuf> {
+    let Ok(real) = std::fs::canonicalize(folder) else {
+        return refuse(2, "usage", "the folder does not exist");
+    };
+    #[cfg(windows)]
+    if let Some(plain) = real.to_str().and_then(|r| r.strip_prefix(r"\\?\"))
+        && !plain.starts_with(r"UNC\")
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(real)
+}
+
+/// The multiplexer binary outside any pane: the platform's (tmux on macOS and Linux, rmux on Windows) on PATH. A
+/// live-test build takes `MUX_AGENTS_OPEN_MUX`, so tmux 3.2a and rmux are tested outside a pane too.
+fn outside_binary(ctx: &Ctx) -> Res<(PathBuf, crate::mux::Kind)> {
+    #[cfg(feature = "live")]
+    if let Some(bin) = ctx.env.get("MUX_AGENTS_OPEN_MUX").filter(|b| !b.is_empty())
+        && let Some(kind) = crate::mux::image_kind(bin, crate::state::root::HOST)
+    {
+        return Ok((PathBuf::from(bin), kind));
+    }
+    crate::mux::binary(None, cfg!(windows), ctx.env.get("PATH"))
+}
+
+/// The default server's socket outside a pane.
+fn default_for(kind: crate::mux::Kind, ctx: &Ctx) -> Res<String> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        Ok(default_socket(kind, &ctx.env, uid)
+            .to_string_lossy()
+            .into_owned())
+    }
+    // shortcut: the Windows rmux default pipe is not measured, so outside a pane Windows needs -Socket.
+    #[cfg(windows)]
+    {
+        let _ = (kind, ctx);
+        refuse(
+            1,
+            "endpoint",
+            "on Windows, open outside a pane needs -Socket",
+        )
+    }
+}
+
+/// `mux-agent open`: only a person. Inside a pane, the pane's own server (a `-Socket` naming another is refused);
+/// outside, the platform multiplexer's server at `-Socket`, else its default server.
+pub fn open(
+    ctx: &Ctx,
+    request: &crate::cli::Request,
+) -> Res<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::{Map, Value};
+    let list = request.switch("List");
+    if list && (!request.positional.is_empty() || request.value("Cwd").is_some()) {
+        return refuse(2, "usage", USAGE);
+    }
+    let pane = ctx.env.get("TMUX_PANE").is_some_and(crate::agents::pane_id);
+    let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST).filter(|_| pane);
+    let (bin, kind, socket, inside) = match endpoint {
+        Some(e) => {
+            crate::agents::up::person_as(ctx, "open a session")?;
+            if let Some(given) = request.value("Socket")
+                && !same_socket(given, &e.socket)
+            {
+                return refuse(2, "usage", "-Socket names another server than this pane's");
+            }
+            let image = ctx.os.row(e.server_pid).and_then(|r| r.path);
+            let rmux = ctx.env.get("RMUX").is_some_and(|v| !v.is_empty());
+            let (bin, kind) = crate::mux::binary(image.as_deref(), rmux, ctx.env.get("PATH"))?;
+            (bin, kind, e.socket, true)
+        }
+        None => {
+            outside_person(ctx)?;
+            let (bin, kind) = outside_binary(ctx)?;
+            let socket = match request.value("Socket") {
+                Some(s) => canonical_socket(s),
+                None => canonical_socket(&default_for(kind, ctx)?),
+            };
+            (bin, kind, socket, false)
+        }
+    };
+    let version = crate::spawn::captured(&bin, &["-V"], std::time::Duration::from_secs(5)).ok();
+    crate::mux::gate(kind, version.as_ref())?;
+    let host = Real {
+        ctx,
+        bin: bin.clone(),
+        socket: socket.clone(),
+    };
+    let mut reply = Map::new();
+    if list {
+        reply.insert("workspaces".into(), Value::Array(list_with(ctx, &host)?));
+        return Ok(reply);
+    }
+    let cwd = request
+        .value("Cwd")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.cwd.clone());
+    let folder = canonical(&cwd)?;
+    let exe = crate::agents::spawn::utf8(&ctx.exe)?;
+    let name = request.positional.first().map(String::as_str);
+    let done = open_with(ctx, &host, name, &folder, inside, exe)?;
+    reply.insert("name".into(), done.name.clone().into());
+    reply.insert(
+        "folder".into(),
+        done.folder
+            .as_ref()
+            .map(|f| f.to_string_lossy().into_owned())
+            .into(),
+    );
+    reply.insert("core".into(), done.core.clone().into());
+    reply.insert("created".into(), done.created.into());
+    if let Some(notice) = &done.notice {
+        reply.insert("notice".into(), notice.clone().into());
+    }
+    match done.opened {
+        Opened::Switched => {
+            reply.insert("opened".into(), "switched".into());
+            Ok(reply)
+        }
+        Opened::Attach(args) => {
+            if let Some(notice) = &done.notice {
+                eprintln!("mux-agent: {notice}");
+            }
+            let mut argv = vec!["-u".to_string(), "-S".to_string(), socket];
+            argv.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
+            attach(&bin, &argv, reply)
+        }
+    }
+}
+
+/// Unix: becomes the attaching client (exec), so nothing is printed after; returns only when it did not start.
+#[cfg(unix)]
+fn attach(
+    bin: &Path,
+    argv: &[String],
+    _reply: serde_json::Map<String, serde_json::Value>,
+) -> Res<serde_json::Map<String, serde_json::Value>> {
+    let _ = crate::spawn::replace_env(bin, argv, &no_hc());
+    refuse(1, "session", "the attach did not start")
+}
+
+/// Windows has no exec: the client runs on this console until it detaches; then the reply.
+#[cfg(windows)]
+fn attach(
+    bin: &Path,
+    argv: &[String],
+    mut reply: serde_json::Map<String, serde_json::Value>,
+) -> Res<serde_json::Map<String, serde_json::Value>> {
+    match crate::spawn::attached_exact(bin, argv, &no_hc()) {
+        Ok(code) => {
+            reply.insert("opened".into(), "attached".into());
+            reply.insert("attachExit".into(), code.into());
+            Ok(reply)
+        }
+        Err(_) => refuse(1, "session", "the attach did not start"),
+    }
+}
+
+/// `open`'s `-Text`: the list as `workspace::text`, or what was opened and the notice.
+pub fn open_text(reply: &serde_json::Map<String, serde_json::Value>, _color: bool) -> String {
+    if let Some(rows) = reply.get("workspaces").and_then(|r| r.as_array()) {
+        return workspace::text(rows);
+    }
+    let mut out = format!(
+        "{} {}",
+        reply["opened"].as_str().unwrap_or(""),
+        reply["name"].as_str().unwrap_or("")
+    );
+    if let Some(notice) = reply.get("notice").and_then(|n| n.as_str()) {
+        out.push('\n');
+        out.push_str(notice);
+    }
+    out
+}
+
+/// `socket` with its longest existing folder resolved and the rest kept: the socket path a server reports to its
+/// panes (rmux resolves its `-S` path; tmux keeps it as given, so a resolved one is what both then agree on). A relative
+/// path, or one with no existing folder, is kept as it is.
+pub fn canonical_socket(socket: &str) -> String {
+    let path = Path::new(socket);
+    // A Windows endpoint is a `\\.\pipe\` name, never a file path: kept as given.
+    if cfg!(windows) || !path.is_absolute() {
+        return socket.to_string();
+    }
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        if let Some(name) = at.file_name() {
+            rest.push(name);
+        }
+        if let Ok(real) = std::fs::canonicalize(parent) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out.to_string_lossy().into_owned();
+        }
+        at = parent;
+    }
+    socket.to_string()
+}
+
+/// The platform multiplexer's default server socket, as that multiplexer finds it (measured on tmux 3.8, tmux 3.2a
+/// and rmux 0.10): tmux `$TMUX_TMPDIR/tmux-<uid>/default`, rmux `$RMUX_TMPDIR` (else `$TMUX_TMPDIR`)
+/// `/rmux-<uid>/default`; `/tmp` when the variable is unset or empty. tmux never reads `RMUX_TMPDIR`.
+pub fn default_socket(kind: crate::mux::Kind, env: &crate::ctx::Env, uid: u32) -> PathBuf {
+    use crate::mux::Kind;
+    let set = |k: &str| env.get(k).filter(|v| !v.is_empty());
+    let dir = match kind {
+        Kind::Tmux => set("TMUX_TMPDIR"),
+        Kind::Rmux => set("RMUX_TMPDIR").or_else(|| set("TMUX_TMPDIR")),
+    };
+    PathBuf::from(dir.unwrap_or("/tmp"))
+        .join(format!("{}-{uid}", kind.name()))
+        .join("default")
+}
+
+/// The caller outside any pane is a person only when no process above it, up to the first one that cannot be read, is
+/// an agent's client: refused 2 `tagged` when one is, and 1 `caller` when the caller's own row cannot be read.
+pub fn outside_person(ctx: &Ctx) -> Res<()> {
+    let Some(mut row) = ctx.os.row(ctx.pid).filter(|r| r.start.is_some()) else {
+        return refuse(1, "caller", "the caller's process cannot be read");
+    };
+    for _ in 0..64 {
+        if ctx.os.client_of(&row).is_some() {
+            return refuse(2, "tagged", "an agent cannot open a session");
+        }
+        // Only a parent no younger than its child is the child's parent: a reused pid is not.
+        match ctx
+            .os
+            .row(row.ppid)
+            .filter(|p| p.pid != row.pid && p.start.is_some() && p.start <= row.start)
+        {
+            Some(parent) => row = parent,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +906,78 @@ mod tests {
         let why = open(&w, &changed, None, "/x/app", false).unwrap_err();
         assert!(why.message.contains("another core"), "{why:?}");
         assert!(changed.calls.borrow().is_empty());
+    }
+
+    // Outside a pane, `open` without -Socket reaches the platform multiplexer's default server, at the path that server
+    // uses (measured): tmux `$TMUX_TMPDIR/tmux-<uid>/default`, rmux `$RMUX_TMPDIR` (else `$TMUX_TMPDIR`)
+    // `/rmux-<uid>/default`, `/tmp` when unset or empty.
+    #[test]
+    fn the_default_server_is_the_one_the_multiplexer_uses() {
+        use crate::mux::Kind;
+        let env = |pairs: &[(&str, &str)]| crate::ctx::Env::from_pairs(pairs.iter().copied());
+        assert_eq!(
+            default_socket(Kind::Tmux, &env(&[]), 501),
+            PathBuf::from("/tmp/tmux-501/default")
+        );
+        assert_eq!(
+            default_socket(
+                Kind::Tmux,
+                &env(&[("TMUX_TMPDIR", "/t"), ("RMUX_TMPDIR", "/r")]),
+                501
+            ),
+            PathBuf::from("/t/tmux-501/default"),
+            "tmux ignores RMUX_TMPDIR"
+        );
+        assert_eq!(
+            default_socket(
+                Kind::Rmux,
+                &env(&[("TMUX_TMPDIR", "/t"), ("RMUX_TMPDIR", "/r")]),
+                501
+            ),
+            PathBuf::from("/r/rmux-501/default")
+        );
+        assert_eq!(
+            default_socket(Kind::Rmux, &env(&[("TMUX_TMPDIR", "/t")]), 501),
+            PathBuf::from("/t/rmux-501/default")
+        );
+        assert_eq!(
+            default_socket(Kind::Tmux, &env(&[("TMUX_TMPDIR", "")]), 0),
+            PathBuf::from("/tmp/tmux-0/default")
+        );
+    }
+
+    // Outside a pane, a caller below an agent's client is that agent: refused. A caller with none above it is a person.
+    // A caller whose own row cannot be read is refused: nothing is assumed.
+    #[test]
+    fn outside_a_pane_only_a_person_opens() {
+        let fakes = crate::testing::Fakes::default();
+        let ctx = fakes.ctx();
+        fakes.process(crate::testing::row(1, 0, 1));
+        fakes.process(crate::testing::row(150, 1, 10));
+        fakes.process(crate::testing::row(170, 150, 20));
+        fakes.process(crate::testing::row(4242, 170, 30));
+        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Ok(()));
+        fakes.client(150, crate::parse::Client::Claude);
+        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("tagged"));
+        fakes.forget(4242);
+        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("caller"));
+    }
+
+    // The socket passed outside a pane is canonical: its longest existing folder resolved, the rest kept. tmux reports a
+    // `-S` path as given and rmux resolves it (measured), so both then match what `mark` reads in the pane.
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_outside_a_pane_is_made_canonical() {
+        let d = crate::testing::TempDir::new();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("lnk")).unwrap();
+        let given = d.path().join("lnk/tmux-501/default");
+        assert_eq!(
+            canonical_socket(given.to_str().unwrap()),
+            real.join("tmux-501/default").to_string_lossy()
+        );
+        assert_eq!(canonical_socket("relative/s"), "relative/s");
     }
 
     // -List: every registered workspace with its folder and state, from the lookup alone; nothing is made or started.
