@@ -383,10 +383,32 @@ fn every_captured_call_starts_in_its_own_process_group_on_windows() {
     }
 }
 
-// The lines of `text` without their `//` comments (doc comments included) and trailing blanks.
+// The lines of `text` without their comments and trailing blanks, one per line of `text`: a `//` comment (doc comments
+// included) to the end of its line, and a `/* ... */` comment (nested ones too) wherever it starts and ends, so a block
+// comment over several lines leaves those lines blank.
 fn rust_code_lines(text: &str) -> Vec<String> {
+    let mut depth = 0usize;
     text.lines()
-        .map(|l| l.split("//").next().unwrap_or("").trim_end().to_string())
+        .map(|l| {
+            let mut code = String::new();
+            let mut chars = l.chars().peekable();
+            while let Some(c) = chars.next() {
+                match (c, chars.peek()) {
+                    ('/', Some('*')) => {
+                        chars.next();
+                        depth += 1;
+                    }
+                    ('*', Some('/')) if depth > 0 => {
+                        chars.next();
+                        depth -= 1;
+                    }
+                    ('/', Some('/')) if depth == 0 => break,
+                    _ if depth == 0 => code.push(c),
+                    _ => {}
+                }
+            }
+            code.trim_end().to_string()
+        })
         .collect()
 }
 
@@ -426,7 +448,8 @@ fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
 }
 
 // The pin refuses an attribute above the call however far up it is: Rust applies it across comment and blank lines, so
-// `#[cfg(unix)]`, then a comment or a doc comment, then the call still takes the call away on Windows.
+// `#[cfg(unix)]`, then a line, doc or block comment (one line or several), then the call still takes the call away on
+// Windows.
 #[test]
 fn the_own_group_pin_refuses_an_attribute_above_comment_lines() {
     let source = |between: &str| {
@@ -443,6 +466,9 @@ fn the_own_group_pin_refuses_an_attribute_above_comment_lines() {
         "    /// Its own group.\n",
         "\n",
         "    // One.\n\n    //! Two.\n",
+        "    /* process group */\n",
+        "    /* Its own\n       process group. */\n",
+        "    /*\n     * One.\n     */\n    // Two.\n",
     ] {
         let refused = own_group_pin(&source(between), "fn captured_kill(", 4);
         assert!(

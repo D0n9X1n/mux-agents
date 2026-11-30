@@ -5,7 +5,8 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::Arc,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 pub struct PrivateCore {
@@ -14,6 +15,9 @@ pub struct PrivateCore {
     pub env: Vec<(&'static str, OsString)>,
     owned: bool,
     started: bool,
+    // Set when this core may still run: a stop that failed, or processes the sweep could not end. Shared with the
+    // folder the core runs in, which keeps itself when it is set, whether or not the marker could be written.
+    failed: Arc<AtomicBool>,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -113,7 +117,12 @@ impl PrivateCore {
             env,
             owned: false,
             started: false,
+            failed: Arc::new(AtomicBool::new(false)),
         }
+    }
+    /// From now on, a stop that fails (or a sweep that leaves processes running) sets `flag` too.
+    pub fn share_failure(&mut self, flag: Arc<AtomicBool>) {
+        self.failed = flag;
     }
     pub fn apply(&self, c: &mut Command) {
         c.env_clear().envs(self.env.iter().cloned());
@@ -228,6 +237,7 @@ impl PrivateCore {
                 true
             }
             Err(e) => {
+                self.failed.store(true, Ordering::SeqCst);
                 let _ = fs::write(self.dir.join("core-stop-failed"), e.to_string());
                 // Reached from Drop, maybe while a test unwinds: a write that fails must not panic.
                 use std::io::Write;
@@ -269,7 +279,7 @@ impl PrivateCore {
             let Ok(table) = host.table() else {
                 return left;
             };
-            left = leftovers(&table, &marks);
+            left = next_round(&left, &table, &marks, |pid| host.open(pid).map(|o| o.start));
             if left.is_empty() {
                 return left;
             }
@@ -300,6 +310,7 @@ impl Drop for PrivateCore {
         let left = self.sweep();
         if !left.is_empty() {
             let message = format!("private core processes still running: {left:?}");
+            self.failed.store(true, Ordering::SeqCst);
             let _ = fs::write(self.dir.join("core-stop-failed"), &message);
             if std::thread::panicking() {
                 // While unwinding, a write that fails must not panic again (that aborts the whole binary).
@@ -399,6 +410,29 @@ pub fn exited(
         Some(start) => Some(start) != process.1,
         None => table().is_some_and(|t| still_listed(&t, &[process]).is_empty()),
     }
+}
+
+/// The holders the next sweep round works on, from the holders `known` so far and this round's process `table`: every
+/// known one that `exited` does not prove gone (`opened` gives the start its pid opens with now), then each one of
+/// `leftovers` not known yet. A known holder is never dropped because this table lists it without a start: that is no
+/// proof it is gone.
+pub fn next_round(
+    known: &[(u32, Option<i64>)],
+    table: &[mux_agent::proc::Row],
+    marks: &[String],
+    opened: impl Fn(u32) -> Option<i64>,
+) -> Vec<(u32, Option<i64>)> {
+    let mut next: Vec<(u32, Option<i64>)> = known
+        .iter()
+        .copied()
+        .filter(|&p| !exited(opened(p.0), || Some(table.to_vec()), p))
+        .collect();
+    for p in leftovers(table, marks) {
+        if !next.contains(&p) {
+            next.push(p);
+        }
+    }
+    next
 }
 
 /// Whether `pid` with `start` is in the process table now. Not whether the pid opens: on Windows a process that

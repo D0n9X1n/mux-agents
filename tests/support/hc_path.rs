@@ -1,19 +1,31 @@
-//! A test that runs hc never reaches the user's: every hc a test's PATH resolves (`hc`, `herdr-core`) is under the
-//! test's own private folder, or none resolves. Checked before the test runs anything.
+//! A test that runs hc never reaches the user's: the hc a test's PATH makes the board run is under the test's own
+//! private folder, or none resolves. Checked before the test runs anything.
 
 use std::path::{Path, PathBuf};
 
-/// The `hc` and `herdr-core` that `path` resolves, as the board resolves them (`mux_agent::hc::NativeHc::find`): the
-/// first executable of each name in an absolute entry. A relative entry is skipped there, so it is skipped here.
+/// The hc that `path` makes the board run, found by the board's own `mux_agent::hc::locate` with the native finder:
+/// the first `hc` on PATH, else the first `herdr-core`, each in an absolute entry (a relative entry is skipped there,
+/// so it is skipped here). None or one.
 pub fn resolved(path: &str) -> Vec<PathBuf> {
-    use mux_agent::hc::Hc;
-    mux_agent::hc::INSTALL_NAMES
-        .iter()
-        .filter_map(|name| mux_agent::hc::NativeHc.find(name, path))
-        .collect()
+    let ctx = mux_agent::ctx::Ctx {
+        env: mux_agent::ctx::Env::from_pairs([("PATH", path)]),
+        pid: std::process::id(),
+        cwd: std::env::temp_dir(),
+        home: std::env::temp_dir(),
+        state_root: std::env::temp_dir(),
+        exe: std::env::current_exe().unwrap_or_default(),
+        os: mux_agent::proc::host(),
+        mux: std::cell::RefCell::new(None),
+        member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
+        hc: Box::new(mux_agent::hc::NativeHc),
+        clock: Box::new(mux_agent::ctx::SystemClock),
+        admitted: false,
+        tty: false,
+    };
+    mux_agent::hc::locate(&ctx).into_iter().collect()
 }
 
-/// Panics unless every hc `path` resolves is under `private`.
+/// Panics unless the hc `path` makes the board run is under `private`.
 pub fn assert_private(path: &str, private: &Path) {
     let private = std::fs::canonicalize(private).unwrap_or_else(|_| private.to_path_buf());
     for hc in resolved(path) {
@@ -99,4 +111,44 @@ fn a_relative_path_entry_does_not_count() {
         found.expect("a relative entry was counted"),
         [private.join("hc")]
     );
+}
+
+// The guard checks the one hc the board runs, found as the board finds it (`mux_agent::hc::locate`): `hc` anywhere on
+// PATH before `herdr-core` anywhere on it. A private `hc`, then a `herdr-core` outside later on PATH, passes: the board
+// never reaches that `herdr-core`. A private `herdr-core`, then an `hc` outside later on PATH, is refused: the board
+// runs that `hc`.
+#[cfg(unix)]
+#[test]
+fn only_the_hc_the_board_runs_is_checked() {
+    let base = std::env::temp_dir().join(format!("mxh-{}", mux_agent::util::hex_id().unwrap()));
+    std::fs::create_dir(&base).expect("a fresh folder of this test's own");
+    let (private, outside) = (base.join("private"), base.join("outside"));
+    let exe = |d: &Path, name: &str| {
+        std::fs::create_dir_all(d).unwrap();
+        let hc = d.join(name);
+        std::fs::write(&hc, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    exe(&private.join("bin"), "hc");
+    exe(&outside, "herdr-core");
+    exe(&private.join("core"), "herdr-core");
+    exe(&outside.join("bin"), "hc");
+    let first = format!("{}:{}", private.join("bin").display(), outside.display());
+    let passed = std::panic::catch_unwind(|| {
+        assert_private(&first, &private);
+        resolved(&first)
+    });
+    let second = format!(
+        "{}:{}",
+        private.join("core").display(),
+        outside.join("bin").display()
+    );
+    let refused = std::panic::catch_unwind(|| assert_private(&second, &private));
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        passed.expect("a herdr-core the board never runs was refused"),
+        [private.join("bin/hc")]
+    );
+    assert!(refused.is_err(), "the hc the board runs was let through");
 }

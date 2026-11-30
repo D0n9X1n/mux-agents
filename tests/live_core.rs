@@ -373,6 +373,50 @@ fn a_holder_that_does_not_open_but_is_still_listed_has_not_exited() {
     assert!(!private_core::exited(Some(100), || None, held));
 }
 
+// A sweep round never forgets a holder it knew: `leftovers` skips a row without a start (it cannot be checked again
+// before a signal), so a holder whose start turns unreadable (a zombie macOS lists without one) would drop out of the
+// sweep while it is still listed. It is carried from round to round until `exited` proves it gone.
+#[test]
+fn a_sweep_round_keeps_a_known_holder_until_it_is_proven_gone() {
+    use mux_agent::proc::Row;
+    let row = |pid, start, argv: Option<Vec<String>>| Row {
+        pid,
+        ppid: 1,
+        start,
+        path: None,
+        argv,
+        image: None,
+    };
+    let marks = vec![private_core::holder_mark("/x/h.sock")];
+    let holder = (7, Some(100));
+    // Pid 7 listed with no start and not opening, every round: still not proven gone.
+    let mut known = vec![holder];
+    for _ in 0..3 {
+        known = private_core::next_round(&known, &[row(7, None, None)], &marks, |_| None);
+        assert_eq!(known, [holder], "a holder still listed was forgotten");
+    }
+    // Proven gone: its pid opens as another process, or a table lists neither it nor its pid.
+    assert!(
+        private_core::next_round(&[holder], &[row(7, None, None)], &marks, |_| Some(200))
+            .is_empty()
+    );
+    assert!(
+        private_core::next_round(&[holder], &[row(8, Some(100), None)], &marks, |_| None)
+            .is_empty()
+    );
+    // A holder this round's table names joins the known ones, once.
+    let named = row(
+        9,
+        Some(300),
+        Some(vec!["hc".into(), "/x/h.holder.1.sock".into()]),
+    );
+    let next =
+        private_core::next_round(&[holder], &[row(7, Some(100), None), named], &marks, |_| {
+            None
+        });
+    assert_eq!(next, [holder, (9, Some(300))]);
+}
+
 // `wait_gone_in` reads the table again until it lists none of the processes, and returns at its bound with those it
 // still lists: never sooner, and never long after.
 #[test]

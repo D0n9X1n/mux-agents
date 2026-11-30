@@ -8,6 +8,8 @@ mod bounded;
 mod private_core;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mux_agent::spawn::{self, Got};
@@ -26,33 +28,70 @@ fn root() -> PathBuf {
 type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
 
 /// A test's own folder, removed when the test ends however it ends. Declared before the core in each test, so it is
-/// dropped after it: the core stops first, then its folder goes.
-struct Folder(PathBuf);
+/// dropped after it: the core stops first, then its folder goes. A core that did not stop (`failed`, set by the
+/// `PrivateCore` and the `Stop` it hands out) may still run on its socket in here, so the folder is then kept.
+struct Folder {
+    path: PathBuf,
+    failed: Arc<AtomicBool>,
+}
 
 impl Folder {
     fn new() -> Folder {
-        Folder(root())
+        Folder::at(root())
+    }
+
+    fn at(path: PathBuf) -> Folder {
+        Folder {
+            path,
+            failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A fresh folder made inside `parent`, refused if its name exists: removing it never takes another's.
+    #[cfg(unix)]
+    fn made_in(parent: &Path) -> std::io::Result<Folder> {
+        let path = parent.join(format!("f-{}", mux_agent::util::hex_id()?));
+        std::fs::create_dir(&path)?;
+        Ok(Folder::at(path))
+    }
+
+    /// A private core in this folder whose failed stop keeps it.
+    fn core(&self, hc: PathBuf, path: &std::ffi::OsStr) -> PrivateCore {
+        let mut core = PrivateCore::new(hc, &self.path, path);
+        core.share_failure(self.failed.clone());
+        core
+    }
+
+    /// A `Stop` of the core of `env` in this folder, whose failed stop keeps it.
+    fn stop(&self, hc: &Path, env: OsEnv) -> Stop {
+        Stop {
+            hc: hc.to_path_buf(),
+            env,
+            dir: self.path.clone(),
+            failed: self.failed.clone(),
+        }
     }
 }
 
 impl std::ops::Deref for Folder {
     type Target = Path;
     fn deref(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        // A core that did not stop may still run on its socket in here, and the marker says why: both are kept.
-        if self.0.join("core-stop-failed").exists() {
+        // A core that did not stop may still run on its socket in here: kept, whether or not its marker (the
+        // diagnostic) could be written. A marker alone keeps it too.
+        if self.failed.load(Ordering::SeqCst) || self.path.join("core-stop-failed").exists() {
             note(&format!(
                 "a private core in {} did not stop; its folder is kept",
-                self.0.display()
+                self.path.display()
             ));
             return;
         }
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -69,7 +108,7 @@ fn a_folder_whose_core_did_not_stop_is_kept() {
     let kept = Folder::new();
     std::fs::create_dir_all(&*kept).unwrap();
     std::fs::write(kept.join("core-stop-failed"), "private core command").unwrap();
-    let path = kept.0.clone();
+    let path = kept.path.clone();
     drop(kept);
     let was_kept = path.join("core-stop-failed").exists();
     let _ = std::fs::remove_dir_all(&path);
@@ -79,24 +118,65 @@ fn a_folder_whose_core_did_not_stop_is_kept() {
     );
     let gone = Folder::new();
     std::fs::create_dir_all(&*gone).unwrap();
-    let path = gone.0.clone();
+    let path = gone.path.clone();
     drop(gone);
     assert!(!path.exists(), "the folder of a stopped core was kept");
 }
 
-// The notes Drop writes on stderr (a core that would not stop, a folder kept) never panic: a test that panics while its
-// stderr is closed ends with its own panic, not an abort. The check runs in a copy of this binary whose stderr is a
-// pipe with its reader closed; `--nocapture`, so the notes reach that pipe and not the harness's capture.
+// A core whose first status read fails comes before the fixture owns it: only `Stop` stops it then. When that stop
+// fails too, the core may still run on its socket in the folder, so the folder is kept, whether or not any marker
+// could be written.
+#[cfg(unix)]
+#[test]
+fn a_folder_is_kept_when_a_stop_before_the_fixture_owns_its_core_fails() {
+    let fake = Folder::new();
+    std::fs::create_dir_all(&*fake).unwrap();
+    let hc = fake.join("hc");
+    std::fs::write(
+        &hc,
+        "#!/bin/sh\ncase \"$1 $2\" in\n  'server start') echo '{}' ;;\n  'server status') exit 1 ;;\n  'server stop') exit 1 ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::sync::Mutex::new(None);
+    let failed = std::panic::catch_unwind(|| {
+        // As the cancelled-feed test begins: its folder, its core, the first start, then the status read.
+        let dir = Folder::new();
+        *path.lock().unwrap() = Some(dir.path.clone());
+        let core = dir.core(hc.clone(), "/usr/bin:/bin".as_ref());
+        let env = env_of(&core);
+        let _stop = dir.stop(&hc, env.clone());
+        let started =
+            spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env)
+                .unwrap();
+        assert_eq!(started.code, 0, "{started:?}");
+        status(&hc, &env);
+    });
+    let path = path.into_inner().unwrap().expect("the folder was made");
+    let kept = path.exists();
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(failed.is_err(), "the status read passed");
+    assert!(kept, "the folder of a core whose stop failed was removed");
+}
+
+// The notes Drop writes on stderr (a core that would not stop, processes its sweep could not end, a folder kept) never
+// panic: a test that panics while its stderr is closed ends with its own panic, not an abort. The check runs in a copy
+// of this binary whose stderr is a pipe with its reader closed; `--nocapture`, so the notes reach that pipe and not the
+// harness's capture. This test starts a holder of the child's core socket and holds it, unreaped, until the child
+// ends: the child's sweep cannot make it leave the process table (killed, it stays listed as this test's zombie; on
+// macOS it is never signalled), so the sweep's note on processes still running is written too.
 #[cfg(unix)]
 #[test]
 fn drop_notes_on_a_closed_stderr_never_turn_a_panic_into_an_abort() {
-    use std::io::Read;
-    if let Some(path) = std::env::var_os("MUX_IT_CLOSED_STDERR") {
-        closed_stderr_child(PathBuf::from(path));
+    use std::io::BufRead;
+    if let Some(parent) = std::env::var_os("MUX_IT_CLOSED_STDERR") {
+        closed_stderr_child(PathBuf::from(parent));
         return;
     }
-    // The child's folder, chosen and removed here: a child that aborts leaves nothing behind.
-    let path = root();
+    // The folder the child makes its own in: made fresh here and removed here, so a child that aborts leaves nothing.
+    let parent = root();
+    std::fs::create_dir(&parent).expect("a fresh folder of this test's own");
     let mut c = std::process::Command::new(std::env::current_exe().unwrap());
     c.args([
         "--exact",
@@ -104,47 +184,86 @@ fn drop_notes_on_a_closed_stderr_never_turn_a_panic_into_an_abort() {
         "--nocapture",
         "--test-threads=1",
     ])
-    .env("MUX_IT_CLOSED_STDERR", &path)
+    .env("MUX_IT_CLOSED_STDERR", &parent)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
     let mut child = bounded::start(&mut c).unwrap();
     // The reader closed at once: every write the child makes to stderr from here on fails.
     drop(child.stderr.take());
-    let mut stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (lines, said) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        out
+        for l in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(l);
+        }
     });
-    let end = Instant::now() + Duration::from_secs(60);
+    let mut holder: Option<std::process::Child> = None;
+    let mut out = String::new();
+    let end = Instant::now() + Duration::from_secs(120);
     let status = loop {
+        while let Ok(l) = said.try_recv() {
+            if let Some(dir) = l.strip_prefix("FOLDER ")
+                && holder.is_none()
+            {
+                // A holder of the child's core socket, by its name in argv; it ends by itself within 30 s.
+                let mark = format!("{dir}/h.holder.1.sock");
+                let held = bounded::start(
+                    std::process::Command::new("python3")
+                        .args(["-c", "import time; time.sleep(30)", &mark])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null()),
+                );
+                if let Ok(h) = held {
+                    holder = Some(h);
+                    let _ = std::fs::write(Path::new(dir).join("holder-ready"), "");
+                }
+            }
+            out.push_str(&l);
+            out.push('\n');
+        }
         if let Some(s) = child.try_wait().unwrap() {
-            break s;
+            break Some(s);
         }
         if Instant::now() >= end {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&path);
-            panic!("the closed-stderr child did not finish within 60 s");
+            break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let out = reader.join().unwrap();
-    let _ = std::fs::remove_dir_all(&path);
+    let _ = reader.join();
+    while let Ok(l) = said.try_recv() {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if let Some(mut h) = holder {
+        let _ = h.kill();
+        let _ = h.wait();
+    }
+    let _ = std::fs::remove_dir_all(&parent);
+    let status = status.expect("the closed-stderr child did not finish within 120 s");
     assert!(out.contains("STDERR-CLOSED"), "{status:?}\n{out}");
     assert!(
         out.contains("CAUGHT: the original panic"),
         "the child did not end with its own panic: {status:?}\n{out}"
     );
     assert!(out.contains("NOTED"), "{status:?}\n{out}");
+    assert!(
+        out.contains("LEFT-NOTED"),
+        "the sweep's note on processes still running never ran: {status:?}\n{out}"
+    );
     assert!(status.success(), "{status:?}\n{out}");
 }
 
-// The child: waits until its stderr is closed, then, in `path`, unwinds through a private core whose stop fails (its
-// note) and a folder that keeps it (its note), catches that panic and says which it was.
+// The child: waits until its stderr is closed, then unwinds in a folder it makes in `parent` (`closed_stderr_unwind`),
+// once its parent test has started a holder there, and says what happened.
 #[cfg(unix)]
-fn closed_stderr_child(path: PathBuf) {
+fn closed_stderr_child(parent: PathBuf) {
     use std::io::Write;
     let until = Instant::now() + Duration::from_secs(10);
     while writeln!(std::io::stderr(), "probe").is_ok() {
@@ -152,10 +271,29 @@ fn closed_stderr_child(path: PathBuf) {
         std::thread::sleep(Duration::from_millis(10));
     }
     println!("STDERR-CLOSED");
-    let folder = path.clone();
-    let caught = std::panic::catch_unwind(move || {
-        let dir = Folder(folder);
-        std::fs::create_dir_all(&*dir).unwrap();
+    let said = closed_stderr_unwind(&parent, |dir| {
+        println!("FOLDER {}", dir.display());
+        let until = Instant::now() + Duration::from_secs(20);
+        while !dir.join("holder-ready").exists() {
+            assert!(Instant::now() < until, "no holder was started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    for line in said {
+        println!("{line}");
+    }
+}
+
+// In a fresh folder made in `parent` (never `parent` itself, which is not this code's to remove), runs `ready` on that
+// folder, then unwinds through a private core whose stop fails (its note), a sweep that finds what is left (its note),
+// and a folder that keeps itself (its note). Catches that panic and says which it was.
+#[cfg(unix)]
+fn closed_stderr_unwind(parent: &Path, ready: impl FnOnce(&Path)) -> Vec<String> {
+    let mut said = Vec::new();
+    let made = std::sync::Mutex::new(None);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = Folder::made_in(parent).expect("a fresh folder of the child's own");
+        *made.lock().unwrap() = Some(dir.path.clone());
         let hc = dir.join("hc");
         std::fs::write(
             &hc,
@@ -164,13 +302,22 @@ fn closed_stderr_child(path: PathBuf) {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut core = PrivateCore::new(hc, &dir, "/usr/bin:/bin".as_ref());
+        ready(&dir);
+        let mut core = dir.core(hc, "/usr/bin:/bin".as_ref());
         core.start();
         panic!("the original panic");
-    });
+    }));
+    let marker = made
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .and_then(|d| std::fs::read_to_string(d.join("core-stop-failed")).ok());
     // The core's failed stop left its marker, so the folder was kept, said on the closed stderr.
-    if path.join("core-stop-failed").exists() {
-        println!("NOTED");
+    if marker.is_some() {
+        said.push("NOTED".to_string());
+    }
+    // The sweep found a process it could not end: its note ran, its marker says so.
+    if marker.is_some_and(|m| m.starts_with("private core processes still running")) {
+        said.push("LEFT-NOTED".to_string());
     }
     let payload = caught.expect_err("the child's test did not panic");
     let text = payload
@@ -178,7 +325,25 @@ fn closed_stderr_child(path: PathBuf) {
         .map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_default();
-    println!("CAUGHT: {text}");
+    said.push(format!("CAUGHT: {text}"));
+    said
+}
+
+// The closed-stderr child is given a folder it does not own (its parent test's): it works only in a fresh folder it
+// makes inside it, so whatever its own folder's cleanup removes, the folder it was given, and anything already in it,
+// stays. Here that folder holds a file of its owner's, and a folder named `hc` that a child working in it directly
+// could not write its fake over: it would fail before any core exists, and its cleanup would take the whole folder.
+#[cfg(unix)]
+#[test]
+fn the_closed_stderr_child_works_only_in_a_folder_it_made() {
+    let theirs = root();
+    std::fs::create_dir(&theirs).expect("a fresh folder of this test's own");
+    std::fs::write(theirs.join("sentinel"), "").unwrap();
+    std::fs::create_dir(theirs.join("hc")).unwrap();
+    let said = std::panic::catch_unwind(|| closed_stderr_unwind(&theirs, |_| {}));
+    let kept = theirs.join("sentinel").exists();
+    let _ = std::fs::remove_dir_all(&theirs);
+    assert!(kept, "the child removed a folder it did not make: {said:?}");
 }
 
 fn env_of(core: &PrivateCore) -> OsEnv {
@@ -201,17 +366,30 @@ fn status(hc: &Path, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Value 
 }
 
 /// Stops the core of `env` when dropped, whatever happened: a test that fails between its first start and the
-/// fixture's ownership leaves no core behind. Never panics.
-struct Stop(PathBuf, OsEnv);
+/// fixture's ownership leaves no core behind. A stop that fails keeps the folder (`Folder::stop`), with a marker
+/// saying why when one can be written. Never panics.
+struct Stop {
+    hc: PathBuf,
+    env: OsEnv,
+    dir: PathBuf,
+    failed: Arc<AtomicBool>,
+}
 
 impl Drop for Stop {
     fn drop(&mut self) {
-        let _ = spawn::captured_env(
-            &self.0,
+        let out = spawn::captured_env(
+            &self.hc,
             &["server", "stop"],
             Duration::from_secs(30),
-            &self.1,
+            &self.env,
         );
+        if !out.as_ref().is_ok_and(|o| o.code == 0) {
+            self.failed.store(true, Ordering::SeqCst);
+            let _ = std::fs::write(
+                self.dir.join("core-stop-failed"),
+                format!("server stop: {out:?}"),
+            );
+        }
     }
 }
 
@@ -236,7 +414,7 @@ fn captured_calls_reach_a_core_the_fixture_started() {
     let dir = Folder::new();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut core = PrivateCore::new(hc.clone(), &dir, &path);
+    let mut core = dir.core(hc.clone(), &path);
     let env = env_of(&core);
     core.start();
     let first = status(&hc, &env);
@@ -252,10 +430,10 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     let dir = Folder::new();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut core = PrivateCore::new(hc.clone(), &dir, &path);
+    let mut core = dir.core(hc.clone(), &path);
     let env = env_of(&core);
     // From the first start on, the core is stopped however this test ends; the fixture's own stop follows.
-    let _stop = Stop(hc.clone(), env.clone());
+    let _stop = dir.stop(&hc, env.clone());
     // The board's start step, as the board runs it.
     let started =
         spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
@@ -425,23 +603,42 @@ mod pty {
                 self.proven,
                 "the default core's socket is not under the private runtime folder"
             );
-            // The core is the process holding that socket, found without asking it: a core that hangs after it
-            // bound the socket is still killed (by this pid and its start) when its stop times out.
+            // The core is the process holding that socket, killed (by this pid and its start) only if its stop
+            // fails. It is recorded as the kill target only once the status names that very process, started when it
+            // was read: another process on the socket (a helper the start left) is never this fixture's to kill. On a
+            // mismatch, or a status that does not answer, nothing is recorded and that process is left alone.
             let table = mux_agent::proc::host().table().unwrap();
-            self.pid = socket
+            let holder = socket
                 .as_deref()
                 .and_then(socket_owner)
                 .map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
             assert_eq!(started.unwrap().code, 0);
-            let status: Value =
-                serde_json::from_str(self.hc(&["server", "status", "--json"]).stdout.trim())
-                    .unwrap();
-            // The status names the same process.
-            assert_eq!(
-                status["pid"].as_u64().map(|p| p as u32),
-                self.pid.map(|(p, _)| p),
-                "the socket's holder is not the core that answers"
-            );
+            let status = self.try_hc(&["server", "status", "--json"]);
+            let named = status
+                .as_ref()
+                .ok()
+                .filter(|o| o.code == 0)
+                .and_then(|o| serde_json::from_str::<Value>(o.stdout.trim()).ok())
+                .map(|v| v["pid"].as_u64().map(|p| p as u32));
+            let Some(named) = named else {
+                panic!("the default core's status was not read: {status:?}");
+            };
+            if named != holder.map(|(p, _)| p) || !self.same_start(holder) {
+                self.pid = None;
+                note(&format!(
+                    "the socket's holder {holder:?} is not the core the status names ({named:?}); it is left alone"
+                ));
+                panic!("the socket's holder is not the core that answers");
+            }
+            self.pid = holder;
+        }
+
+        // Whether `holder` (pid and start, read before the status) still opens with that start: the process the status
+        // named is the one that held the socket, not one that took its pid since.
+        fn same_start(&self, holder: Option<(u32, Option<i64>)>) -> bool {
+            holder.is_some_and(|(pid, start)| {
+                start.is_some() && mux_agent::proc::host().open(pid).map(|o| o.start) == start
+            })
         }
     }
 
@@ -669,11 +866,13 @@ mod pty {
         }
     }
 
-    // A core that bound its private socket and then hangs (its status and its stop time out) is still ended: the
-    // fixture knows it by the socket's holder, not by its answer. Its start takes 3 s before it binds, longer than the
-    // 2 s each later call may take: a start held to that short budget is cut off before any socket exists, and fails.
+    // A core that bound its private socket and then hangs (its status and its stop time out) is proven private, so
+    // its stop is tried, but never killed: its status never named the socket's holder, so that process is not known to
+    // be the core. It is said, its folder kept as the evidence, and it ends when this test releases it. Its start
+    // takes 3 s before it binds, longer than the 2 s each later call may take: a start held to that short budget is
+    // cut off before any socket exists, and proves nothing.
     #[test]
-    fn a_core_that_binds_and_hangs_is_still_ended() {
+    fn a_core_that_binds_and_hangs_is_left_alone_and_kept() {
         // The test's own folder goes however the test ends. The fake core ends when released, or after 60 s whatever happens.
         let fake = Folder::new();
         std::fs::create_dir_all(&*fake).unwrap();
@@ -701,68 +900,119 @@ mod pty {
         let started =
             std::panic::catch_unwind(|| core.lock().unwrap_or_else(|p| p.into_inner()).start());
         let core = core.into_inner().unwrap_or_else(|p| p.into_inner());
-        assert!(started.is_err(), "the status read of a hung core passed");
-        let holder: u32 = std::fs::read_to_string(&held)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let (proven, recorded, kept) = (core.proven, core.pid, core.dir.clone());
         // The holder as the OS lists it, read here, not from the fixture under test.
-        let table = mux_agent::proc::host().table().expect("process table");
-        let start = table
-            .iter()
-            .find(|r| r.pid == holder)
-            .and_then(|r| r.start)
-            .expect("the fake core is listed with its start");
-        assert_eq!(
-            core.pid,
-            Some((holder, Some(start))),
-            "the fixture found another process"
-        );
-        let kept = core.dir.clone();
-        let handle = mux_agent::proc::host()
-            .open(holder)
-            .is_some_and(|o| o.handle().is_some());
+        let holder = std::fs::read_to_string(&held)
+            .ok()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .map(|pid| {
+                let table = mux_agent::proc::host().table().unwrap_or_default();
+                (
+                    pid,
+                    table.iter().find(|r| r.pid == pid).and_then(|r| r.start),
+                )
+            });
         drop(core);
-        let left = private_core::wait_gone_in(
-            || mux_agent::proc::host().table().expect("process table"),
-            &[(holder, Some(start))],
-            Duration::from_secs(5),
-        );
-        if handle {
-            // Linux: ended through its pidfd.
-            assert!(left.is_empty(), "the hung core {holder} was left running");
-            assert!(!kept.exists(), "the folder of an ended core was kept");
-        } else {
-            // macOS: never signalled by number; left to end by itself, its folder kept as the evidence.
-            assert!(!left.is_empty(), "a core with no handle was signalled");
-            assert!(
-                kept.exists(),
-                "the evidence folder of a core that would not stop is gone"
-            );
-            // Released by the test that made it, which knows it as its own; it says it saw the release, so it lived
-            // through the teardown (a process killed then would never write it).
-            std::fs::write(fake.join("holder.pid.release"), "").unwrap();
-            let ack = fake.join("holder.pid.ack");
-            let until = Instant::now() + Duration::from_secs(5);
-            while !ack.exists() {
-                assert!(
-                    Instant::now() < until,
-                    "the fake core did not live through the teardown"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let gone = private_core::wait_gone_in(
-                || mux_agent::proc::host().table().expect("process table"),
-                &[(holder, Some(start))],
-                Duration::from_secs(5),
-            );
-            let _ = std::fs::remove_dir_all(&kept);
-            assert!(
-                gone.is_empty(),
-                "the fake core {holder} did not end by itself"
-            );
+        let was_kept = kept.exists();
+        // Released by the test that made it, which knows it as its own; it says it saw the release, so it lived
+        // through the teardown (a process killed then would never write it).
+        let _ = std::fs::write(fake.join("holder.pid.release"), "");
+        let ack = fake.join("holder.pid.ack");
+        let until = Instant::now() + Duration::from_secs(5);
+        while holder.is_some() && !ack.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
         }
+        let gone = holder.map(|h| {
+            private_core::wait_gone_in(
+                || mux_agent::proc::host().table().unwrap_or_default(),
+                &[h],
+                Duration::from_secs(5),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&kept);
+        assert!(started.is_err(), "the status read of a hung core passed");
+        assert!(proven, "the start was cut off before it bound its socket");
+        let holder = holder.expect("the fake core never bound");
+        assert_eq!(recorded, None, "a core the status never named was recorded");
+        assert!(
+            was_kept,
+            "the evidence folder of a core that would not stop is gone"
+        );
+        assert!(
+            ack.exists(),
+            "the fake core did not live through the teardown"
+        );
+        assert_eq!(
+            gone,
+            Some(vec![]),
+            "the fake core {holder:?} did not end by itself"
+        );
+    }
+
+    // The process listening on the private socket is the core's only when the status names it: a helper the start left
+    // listening there, while the status names another process, is never recorded as the core and never signalled,
+    // even when the stop fails. The helper ends when this test releases it, or after 30 s whatever happens.
+    #[test]
+    fn a_socket_holder_the_status_does_not_name_is_never_a_kill_target() {
+        let fake = Folder::new();
+        std::fs::create_dir_all(&*fake).unwrap();
+        let hc = fake.join("hc");
+        let held = fake.join("helper.pid");
+        let helper = fake.join("helper.py");
+        std::fs::write(
+            &helper,
+            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\nend = time.time() + 30\nwhile time.time() < end and not os.path.exists(sys.argv[2] + '.release'):\n    time.sleep(0.05)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'server start')\n    mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\"\n    python3 '{helper}' \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" '{held}' </dev/null >/dev/null 2>&1 &\n    n=0; while [ ! -e '{held}' ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done ;;\n  'server status') echo '{{\"pid\":{other}}}' ;;\n  'server stop') exit 1 ;;\nesac\nexit 0\n",
+                helper = helper.display(),
+                held = held.display(),
+                other = std::process::id(),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let core = std::sync::Mutex::new(DefaultCore::new(hc.clone()));
+        let started =
+            std::panic::catch_unwind(|| core.lock().unwrap_or_else(|p| p.into_inner()).start());
+        let core = core.into_inner().unwrap_or_else(|p| p.into_inner());
+        let dir = core.dir.clone();
+        let recorded = core.pid;
+        // The helper as the OS lists it, read here, not from the fixture under test.
+        let helper = std::fs::read_to_string(&held)
+            .ok()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .map(|pid| {
+                let table = mux_agent::proc::host().table().unwrap_or_default();
+                (
+                    pid,
+                    table.iter().find(|r| r.pid == pid).and_then(|r| r.start),
+                )
+            });
+        drop(core);
+        let alive = helper.is_some_and(|h| private_core::listed(h.0, h.1));
+        // Released by this test, which made it; then gone, so nothing is left behind.
+        let _ = std::fs::write(fake.join("helper.pid.release"), "");
+        let left = helper.map(|h| {
+            private_core::wait_gone_in(
+                || mux_agent::proc::host().table().unwrap_or_default(),
+                &[h],
+                Duration::from_secs(10),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(started.is_err(), "a status naming another process passed");
+        let helper = helper.expect("the helper never started");
+        assert_eq!(
+            recorded, None,
+            "the helper {helper:?} was recorded as the core"
+        );
+        assert!(alive, "the helper {helper:?} was signalled");
+        assert_eq!(left, Some(vec![]), "the released helper did not end");
     }
 
     // A proven core whose stop fails and whose process was never identified keeps its folder (the evidence) and is
