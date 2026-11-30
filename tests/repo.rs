@@ -1427,6 +1427,7 @@ fn paths_to(src: &str, file: &str) -> bool {
 const TEST_ONLY: &[(&str, &str, &str)] = &[
     ("src/agents/scope/tests.rs", "src/agents/scope.rs", "tests"),
     ("src/session/tests.rs", "src/session/mod.rs", "tests"),
+    ("src/goals/tests.rs", "src/goals/mod.rs", "tests"),
     (
         "src/agents/outcome_fixture.rs",
         "src/agents/mod.rs",

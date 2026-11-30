@@ -3,6 +3,7 @@
 //! process and delivery come later.
 
 pub mod nudge;
+pub mod verb;
 
 use std::collections::BTreeMap;
 
@@ -148,6 +149,9 @@ impl Goals {
         })
     }
 }
+
+/// The `goal` verb's usage line.
+pub const USAGE: &str = "usage: mux-agent goal <address> <text> | goal -Clear <address> | goal -Session <text> | goal -Clear -Session | goal -List [-Text]";
 
 /// The longest goal text: Claude Code's own limit for `/goal` (measured, 2.1.326).
 pub const MAX_TEXT: usize = 4000;

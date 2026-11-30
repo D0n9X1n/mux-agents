@@ -85,6 +85,16 @@ pub static VERBS: &[VerbDef] = &[
         text: crate::agents::placement::placement_text,
     },
     VerbDef {
+        name: "goal",
+        values: &[],
+        switches: &["Session", "Clear", "List"],
+        min: 0,
+        max: 2,
+        usage: crate::goals::USAGE,
+        handler: crate::goals::verb::goal,
+        text: crate::goals::verb::goal_text,
+    },
+    VerbDef {
         name: "list",
         values: &[],
         switches: &["All"],
@@ -838,6 +848,7 @@ mod tests {
             [
                 "spawn",
                 "placement",
+                "goal",
                 "list",
                 "focus",
                 "send",
@@ -900,6 +911,7 @@ mod tests {
             ("board", 0, 0),
             ("version", 0, 0),
             ("kept", 0, 0),
+            ("goal", 0, 2),
         ];
         assert_eq!(bounds.len(), VERBS.len());
         let pos = ["p1", "p2", "p3"];
@@ -995,6 +1007,7 @@ mod tests {
         match verb {
             "spawn" => vec!["spawn", "-Client", "claude", "-Task", "hi"],
             "placement" => vec!["placement", "h"],
+            "goal" => vec!["goal", "-List"],
             "list" => vec!["list"],
             "focus" => vec!["focus", "worker"],
             "send" => vec!["send", "worker", "-Body", "hi"],

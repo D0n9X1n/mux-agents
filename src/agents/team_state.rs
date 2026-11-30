@@ -10,6 +10,43 @@ use crate::state::evidence;
 use crate::state::fs::{write_json, write_json_durable};
 use crate::util::utc_o;
 
+/// The goals record of hc core `core_id` (R11), `<state root>/goals/<core id>.json`: under the core's goals lock, read
+/// (a new empty record when none), changed by `f`, and written durably only when `f` succeeds. The outer `Res` is the
+/// lock and the files; the inner `Result` is `f`'s own answer.
+pub fn goals<T, E>(
+    ctx: &Ctx,
+    core_id: &str,
+    f: impl FnOnce(&mut crate::goals::Goals) -> Result<T, E>,
+) -> Res<Result<T, E>> {
+    if core_id.is_empty()
+        || !core_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(Refusal::internal("not a core id"));
+    }
+    let dir = ctx.state_root.join("goals");
+    let path = dir.join(format!("{core_id}.json"));
+    super::lock(ctx, &format!("goals-{core_id}"), || {
+        let mut goals = match crate::state::fs::read_json(&path)? {
+            None => crate::goals::Goals::new(core_id),
+            Some(v) => crate::goals::Goals::from_json(&v)
+                .filter(|g| g.core_id == core_id)
+                .ok_or_else(|| Refusal::internal("the goals record is not readable"))?,
+        };
+        let before = goals.clone();
+        let out = f(&mut goals);
+        if out.is_ok() && goals != before {
+            #[cfg(unix)]
+            crate::state::private_unix::private_dirs(&ctx.state_root, &[&dir])?;
+            #[cfg(windows)]
+            crate::state::private_windows::private_dirs(&[&dir])?;
+            write_json_durable(&path, &goals.to_json())?;
+        }
+        Ok(out)
+    })
+}
+
 /// S1: a team is its anchor server key and session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {

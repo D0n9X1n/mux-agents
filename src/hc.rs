@@ -194,6 +194,16 @@ impl Core<'_> {
         &self.bin
     }
 
+    /// `hc server status --json`'s core id: the core this caller reaches.
+    pub fn core_id(&self) -> Res<String> {
+        let out = self.call(&["server".into(), "status".into(), "--json".into()])?;
+        serde_json::from_str::<serde_json::Value>(out.stdout.trim())
+            .ok()
+            .and_then(|v| v["core"]["id"].as_str().map(String::from))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| failure("hc server status gave no core id"))
+    }
+
     fn exec(&self, args: &[String]) -> Res<Out> {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         self.provider
