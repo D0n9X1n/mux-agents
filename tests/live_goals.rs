@@ -46,7 +46,8 @@ impl Core {
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let hc = mux_agent::mux::find_on_path("hc", &path).expect("live tests require hc on PATH");
-        let session = format!("mxk-g-{}", mux_agent::util::hex_id().unwrap());
+        // A random core session name (not a folder).
+        let session = format!("goal-live-{}", mux_agent::util::hex_id().unwrap());
         let p = |s: &str| dir.join(s).into_os_string();
         let bin = hc.parent().unwrap().to_string_lossy().into_owned();
         let env: OsEnv = [

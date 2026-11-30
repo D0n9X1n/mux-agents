@@ -43,7 +43,7 @@ You rarely type these: the skill runs them for you. Every command is `<plugin>/s
 | verb | example | what it does |
 |---|---|---|
 | `spawn` | `spawn -Client copilot -Name add-tests -TaskFile task.md -BriefFile brief.md -Split h` | start an agent where the session's `placement` says (a new window by default); `-Split h\|v` or `-Tab` decides for this one; `-Model <model>` picks its model (else the client's default); `-Effort low\|medium\|high` sets its effort; `-NoFork` or `-Context brief` starts it from the brief instead of a fork of your conversation; `-Role <name>` starts it from one of your client's own agent definitions (see the roles paragraph below) |
-| `goal` | `goal t3 "ship the parser"`, `goal -Session "keep the tests green"`, `goal -Clear t3`, `goal -List` | a standing goal for one agent or for every agent of your core; an agent's own goal wins; recorded only, until the goal keeper delivers it ([Goals](Goals)) |
+| `goal` | `goal t3 "ship the parser"`, `goal -Session "keep the tests green"`, `goal -Clear t3`, `goal -List` | a standing goal for one agent or for every agent of your core; an agent's own goal wins; the goal keeper delivers it in the client's own form ([Goals](Goals)) |
 | `placement` | `placement h`, `placement tab` | where `spawn` opens agents for the rest of the session: `tab` (a new window, the default), `h` or `v` (a split beside you); `placement` alone shows the choice |
 | `list` | `list -All` | live agents, what each is doing, and each one's unread messages (the reports it sent, counted as the side bar's ✉ badge counts them, never the notice of its own exit); `-All` adds ended ones, each with its `exitCode`; every row ends with `statusAt` (the time of the status it shows), `pingedAt` and `noAnswer` (see `ping`) |
 | `focus` | `focus claude-1`, `focus -Next` | switch to an agent's view, reopening it if it was closed; `-Next` / `-Prev` step through the bar's order |
@@ -56,7 +56,7 @@ You rarely type these: the skill runs them for you. Every command is `<plugin>/s
 | `drop` | `drop claude-1` | a person's stop of a member of the team's session; its kept shells stay |
 | `resume` | `resume claude-1`, `resume claude-1 -Fresh`, `resume claude-1 -Tab` | bring a stopped agent back as a new member carrying its conversation, or retry a member the bar marks `recover`; `-Fresh` starts it on a new conversation; `-Tab` opens its view in a new window whatever the session's `placement` says; refused while any live process may still hold that conversation |
 | `restore` | `restore` | bring every lost member of this team back as its next generation; its previous terminal stays as a kept shell |
-| `up` | `up -Client claude -- --model opus` | start a team: its leader, side bar and views; run it again after a closed view, a killed server or a reboot to bring the views, bar and lost members back; a stopped team is retired and a new one starts; `-Name <name>` starts a second team in the same folder ([Teams and Lifecycle](Teams-and-Lifecycle)) |
+| `up` | `up -Client claude -- --model opus` | start a team: its leader, side bar and views; run it again after a closed view, a killed server or a reboot to bring the views, bar and lost members back; a stopped team is retired and a new one starts; `-Name <name>` starts a second team in the same folder; `-Goal "<text>"` gives its leader a goal ([Teams and Lifecycle](Teams-and-Lifecycle), [Goals](Goals)) |
 | `status` | `status -BodyFile step.txt` | an agent says what it is doing now; the bar shows it |
 | `report` | `report working -Quiet` | the client hooks report an agent's state (`working`, `blocked`, `idle`, `done`) for the side bar; you never run it |
 | `ping` | `ping claude-1` | the team's leader or a person asks a live member for its status: a mail names a ping id, and `list` and the bar show the open ping until the member answers it |
@@ -87,7 +87,7 @@ usage: mux-agent stop <name> [-Generation] [-Text]
 usage: mux-agent drop <name|id> [-Text]
 usage: mux-agent resume <name|id> [-Fresh] [-Tab] [-Text]
 usage: mux-agent restore [-Text]
-usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Text] [-- <client flags>]
+usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Goal <text>] [-Text] [-- <client flags>]
 usage: mux-agent status (-Body <text> | -BodyFile <path>) [-Text]
 usage: mux-agent report <working|blocked|idle|done> [-Kind <permission|question>] [-Quiet] [-Text] | report -Session (<sessionId> [-Source <word>] | -Stdin) [-Quiet]
 usage: mux-agent ping <name> [-Text]

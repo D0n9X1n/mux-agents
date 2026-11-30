@@ -43,7 +43,7 @@ flowchart LR
 | 动词 | 示例 | 作用 |
 |---|---|---|
 | `spawn` | `spawn -Client copilot -Name add-tests -TaskFile task.md -BriefFile brief.md -Split h` | 按会话的 `placement` 启动代理（默认是新窗口）；`-Split h\|v` 或 `-Tab` 只决定这一次；`-Model <model>` 指定它的模型（否则用客户端的默认模型）；`-Effort low\|medium\|high` 设置它的推理强度；`-NoFork` 或 `-Context brief` 让它从简报而不是你对话的分叉开始；`-Role <name>` 让它从你客户端自己的一个代理定义启动（见下文关于角色的段落） |
-| `goal` | `goal t3 "ship the parser"`，`goal -Session "keep the tests green"`，`goal -Clear t3`，`goal -List` | 为一个代理或你核心上的每个代理设定长期目标；代理自己的目标优先；在目标守护进程送达之前只做记录（[目标](Goals-zh-CN)） |
+| `goal` | `goal t3 "ship the parser"`，`goal -Session "keep the tests green"`，`goal -Clear t3`，`goal -List` | 为一个代理或你核心上的每个代理设定长期目标；代理自己的目标优先；目标守护进程以客户端自己的形式送达（[目标](Goals-zh-CN)） |
 | `placement` | `placement h`，`placement tab` | 本会话之后 `spawn` 在哪里打开代理：`tab`（新窗口，默认）、`h` 或 `v`（在你旁边分屏）；单独的 `placement` 显示当前选择 |
 | `list` | `list -All` | 存活的代理、各自在做什么，以及各自的未读消息（它发出的报告，与侧边栏的 ✉ 标记计数相同，从不计入它自己结束的通知）；`-All` 加上已结束的，各带其 `exitCode`；每行最后是 `statusAt`（所显示状态的时间）、`pingedAt` 和 `noAnswer`（见 `ping`） |
 | `focus` | `focus claude-1`、`focus -Next` | 切换到代理的视图，视图已关闭时重新打开它；`-Next` / `-Prev` 按侧边栏的顺序逐个切换 |
@@ -56,7 +56,7 @@ flowchart LR
 | `drop` | `drop claude-1` | 由人停止团队会话中的成员；其保留的 shell 仍然保留 |
 | `resume` | `resume claude-1`、`resume claude-1 -Fresh`、`resume claude-1 -Tab` | 把已停止的代理作为带着原对话的新成员恢复，或重试侧边栏标为 `recover` 的成员；`-Fresh` 用新对话启动；`-Tab` 不管会话的 `placement` 如何，都在新窗口中打开它的视图；只要仍有存活进程可能占用该对话就会被拒绝 |
 | `restore` | `restore` | 把本团队每个丢失的成员恢复为它的下一代；其之前的终端作为保留的 shell 留下 |
-| `up` | `up -Client claude -- --model opus` | 启动团队：领导者、侧边栏和视图；视图关闭、服务器被杀或重启之后再次运行，可找回视图、侧边栏和丢失的成员；已停止的团队会被退役并启动新团队；`-Name <name>` 在同一文件夹中启动第二个团队（[团队与生命周期](Teams-and-Lifecycle-zh-CN)） |
+| `up` | `up -Client claude -- --model opus` | 启动团队：领导者、侧边栏和视图；视图关闭、服务器被杀或重启之后再次运行，可找回视图、侧边栏和丢失的成员；已停止的团队会被退役并启动新团队；`-Name <name>` 在同一文件夹中启动第二个团队；`-Goal "<text>"` 给它的领导者一个目标（[团队与生命周期](Teams-and-Lifecycle-zh-CN)，[目标](Goals-zh-CN)） |
 | `status` | `status -BodyFile step.txt` | 代理报告自己当前在做什么；侧边栏显示它 |
 | `report` | `report working -Quiet` | 客户端钩子为侧边栏报告代理的状态（`working`、`blocked`、`idle`、`done`）；你从不需要运行它 |
 | `ping` | `ping claude-1` | 团队的领导者或人向一个存活的成员询问状态：一封邮件写明 ping 的 id，`list` 和侧边栏显示这个未答复的 ping，直到成员答复 |
@@ -87,7 +87,7 @@ usage: mux-agent stop <name> [-Generation] [-Text]
 usage: mux-agent drop <name|id> [-Text]
 usage: mux-agent resume <name|id> [-Fresh] [-Tab] [-Text]
 usage: mux-agent restore [-Text]
-usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Text] [-- <client flags>]
+usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Goal <text>] [-Text] [-- <client flags>]
 usage: mux-agent status (-Body <text> | -BodyFile <path>) [-Text]
 usage: mux-agent report <working|blocked|idle|done> [-Kind <permission|question>] [-Quiet] [-Text] | report -Session (<sessionId> [-Source <word>] | -Stdin) [-Quiet]
 usage: mux-agent ping <name> [-Text]
