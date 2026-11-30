@@ -6030,3 +6030,51 @@ fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
         );
     }
 }
+
+/// What the release build's lock root runs, in lock.rs source `src`: the `root_of` compiled without the test features
+/// must call `admission_root()`, the Unix `admission_root` must call `passwd_home()`, and none of them, nor
+/// `passwd_home`, `lock_root` or `owned_dir`, may name `env`, `getenv` or `home_dir`: no variable (HOME,
+/// XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks. Each finding names why.
+fn release_lock_root_findings(src: &str) -> Vec<String> {
+    let _ = src;
+    Vec::new()
+}
+
+#[test]
+fn the_release_lock_root_pin_refuses_a_root_that_reads_the_environment() {
+    const RELEASE: &str = "#[cfg(not(any(test, feature = \"test-panic\", feature = \"live\")))]\n";
+    let good = format!(
+        "{RELEASE}pub fn root_of(_: &Ctx) -> Res<PathBuf> {{\n    admission_root()\n}}\n\
+         #[cfg(unix)]\npub(crate) fn admission_root() -> Res<PathBuf> {{\n    lock_root(&Real, &passwd_home()?)\n}}\n\
+         #[cfg(windows)]\npub(crate) fn admission_root() -> Res<PathBuf> {{\n    known()\n}}\n\
+         fn passwd_home() -> Res<PathBuf> {{\n    getpwuid_r()\n}}\n\
+         pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {{\n    owned_dir(steps, home)\n}}\n\
+         fn owned_dir(steps: &dyn Steps, path: &Path) -> Res<bool> {{\n    // HOME is never read here\n    Ok(true)\n}}\n"
+    );
+    assert_eq!(release_lock_root_findings(&good), Vec::<String>::new());
+    for (from, to) in [
+        // The release root reads HOME.
+        (
+            "pub fn root_of(_: &Ctx) -> Res<PathBuf> {\n    admission_root()",
+            "pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {\n    home(ctx.env.get(\"HOME\"))",
+        ),
+        // The passwd lookup reads a variable.
+        ("    getpwuid_r()", "    std::env::var_os(\"HOME\")"),
+        // The Unix admission root takes its home elsewhere.
+        ("&passwd_home()?", "&std::env::home_dir()?"),
+        // The walk asks getenv.
+        ("    Ok(true)", "    Ok(getenv(\"XDG_STATE_HOME\"))"),
+        // No release root at all.
+        (RELEASE, "#[cfg(test)]\n"),
+    ] {
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good, "{from:?}");
+        assert!(!release_lock_root_findings(&bad).is_empty(), "{to:?}");
+    }
+}
+
+#[test]
+fn the_release_lock_root_reads_no_variable() {
+    let src = repo_file("src/state/lock.rs");
+    assert_eq!(release_lock_root_findings(&src), Vec::<String>::new());
+}
