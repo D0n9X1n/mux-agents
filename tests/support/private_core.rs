@@ -204,16 +204,23 @@ impl PrivateCore {
     /// Starts the core: proven this fixture's own (an uptime under 10 s, its endpoint inside the root) before it is
     /// registered on the root; a panic otherwise, and nothing is stopped.
     pub fn start(&mut self) {
+        let link = self.register();
+        teardown::CoreLink::start(link.as_ref()).expect("private core start");
+    }
+    /// Registers this fixture's core endpoint on the root before anything starts a core there, so whatever core runs
+    /// on it when the root is released is stopped through the one proof. Once only.
+    pub fn register(&mut self) -> std::sync::Arc<teardown::HcCore> {
+        if let Some(link) = &self.link {
+            return link.clone();
+        }
         let link = std::sync::Arc::new(teardown::HcCore::new(
             self.bin.clone(),
             &self.os_env(),
             &self.root.path(),
         ));
-        teardown::CoreLink::start(link.as_ref()).expect("private core start");
-        if self.link.is_none() {
-            self.root.core(link.clone());
-            self.link = Some(link);
-        }
+        self.root.core(link.clone());
+        self.link = Some(link.clone());
+        link
     }
     /// The core's link once started: what its root stops it through.
     pub fn link(&self) -> Option<std::sync::Arc<teardown::HcCore>> {

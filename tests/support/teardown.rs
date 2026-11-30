@@ -363,6 +363,10 @@ impl Handle {
     pub fn fault(&self, why: String) {
         lock(&self.0).checks.push(Box::new(move || Err(why.clone())));
     }
+    /// Every endpoint registered on the root: each core's, and each one a fixture added.
+    pub fn endpoints(&self) -> Vec<PathBuf> {
+        lock(&self.0).spellings().endpoints
+    }
     /// The root's verdict now, from a handle (the release a `Root` runs on drop); the folder goes if it is Gone.
     pub fn release_now(&self) -> Verdict {
         lock(&self.0).release()
@@ -538,7 +542,16 @@ pub fn reach(endpoint: &Path) -> Reach {
             {
                 Reach::Refused
             }
-            Err(_) => Reach::Unknown,
+            // A path that holds no socket (a plain file a failed start left) has nothing listening on it. Followed
+            // as connect follows it; anything else that cannot be read cannot be told.
+            Err(_) => {
+                use std::os::unix::fs::FileTypeExt;
+                match std::fs::metadata(endpoint) {
+                    Ok(m) if !m.file_type().is_socket() => Reach::Refused,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Reach::Refused,
+                    _ => Reach::Unknown,
+                }
+            }
         }
     }
     #[cfg(windows)]
