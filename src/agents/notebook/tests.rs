@@ -95,7 +95,16 @@ fn a_crash_before_the_publish_leaves_the_line_invisible_and_the_next_append_cuts
         long.as_slice(),
     ] {
         let (w, s) = world();
-        add(&w, &s, "kept").unwrap();
+        // Fixed ids holding `ffff`, as a random 16-hex draw can: the cut is checked by the log's exact bytes, not by
+        // a substring an id can contain.
+        let kept = append(
+            &tx(&w, &s),
+            &person(),
+            "kept",
+            "body",
+            Some("fff716f4b2724f23"),
+        )
+        .unwrap();
         let before = state(&w, &s);
         raw(&w, &s, tail);
         assert_eq!(
@@ -104,11 +113,24 @@ fn a_crash_before_the_publish_leaves_the_line_invisible_and_the_next_append_cuts
             "a line past durable is never read"
         );
         assert_eq!(state(&w, &s), before, "a reader changes nothing");
-        add(&w, &s, "next").unwrap();
+        let next = append(
+            &tx(&w, &s),
+            &person(),
+            "next",
+            "body",
+            Some("fac2e395ffff47f8"),
+        )
+        .unwrap();
         assert_eq!(titles(&w, &s), ["kept", "next"]);
+        let (Wrote::Added(kept), Wrote::Added(next)) = (kept, next) else {
+            panic!("added")
+        };
         let log = std::fs::read_to_string(notes(&w, &s).join(LOG)).unwrap();
-        assert!(!log.contains("ffff"), "the unpublished tail is cut: {log}");
-        assert_eq!(log.lines().count(), 2);
+        assert_eq!(
+            log,
+            format!("{kept}\n{next}\n"),
+            "the unpublished tail is cut, to its last byte"
+        );
     }
 }
 
