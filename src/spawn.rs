@@ -1777,14 +1777,34 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_captured_call_starts_in_its_own_process_group() {
-        assert_eq!(
-            OWN_GROUP,
-            windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+        // The child sends Ctrl-C to its own process group (group 0 is the console's, which would reach this test
+        // too; its own pid is its group only when it leads one). Leading a new group, it starts with Ctrl-C ignored:
+        // it lives to say so. Without the flag the call fails or the event never reaches a group of its own.
+        let out = probe("probe_own_group", &[], Duration::from_secs(10)).unwrap();
+        assert!(
+            out.stdout.contains("\nGROUP sent true\nSURVIVED\n"),
+            "the captured child is not in a process group of its own:\n{}\n{}",
+            out.stdout,
+            out.stderr
         );
-        // The flag reaches a real call: a child started so reports no Ctrl-C handling inherited from us. It is
-        // enough here that the call runs as before with the flag set.
-        let out = probe("probe_report", &[], Duration::from_secs(10)).unwrap();
-        assert_eq!(out.code, 7, "{out:?}");
+    }
+
+    // In its own group: Ctrl-C to that group (its pid) and a moment for the event to arrive; it survives only with
+    // Ctrl-C ignored, which a new process group starts with.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_own_group() {
+        use windows_sys::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+        if !probing() {
+            return;
+        }
+        // SAFETY: a Ctrl-C to the group this process leads, if it leads one.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, std::process::id()) } != 0;
+        println!("\nGROUP sent {sent}");
+        std::thread::sleep(Duration::from_millis(1500));
+        println!("SURVIVED");
+        std::process::exit(0);
     }
 
     #[test]

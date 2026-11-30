@@ -21,7 +21,11 @@ fn fake_hc(dir: &Path) -> String {
 D='{d}'
 env >> "$D/hc-env.log"
 case "$1" in
-  --version) echo "hc 0.1.22" ;;
+  --version)
+    # After a refused takeover the board cannot start again: it fails here, at its own fake (a real hc elsewhere on
+    # PATH is never reached).
+    if [ -e "$D/no-board-again" ]; then exit 1; fi
+    echo "hc 0.1.22" ;;
   server)
     case "$2" in
       start) exit 0 ;;
@@ -30,8 +34,8 @@ case "$1" in
   get)
     # A slow check: the takeover's `hc get` takes a while, and says when it began.
     if [ -e "$D/slow-get" ]; then : > "$D/getting"; sleep 1.5; fi
-    # hc goes away during the check: the returning board cannot start, and says so.
-    if [ -e "$D/vanish-on-get" ]; then rm -f "$0"; echo '{{"address":"t1","state":"finished"}}'; exit 0; fi
+    # The board cannot come back after this check: its next `--version` fails, and this agent is gone.
+    if [ -e "$D/vanish-on-get" ]; then : > "$D/no-board-again"; echo '{{"address":"t1","state":"finished"}}'; exit 0; fi
     if [ -e "$D/gone" ]; then echo '{{"address":"t1","state":"finished"}}'; else echo '{{"address":"t1","state":"live"}}'; fi ;;
   events)
     case "$(cat "$D/events-mode" 2>/dev/null)" in
