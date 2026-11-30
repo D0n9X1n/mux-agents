@@ -205,6 +205,9 @@ mod pty {
         pid: Option<(u32, Option<i64>)>,
         // The socket was found under this fixture's runtime folder: only then is the core it reached its own.
         proven: bool,
+        // How long one hc call after the start may take. The start keeps the full budget: a slow runner must not
+        // turn a start that is still binding into a core that never bound.
+        call: Duration,
     }
 
     impl DefaultCore {
@@ -237,6 +240,7 @@ mod pty {
                 hc,
                 pid: None,
                 proven: false,
+                call: Duration::from_secs(30),
             }
         }
 
@@ -245,7 +249,12 @@ mod pty {
         }
 
         fn try_hc(&self, args: &[&str]) -> std::io::Result<spawn::Out> {
-            spawn::captured_env(&self.hc, args, Duration::from_secs(30), &self.env)
+            let within = if args == ["server", "start"] {
+                Duration::from_secs(30)
+            } else {
+                self.call
+            };
+            spawn::captured_env(&self.hc, args, within, &self.env)
         }
 
         fn start(&mut self) {
@@ -331,6 +340,41 @@ mod pty {
             calls.contains("server stop"),
             "a core this fixture started and proved its own was left running: {calls:?}"
         );
+    }
+
+    // The start keeps the full budget, and only the calls after it keep the short one: here the start takes 3 s before
+    // it binds, longer than the 2 s each later call may take, and still proves its core; a status that takes 3 s then
+    // times out at 2 s.
+    #[test]
+    fn a_slow_start_keeps_the_full_budget_and_later_calls_keep_the_short_one() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
+        let hc = fake.join("hc");
+        let slow = fake.join("slow-status");
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'server start') sleep 3; mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && python3 -c \"import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])\" \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') [ -e '{}' ] && sleep 3; echo '{{}}' ;;\nesac\nexit 0\n",
+                slow.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checked = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            core.call = Duration::from_secs(2);
+            core.start();
+            std::fs::write(&slow, "").unwrap();
+            let at = Instant::now();
+            let later = core.try_hc(&["server", "status", "--json"]);
+            std::fs::remove_file(&slow).unwrap();
+            (later.map(|o| o.code).map_err(|e| e.kind()), at.elapsed())
+        });
+        let _ = std::fs::remove_dir_all(&fake);
+        let (later, took) = checked.expect("a start slower than the short budget was cut off");
+        assert_eq!(later, Err(std::io::ErrorKind::TimedOut), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
     // A start that fails after making the runtime folders, or that leaves a file that is not a socket, proves
