@@ -168,7 +168,7 @@ flowchart TD
 
 ### 夹具文件夹名称
 
-- 每个测试夹具文件夹都由同一个生成函数 `mux_agent::util::fixture_name(prefix)` 命名：`<prefix><12 位十六进制>`；当 `MUX_AGENTS_GATE_ID` 为某个 gate 的 pid（全为数字）时，名称为 `<prefix>g<id>-<12 位十六进制>`。绕过它命名的文件夹会让仓库钉住检查失败（`every_fixture_folder_is_named_by_the_one_tagged_maker`）。
+- 每个测试夹具文件夹都由同一个生成函数 `mux_agent::util::fixture_name(prefix)` 命名：`<prefix><12 hex>`，或 `<prefix>g<id>-<12 hex>`（当 `MUX_AGENTS_GATE_ID` 为某个 gate 的 pid、全为数字时）。绕过它命名的文件夹会让仓库钉住检查失败（`every_fixture_folder_is_named_by_the_one_tagged_maker`）。
 - 设置该变量时，`leftovers.sh check` 只匹配 `<prefix>g<id>-*`，因此另一次运行同时创建的文件夹从不算作本 gate 的遗留。未设置时，所有夹具文件夹都计入。
 - `find` 扫描期间被另一次运行删除的条目不算扫描失败：每一行错误都必须以 BSD 或 GNU 的措辞指名扫描位置下一个已不存在的路径。其他任何错误，包括无法读取的位置，仍然返回退出码 2。
 ### 每个夹具一个私有 herdr-core
