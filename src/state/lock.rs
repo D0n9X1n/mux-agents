@@ -72,6 +72,15 @@ pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
+/// The variable naming the lock root of a test build (the crate's own tests and the `test-panic` feature).
+pub const TEST_LOCKS: &str = "MUX_AGENTS_TEST_LOCKS";
+
+/// The lock root a run takes its locks under.
+pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {
+    let _ = ctx;
+    admission_root()
+}
+
 // Whether `path` is an existing folder of `uid` that no one else can write; `false` when nothing is there.
 #[cfg(unix)]
 fn owned_dir(steps: &dyn Steps, path: &Path, uid: u32) -> Res<bool> {
@@ -1235,6 +1244,25 @@ mod admission_tests {
     use crate::ctx::Env;
     use crate::testing::{Fakes, TempDir};
     use std::path::PathBuf;
+
+    // A test build takes its locks only under MUX_AGENTS_TEST_LOCKS, never under the account's real state root: with
+    // it unset (or relative) the root is refused, so a test path that was not routed fails instead of writing there.
+    #[test]
+    fn a_test_build_locks_only_under_its_named_root() {
+        let tmp = TempDir::new();
+        let named = tmp.path().join("locks");
+        let mut ctx = Fakes::default().ctx();
+        ctx.env = Env::from_pairs([(TEST_LOCKS, named.to_str().unwrap())]);
+        assert_eq!(root_of(&ctx), Ok(named.clone()));
+        for env in [
+            Env::default(),
+            Env::from_pairs([(TEST_LOCKS, "relative/locks")]),
+        ] {
+            ctx.env = env;
+            let e = root_of(&ctx).unwrap_err();
+            assert_eq!((e.code, e.check), (1, "state"));
+        }
+    }
 
     #[test]
     fn admission_refuses_lock_past_lock_wait() {
