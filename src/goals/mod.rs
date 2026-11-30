@@ -2,6 +2,7 @@
 //! the state lock. An agent's own goal wins over its session's. The keeper's nudge rule is pure here; the keeper
 //! process and delivery come later.
 
+pub mod keeper;
 pub mod nudge;
 pub mod verb;
 
