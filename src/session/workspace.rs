@@ -114,6 +114,78 @@ pub fn elsewhere(name: &str, folder: &str) -> String {
     format!("session {name} is recorded for {folder}")
 }
 
+/// The state of one workspace in `open -List`: its multiplexer session up or down, or its recorded folder gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Up,
+    Down,
+    /// The recorded folder no longer exists. `open` still reattaches its session, and `c` refuses with
+    /// `MISSING`.
+    Missing,
+}
+
+/// What `c` (and anything else that starts in the workspace's folder) refuses with when the folder is gone.
+pub const MISSING: &str = "the workspace folder is missing";
+
+impl State {
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Up => "up",
+            State::Down => "down",
+            State::Missing => "missing",
+        }
+    }
+}
+
+/// One workspace's state: `missing` when it records a folder that is not there (whatever its session), else up or
+/// down by its multiplexer session.
+pub fn state(folder_exists: Option<bool>, session_up: bool) -> State {
+    match (folder_exists, session_up) {
+        (Some(false), _) => State::Missing,
+        (_, true) => State::Up,
+        (_, false) => State::Down,
+    }
+}
+
+/// One `-List` row as JSON: name, folder (null when none is recorded), core and state.
+pub fn row(
+    name: &str,
+    folder: Option<&Path>,
+    core: Option<&str>,
+    state: State,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "folder": folder.map(|f| f.to_string_lossy().into_owned()),
+        "core": core,
+        "state": state.word(),
+    })
+}
+
+/// The `-List` text: one line per workspace, `<name>  <state>  <folder>`, names padded to the longest; `(no folder)`
+/// when none is recorded. Sorted by name.
+pub fn text(rows: &[serde_json::Value]) -> String {
+    let mut rows: Vec<&serde_json::Value> = rows.iter().collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let width = rows
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{:width$}  {:7}  {}",
+                r["name"].as_str().unwrap_or(""),
+                r["state"].as_str().unwrap_or(""),
+                r["folder"].as_str().unwrap_or("(no folder)"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +309,40 @@ mod tests {
             plan(None, Path::new("/"), &known(&rows)),
             Ok(Plan::Make("ws-2".into()))
         );
+    }
+    #[test]
+    fn a_missing_folder_is_missing_whatever_its_session() {
+        assert_eq!(state(Some(false), true), State::Missing);
+        assert_eq!(state(Some(false), false), State::Missing);
+        assert_eq!(state(Some(true), true), State::Up);
+        assert_eq!(state(None, false), State::Down, "no folder recorded");
+        assert_eq!(MISSING, "the workspace folder is missing");
+    }
+
+    #[test]
+    fn the_list_shows_every_workspace_and_its_folder_as_text_and_json() {
+        let rows = vec![
+            row(
+                "web",
+                Some(Path::new("/w/web app")),
+                Some("sw-0123abcd"),
+                State::Up,
+            ),
+            row("api", None, Some("sw-89abcdef"), State::Down),
+            row(
+                "old",
+                Some(Path::new("/gone")),
+                Some("sw-00000000"),
+                State::Missing,
+            ),
+        ];
+        assert_eq!(rows[0]["folder"], "/w/web app", "a space kept exactly");
+        assert!(rows[1]["folder"].is_null());
+        assert_eq!(rows[2]["state"], "missing");
+        assert_eq!(
+            text(&rows),
+            "api  down     (no folder)\nold  missing  /gone\nweb  up       /w/web app"
+        );
+        assert_eq!(text(&[]), "");
     }
 }
