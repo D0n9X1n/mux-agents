@@ -5752,3 +5752,71 @@ fn open_builds_no_default_socket_path() {
         "the default label is gone"
     );
 }
+
+/// What starts mux-agent or hc in Rust test source: the built binary, or hc by either of its names.
+const SPAWN_NAMES: [&str; 5] = [
+    "CARGO_BIN_EXE_mux-agent",
+    r#""hc""#,
+    r#""hc.exe""#,
+    r#""herdr-core""#,
+    r#""herdr-core.exe""#,
+];
+
+/// In Rust `src` (file `file`): every `Command::new` of mux-agent or hc (an argument naming one of `SPAWN_NAMES`, a
+/// `let` or `const` holding one in scope, or a field of `fields` for that file) whose function never calls
+/// `private_env(`, or that calls `.env_clear()` on it, unless `allowed` names its file, function and statement. Also the
+/// allowed exceptions it saw, as (function, statement), so one that is gone is seen.
+fn private_env_findings(
+    file: &str,
+    src: &str,
+    allowed: &[(&str, &str, &str, &str)],
+    fields: &[(&str, &str)],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let _ = (file, src, allowed, fields);
+    (Vec::new(), Vec::new())
+}
+
+#[test]
+fn the_private_env_pin_refuses_an_unguarded_spawn() {
+    let allowed = [(
+        "f.rs",
+        "keeper",
+        "let mut k = Command::new(",
+        "a sample exception",
+    )];
+    let fields = [("f.rs", "&self.hc")];
+    let findings = |src: &str| private_env_findings("f.rs", src, &allowed, &fields).0;
+    for bad in [
+        // The binary, hc or herdr-core with no private_env in its function.
+        "fn helper() {\n    let c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        "fn hc() {\n    Command::new(\"hc\").arg(\"status\");\n}\n",
+        "fn hc() {\n    Command::new(\"herdr-core.exe\").arg(\"status\");\n}\n",
+        // Through a variable or a named field that holds it.
+        "fn f() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    let mut c = Command::new(bin);\n}\n",
+        "fn core() {\n    Command::new(&self.hc);\n}\n",
+        // private_env, then a clear on the same command.
+        "fn f() {\n    let mut c = Command::new(\"hc\");\n    private_env(&mut c, &dir);\n    c.env_clear();\n}\n",
+        // The exception's statement in another function.
+        "fn other() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+    ] {
+        let found = findings(bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    let good = "fn command() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    \
+        private_env(&mut c, &fixture_dir(\"mxit-\"));\n    c\n}\n\
+        fn holder() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    run(bin);\n}\n\
+        fn other() {\n    let bin = dir.join(\"claude\");\n    Command::new(&bin);\n    \
+        Command::new(\"sh\").env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n\
+        fn keeper() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    k.env_clear();\n}\n\
+        // Command::new(\"hc\") in a comment\n";
+    let (found, seen) = private_env_findings("f.rs", good, &allowed, &fields);
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(seen, [("keeper".to_string(), allowed[0].2.to_string())]);
+    // The field is only that file's: in another file `&self.hc` is no spawn, and the exception is no exception.
+    assert_eq!(
+        private_env_findings("g.rs", good, &allowed, &fields)
+            .0
+            .len(),
+        1
+    );
+}
