@@ -4,6 +4,7 @@
 
 pub mod hcenv;
 pub mod mark;
+pub mod open;
 pub mod panes;
 pub mod quote;
 pub mod workspace;
