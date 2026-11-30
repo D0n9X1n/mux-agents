@@ -100,6 +100,8 @@ pub fn open_with(
     if let Err(why) = core_location(&ctx.env, host.windows()) {
         return refuse(1, "session", why);
     }
+    // Every other value the create passes to the multiplexer, checked here too: none may refuse after a core started.
+    precheck(ctx, exe, host.windows())?;
     let root = ctx.state_root.clone();
     // The plan and a new registration under one hold of the registry lock: a workspace another open registered just
     // before is seen, reused for the same folder, and never claimed twice.
@@ -201,6 +203,35 @@ pub fn open_with(
             opened,
         })
     })
+}
+
+/// The state root and the program, as the create passes them to the multiplexer: the root a canonical absolute UTF-8
+/// folder that passes `quote::mux_value` (its `-e` value) and the launch allowlist (the board's spec path in its
+/// launch), and the program one the allowlist takes. Refused, with why, before any core starts.
+fn precheck(ctx: &Ctx, exe: &str, windows: bool) -> Res<()> {
+    let root = &ctx.state_root;
+    if !registry::is_folder(root) {
+        return refuse(
+            2,
+            "usage",
+            "the state root is not a canonical absolute path",
+        );
+    }
+    let Some(text) = root.to_str() else {
+        return refuse(2, "usage", "the state root is not UTF-8");
+    };
+    if let Err(why) = crate::session::quote::mux_value(text) {
+        return refuse(2, "usage", why);
+    }
+    if !crate::session::quote::allowed(text, windows) {
+        return refuse(
+            2,
+            "usage",
+            "the state root has a character a launch cannot hold",
+        );
+    }
+    Launch::new(&[exe, "standby"], windows).or_else(|why| refuse(2, "usage", &why))?;
+    Ok(())
 }
 
 /// `(exists, ours)` of session `name` on `host`'s server: none when the server is down; else the probe and the local
@@ -1041,6 +1072,49 @@ mod tests {
             );
             assert!(crate::session::list(&w.ctx.state_root).unwrap().is_empty());
         }
+    }
+
+    // Every value the create would refuse is refused before any core starts, anything is registered or the
+    // multiplexer is called: a state root tmux would read as a format, a separator or a control byte, a relative
+    // one, and a program path outside the launch allowlist. Before, each refused in the create, after the core started.
+    #[test]
+    fn a_state_root_or_program_that_cannot_reach_the_multiplexer_refuses_first() {
+        for (root, exe) in [
+            (Some("st#x"), EXE),
+            (Some("st;x"), EXE),
+            (Some("st\u{1}x"), EXE),
+            (None, "/x/mux(agent)"),
+        ] {
+            let mut w = world();
+            if let Some(rel) = root {
+                w.ctx.state_root = w.at(rel);
+                crate::testing::private_tree(w._dir.path(), &w.ctx.state_root);
+            }
+            let host = Fake::default();
+            made(&host);
+            let why = open_with(&w.ctx, &host, None, &w.at("x/app"), false, exe).unwrap_err();
+            assert_ne!(why.check, "", "{root:?} {exe}: {why:?}");
+            assert!(
+                host.started.borrow().is_empty(),
+                "{root:?} {exe}: a core started"
+            );
+            assert!(
+                host.calls.borrow().is_empty(),
+                "{root:?} {exe}: the multiplexer was called"
+            );
+            assert!(
+                crate::session::list(&w.ctx.state_root)
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{root:?} {exe}: registered"
+            );
+        }
+        let mut w = world();
+        w.ctx.state_root = PathBuf::from("relative/state");
+        let host = Fake::default();
+        made(&host);
+        assert!(open_with(&w.ctx, &host, None, &w.at("x/app"), false, EXE).is_err());
+        assert!(host.started.borrow().is_empty() && host.calls.borrow().is_empty());
     }
 
     // Item 5: the core is checked before the multiplexer is touched: the binary's version gate (`ready`) and every
