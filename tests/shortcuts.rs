@@ -4,6 +4,10 @@
 //! everywhere; a shell that is missing is skipped locally and fails in CI (`CI` set).
 
 use std::path::Path;
+#[path = "support/private_env.rs"]
+mod private_env;
+
+use private_env::{fixture_dir, private_env};
 use std::process::{Command, Output};
 
 const OUTSIDE: &str = "up needs tmux or rmux for now";
@@ -11,6 +15,7 @@ const OUTSIDE: &str = "up needs tmux or rmux for now";
 /// Runs `script` in `shell` with no multiplexer, no herdr terminal and the built binary as MUX_AGENTS_BIN.
 fn run(shell: &str, args: &[&str]) -> Option<Output> {
     let mut command = Command::new(shell);
+    private_env(&mut command, &fixture_dir("mxit-"));
     command
         .args(args)
         .env("MUX_AGENTS_BIN", env!("CARGO_BIN_EXE_mux-agent"))

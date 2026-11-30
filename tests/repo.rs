@@ -5923,7 +5923,74 @@ const HC_FIELDS: [(&str, &str); 2] = [
 ];
 
 /// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
-const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 0] = [];
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 11] = [
+    (
+        "tests/cli.rs",
+        "report_quiet_prints_no_byte",
+        "let out = Command::new(",
+        "a test body, not a helper: it removes the multiplexer and herdr variables itself and refuses at the endpoint",
+    ),
+    (
+        "tests/cli.rs",
+        "scoped_launcher_runs_once_with_explicit_context",
+        "Command::new(env!(",
+        "a test body (live): the launcher entry runs a private spec under its own folder, before any verb",
+    ),
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "let mut child = Command::new(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "Command::new(env!(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_core.rs",
+        "an_exited_child_still_held_is_not_listed",
+        "let mut hold = ",
+        "a test body (live): the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_core.rs",
+        "wait_gone_returns_once_a_real_child_left_the_table",
+        "let mut hold = ",
+        "a test body (live): the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_goals.rs",
+        "with_its_core_stopped_a_keeper_starts_nothing_and_ends_after_the_grace",
+        "let mut keeper = ",
+        "a test body (live): cleared, then exactly its private core's environment (PrivateCore)",
+    ),
+    (
+        "tests/board.rs",
+        "start_in",
+        "let mut c = Command::new(",
+        "cleared, with HOME under its own folder and only a fake hc on PATH: the board tests measure that environment",
+    ),
+    (
+        "tests/live_board.rs",
+        "board",
+        "let mut command = Command::new(",
+        "cleared, then exactly its private core's environment (PrivateCore)",
+    ),
+    (
+        "tests/support/private_core.rs",
+        "command",
+        "let mut c = Command::new(",
+        "PrivateCore::apply clears it and sets the core's own private HOME, XDG_RUNTIME_DIR and HC_SESSION",
+    ),
+    (
+        "tests/support/open_core.rs",
+        "run",
+        "let mut command = std::process::Command::new(",
+        "cleared, then exactly its private environment and the core's own HC_SESSION",
+    ),
+];
 
 #[test]
 fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {

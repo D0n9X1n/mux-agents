@@ -1,13 +1,19 @@
 //! The entry end to end: argv in, one reply line and an exit code out (MuxAgents.ps1:29-57, 1673-1681).
 
+#[path = "support/private_env.rs"]
+mod private_env;
+
+use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Never inside the caller's own multiplexer: no endpoint, so no call can reach a real server. Never in a herdr terminal
-// either: run from one, every verb would refuse `herdr` before the check a test names.
+// either: run from one, every verb would refuse `herdr` before the check a test names. Never with the caller's hc core:
+// a private HOME, XDG_RUNTIME_DIR and HC_SESSION, and no inherited HC_*.
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut command, &fixture_dir("mxit-"));
     command.args(args);
     for name in [
         "MUX_AGENTS_TEST_PANIC",

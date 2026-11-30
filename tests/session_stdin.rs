@@ -1,6 +1,10 @@
 //! The Copilot `sessionStart` hook exactly as hooks.json states it, with Copilot's JSON on stdin (report-2b K3),
 //! through each shell that may run it. Outside tmux, rmux and hc no client is above the test process (the walk stops
 //! at this test binary, neither a shell nor a client), so the reply echoes the session and nothing is written.
+#[path = "support/private_env.rs"]
+mod private_env;
+
+use private_env::{fixture_dir, private_env};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -23,6 +27,7 @@ fn hook(field: &str) -> String {
 
 /// Runs `command` from the plugin root with `body` on stdin; the exit code, the reply, whether `live/` exists.
 fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, bool) {
+    private_env(&mut command, &fixture_dir("mxit-"));
     let dir = std::env::temp_dir().join(format!("session-stdin-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -87,6 +92,7 @@ fn check(label: &str, (code, reply, live): (Option<i32>, Value, bool)) {
 
 fn binary() -> Command {
     let mut bin = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut bin, &fixture_dir("mxit-"));
     bin.args(["report", "-Session", "-Stdin"]);
     bin
 }
