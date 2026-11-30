@@ -75,7 +75,13 @@ pub fn goals<T, E: From<&'static str>>(
             crate::state::private_windows::private_dirs(&[&dir])?;
             // A folder made just now is durable in the state root too, before the first record in it.
             crate::state::fs::durable_dir(&dir, &ctx.state_root)?;
-            write_json_durable(&path, &json)?;
+            // A flush that fails after the new record is in place: the change may stand. Said so, so the person
+            // lists before retrying, never told that nothing happened.
+            write_json_durable(&path, &json).map_err(|_| {
+                Refusal::internal(
+                    "the goals record may have been recorded but was not confirmed on disk; check with goal -List",
+                )
+            })?;
         }
         Ok(out)
     })

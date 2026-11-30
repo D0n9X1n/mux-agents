@@ -590,3 +590,22 @@ fn the_cap_is_exactly_the_records_json_size() {
         "a refused change touched the file"
     );
 }
+
+// A write whose folder flush fails after the new record is in place says the change may have landed, never that
+// nothing happened: a list shows what is there.
+#[test]
+fn a_failed_flush_says_the_change_may_have_landed() {
+    let (_fakes, ctx, _w) = goal_world();
+    crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
+        .unwrap()
+        .unwrap();
+    crate::state::fs::fail_durable_flush(Some(0));
+    let e = crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "two", 2))
+        .unwrap_err();
+    crate::state::fs::fail_durable_flush(None);
+    assert!(
+        e.message.contains("may have been recorded"),
+        "{}",
+        e.message
+    );
+}
