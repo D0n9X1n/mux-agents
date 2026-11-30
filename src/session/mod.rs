@@ -217,14 +217,29 @@ fn record(session: &Session) -> Res<Value> {
 }
 
 /// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
-/// makes it. A record this call made is on disk when it returns: the folder is flushed after the name is linked.
+/// makes it. A record this call made is on disk when it returns: every folder this call made is flushed into its
+/// parent, up through the first that already existed, before the name is linked (and removed again when a flush
+/// fails, so the next claim flushes them); the registry folder is flushed after the name is linked.
 pub fn claim(root: &Path, session: &Session) -> Res<bool> {
     let v = record(session)?;
+    let missing: Vec<PathBuf> = dir(root)
+        .ancestors()
+        .take_while(|d| std::fs::symlink_metadata(d).is_err())
+        .map(Path::to_path_buf)
+        .collect();
     let Some(sessions) = private_registry(root, true)? else {
         return Err(Refusal::internal(
             "the session registry folder cannot be made",
         ));
     };
+    for made in &missing {
+        if let Err(e) = fs::sync_dir(made.parent().unwrap_or(made)) {
+            for made in &missing {
+                let _ = std::fs::remove_dir(made);
+            }
+            return Err(e.into());
+        }
+    }
     let made = fs::claim_json(&path(root, &session.name), &v)?;
     if made {
         fs::sync_dir(&sessions)?;
