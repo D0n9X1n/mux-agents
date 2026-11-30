@@ -165,6 +165,7 @@ impl CoreLink for FakeCore {
 struct FakeOs {
     log: Log,
     exits: Arc<AtomicBool>,
+    cascade: Arc<AtomicBool>,
     starts: Arc<Mutex<HashMap<u32, VecDeque<i64>>>>,
 }
 
@@ -173,6 +174,8 @@ struct FakeWatch {
     pid: u32,
     exits: Arc<AtomicBool>,
     signalled: AtomicBool,
+    // Set: a signal to any pid ends every watched pid (a holder whose clients go with it).
+    cascade: Arc<AtomicBool>,
 }
 
 impl Watch for FakeWatch {
@@ -183,6 +186,9 @@ impl Watch for FakeWatch {
     fn signal(&self) -> Result<(), String> {
         say(&self.log, format!("signal {}", self.pid));
         self.signalled.store(true, Ordering::SeqCst);
+        if self.cascade.load(Ordering::SeqCst) {
+            self.exits.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -195,6 +201,7 @@ impl ProcOs for FakeOs {
             pid,
             exits: self.exits.clone(),
             signalled: AtomicBool::new(false),
+            cascade: self.cascade.clone(),
         }))
     }
     fn start(&self, pid: u32) -> Option<i64> {
@@ -233,6 +240,7 @@ impl Holders for FakeHolders {
 struct World {
     log: Log,
     exits: Arc<AtomicBool>,
+    cascade: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
     until_stop: Arc<AtomicBool>,
     starts: Arc<Mutex<HashMap<u32, VecDeque<i64>>>>,
@@ -243,6 +251,7 @@ impl World {
         World {
             log: Arc::default(),
             exits: Arc::new(AtomicBool::new(true)),
+            cascade: Arc::new(AtomicBool::new(false)),
             held: Arc::new(AtomicBool::new(false)),
             until_stop: Arc::new(AtomicBool::new(false)),
             starts: Arc::default(),
@@ -253,6 +262,7 @@ impl World {
             os: Arc::new(FakeOs {
                 log: self.log.clone(),
                 exits: self.exits.clone(),
+                cascade: self.cascade.clone(),
                 starts: self.starts.clone(),
             }),
             holders: Arc::new(FakeHolders {
@@ -702,4 +712,20 @@ fn a_folder_finds_the_deepest_live_root_that_holds_it() {
     drop(child);
     assert_eq!(parent.release(), Verdict::Gone);
     assert!(teardown::Handle::of(&parent.join("x")).is_none());
+}
+
+// A crash of several pids in one call: once one is signalled, a later one that exits by itself (a client whose holder
+// was just killed) is not signalled, and that is no failure. Before any signal, a queued exit still refuses the call.
+#[test]
+fn crash_sends_nothing_to_a_pid_that_exits_with_an_earlier_one() {
+    let w = World::new();
+    w.exits.store(false, Ordering::SeqCst);
+    let root = w.root();
+    root.handle()
+        .core(FakeCore::with_terminals(&w.log, vec![status(7)], vec![11]));
+    // Pid 11 exits as soon as pid 7 is signalled.
+    w.cascade.store(true, Ordering::SeqCst);
+    assert_eq!(root.handle().crash(&[7, 11]), Ok(()));
+    assert!(!said(&w.log).contains(&"signal 11".to_string()), "{:?}", said(&w.log));
+    assert_eq!(root.release(), Verdict::Gone);
 }
