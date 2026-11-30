@@ -24,19 +24,22 @@ pub fn standby_main(args: &[String], clock: &dyn crate::ctx::Clock) -> Option<u8
     Some(0)
 }
 
-/// `new-session` of `name` for its core, its first pane the inert `standby` launch, in one sequence with the mark
-/// (`@swarm-session <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token
-/// (`@swarm-nonce`); `-P -F '#{pane_id}'` prints the first pane's id alone. None when the name, the core or the token
-/// is not one.
+/// `new-session` of `name` for its core in `folder` (its own argument, never part of a command string; a canonical
+/// absolute folder), its first pane the inert `standby` launch, in one sequence with the mark (`@swarm-session
+/// <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token (`@swarm-nonce`);
+/// `-P -F '#{pane_id}'` prints the first pane's id alone. None when the name, the core, the folder or the token is not
+/// one.
 pub fn create_first(
     name: &str,
     core: &str,
+    folder: &str,
     standby: &Launch,
     nonce: &str,
 ) -> Option<Vec<OsString>> {
     if crate::session::check_name(name).is_err()
         || !crate::session::is_core_name(core)
         || !crate::session::quote::is_nonce(nonce)
+        || !crate::session::is_folder(std::path::Path::new(folder))
     {
         return None;
     }
@@ -50,6 +53,8 @@ pub fn create_first(
         "#{pane_id}",
         "-s",
         name,
+        "-c",
+        folder,
         "-e",
         &env,
         standby.line(),
@@ -457,7 +462,7 @@ mod tests {
             strs(&mark("eng")),
             ["show-options", "-q", "-v", "-t", "=eng:", "@swarm-session"]
         );
-        let c = create_first("eng", "sw-0123abcd", &inert(), NONCE).unwrap();
+        let c = create_first("eng", "sw-0123abcd", "/w", &inert(), NONCE).unwrap();
         assert!(
             strs(&c)
                 .windows(5)
@@ -476,10 +481,10 @@ mod tests {
     // `remain-on-exit off` and the pane's token are set in one sequence, which reports the pane id alone.
     #[test]
     fn the_first_pane_is_an_inert_standby_with_its_token_in_one_sequence() {
-        let c = create_first("eng", "sw-0123abcd", &inert(), NONCE).unwrap();
+        let c = create_first("eng", "sw-0123abcd", "/w/web app", &inert(), NONCE).unwrap();
         let c = strs(&c);
         assert_eq!(
-            &c[..11],
+            &c[..13],
             [
                 "new-session",
                 "-d",
@@ -488,6 +493,8 @@ mod tests {
                 "#{pane_id}",
                 "-s",
                 "eng",
+                "-c",
+                "/w/web app",
                 "-e",
                 "HC_SESSION=sw-0123abcd",
                 inert().line(),
@@ -505,9 +512,10 @@ mod tests {
                 "{want:?} in {c:?}"
             );
         }
-        assert!(create_first("eng", "sw-0123abcd", &inert(), "swn-x").is_none());
-        assert!(create_first("Eng", "sw-0123abcd", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-1", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "/w", &inert(), "swn-x").is_none());
+        assert!(create_first("Eng", "sw-0123abcd", "/w", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-1", "/w", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "w/x", &inert(), NONCE).is_none());
     }
 
     // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.
