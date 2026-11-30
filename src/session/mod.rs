@@ -6,6 +6,7 @@ pub mod hcenv;
 pub mod mark;
 pub mod panes;
 pub mod quote;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
