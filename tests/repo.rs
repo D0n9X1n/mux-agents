@@ -6036,8 +6036,68 @@ fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
 /// `passwd_home`, `lock_root` or `owned_dir`, may name `env`, `getenv` or `home_dir`: no variable (HOME,
 /// XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks. Each finding names why.
 fn release_lock_root_findings(src: &str) -> Vec<String> {
-    let _ = src;
-    Vec::new()
+    // Structure and tokens from the masked code (comments and strings blank); attributes from the code with its strings
+    // kept, without whitespace.
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+    // Each function: its name, its attributes, its body.
+    let items: Vec<(String, String, &str)> = fn_bodies(&code)
+        .into_iter()
+        .filter_map(|(name, open, close)| {
+            let at = code[..open].rfind(&format!("fn {name}"))?;
+            let from = code[..at].rfind([';', '}']).map_or(0, |k| k + 1);
+            Some((name, squeeze(&kept[from..at]), &code[open..close]))
+        })
+        .collect();
+    let word = |body: &str, token: &str| {
+        body.match_indices(token).any(|(k, _)| {
+            let b = body.as_bytes();
+            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
+        })
+    };
+    const RELEASE: &str = r#"#[cfg(not(any(test,feature="test-panic",feature="live")))]"#;
+    let mut found = Vec::new();
+    let mut release = 0;
+    let mut unix_admission = 0;
+    for (name, attributes, body) in &items {
+        let checked = match name.as_str() {
+            "root_of" if attributes.contains(RELEASE) => {
+                release += 1;
+                if !body.contains("admission_root()") {
+                    found.push("the release root_of does not call admission_root()".to_string());
+                }
+                true
+            }
+            "admission_root" => {
+                if attributes.contains("#[cfg(unix)]") {
+                    unix_admission += 1;
+                    if !body.contains("passwd_home()") {
+                        found.push(
+                            "the Unix admission_root does not call passwd_home()".to_string(),
+                        );
+                    }
+                }
+                true
+            }
+            "passwd_home" | "lock_root" | "owned_dir" => true,
+            _ => false,
+        };
+        for token in ["env", "getenv", "home_dir"] {
+            if checked && word(body, token) {
+                found.push(format!("fn {name} names `{token}`"));
+            }
+        }
+    }
+    if release != 1 {
+        found.push(format!("{release} release root_of functions, not 1"));
+    }
+    if unix_admission != 1 {
+        found.push(format!(
+            "{unix_admission} Unix admission_root functions, not 1"
+        ));
+    }
+    found
 }
 
 #[test]
