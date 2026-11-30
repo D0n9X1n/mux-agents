@@ -759,6 +759,155 @@ mod tests {
         );
     }
 
+    const DAEMON: u32 = 154;
+    const PTY_HOST: u32 = 155;
+    const BG_CLAUDE: u32 = 160;
+
+    // As Claude Code 2.1.326 runs a background session: caller 4242 > shell 170 > `claude --session-id` 160 >
+    // `claude --bg-pty-host <sock>` 155 > `claude daemon run` 154 > launchd. The tmux server 900 and its pane 100 (the
+    // person's viewer) are listed too, but the caller is not below them.
+    fn background() -> Fakes {
+        let fakes = Fakes::default();
+        fakes.process(testing::row(SERVER, 1, SERVER_START));
+        fakes.process(testing::row(PANE, SERVER, 1000));
+        fakes.process(testing::row(DAEMON, 1, 500));
+        let claude = "/opt/claude/claude".to_string();
+        fakes.process(Row {
+            path: Some(claude.clone()),
+            argv: Some(vec![
+                claude,
+                "--bg-pty-host".into(),
+                "/tmp/cc-daemon/pty/a.sock".into(),
+            ]),
+            ..testing::row(PTY_HOST, DAEMON, 600)
+        });
+        fakes.process(testing::row(BG_CLAUDE, PTY_HOST, 700));
+        fakes.process(testing::row(SHELL, BG_CLAUDE, 1700));
+        fakes.process(testing::row(CALLER, SHELL, 2000));
+        fakes.shell(PANE);
+        fakes.shell(SHELL);
+        fakes.client(PTY_HOST, Client::Claude);
+        fakes.client(BG_CLAUDE, Client::Claude);
+        fakes.mux_rule("display-message", 0, "900|100|$3|@1|\n", "");
+        fakes
+    }
+
+    fn resolve_in(fakes: &Fakes, pairs: &[(&str, &str)]) -> Res<Caller> {
+        let mut ctx = fakes.ctx();
+        ctx.env = Env::from_pairs(pairs.iter().map(|(k, v)| (*k, v.to_string())));
+        resolve(&ctx)
+    }
+
+    const BACKGROUND: &str = "1 background this Claude Code session runs in the background under its daemon, not in a \
+        tmux or rmux pane, so mux-agents cannot place anything here. Open the side bar from a shell pane in the window \
+        where you view the session: run `\"/bin/mux-agent\" sidebar` there.";
+
+    #[test]
+    fn background_session_refuses_background() {
+        // No endpoint at all (the session's own environment), a TMUX set by hand to the viewer's live pane, or a stale
+        // TMUX naming a server that is gone: never the bare endpoint or caller message, and never a pane.
+        let tmux = format!("{},{SERVER},0", socket());
+        let stale = format!("{},31337,0", socket());
+        for pairs in [
+            vec![],
+            vec![("TMUX", tmux.as_str()), ("TMUX_PANE", "%1")],
+            vec![("TMUX", stale.as_str()), ("TMUX_PANE", "%1")],
+        ] {
+            let fakes = background();
+            if pairs.iter().any(|(_, v)| *v == stale) {
+                fakes.mux_first("display-message", 1, "", "no server running");
+            }
+            assert_eq!(
+                outcome(resolve_in(&fakes, &pairs)),
+                BACKGROUND,
+                "{pairs:?}"
+            );
+        }
+        // No endpoint: the multiplexer is never called.
+        let fakes = background();
+        resolve_in(&fakes, &[]).unwrap_err();
+        assert!(fakes.mux_calls().is_empty());
+    }
+
+    #[test]
+    fn background_job_env_refuses_background() {
+        // The job folder Claude Code's daemon gives a background session names it even where the ancestry does not.
+        let fakes = human();
+        assert_eq!(
+            outcome(resolve_in(&fakes, &[("CLAUDE_JOB_DIR", "/jobs/95a04bfa")])),
+            BACKGROUND
+        );
+        // Every Claude Code tool shell has CLAUDE_CODE_CHILD_SESSION=1, a foreground one too: it names no background.
+        let fakes = human();
+        assert_eq!(
+            outcome(resolve_in(&fakes, &[("CLAUDE_CODE_CHILD_SESSION", "1")])),
+            "1 endpoint not inside a tmux or rmux pane"
+        );
+        let fakes = human();
+        assert_eq!(
+            outcome(resolve_in(&fakes, &[("CLAUDE_JOB_DIR", "")])),
+            "1 endpoint not inside a tmux or rmux pane"
+        );
+    }
+
+    #[test]
+    fn a_pane_caller_is_never_background() {
+        // The job variable, leaked into a pane, changes nothing for a caller the walk proves below its pane.
+        let fakes = human();
+        let tmux = format!("{},{SERVER},0", socket());
+        let pairs = [
+            ("TMUX", tmux.as_str()),
+            ("TMUX_PANE", "%1"),
+            ("CLAUDE_JOB_DIR", "/jobs/95a04bfa"),
+        ];
+        assert_eq!(outcome(resolve_in(&fakes, &pairs)), "Human");
+        // A server started without detaching inside a background session: its pane is reached before the pty host.
+        let fakes = background();
+        fakes.forget(PANE);
+        fakes.forget(SERVER);
+        fakes.process(testing::row(SERVER, BG_CLAUDE, 800));
+        fakes.process(testing::row(PANE, SERVER, 1000));
+        fakes.forget(SHELL);
+        fakes.process(testing::row(SHELL, PANE, 1700));
+        assert_eq!(outcome(resolve_in(&fakes, &pairs[..2])), "Human");
+    }
+
+    #[test]
+    fn unknown_ancestry_keeps_the_old_refusal() {
+        // A row the walk cannot read (the caller's own, or one between it and the pty host), a pty host whose command
+        // line or client identity cannot be read: nothing is proven, so the refusal is today's, and nothing is placed.
+        let not_inside = "1 endpoint not inside a tmux or rmux pane";
+        for unreadable in [CALLER, SHELL, BG_CLAUDE, PTY_HOST] {
+            let fakes = background();
+            fakes.deny(unreadable);
+            assert_eq!(outcome(resolve_in(&fakes, &[])), not_inside, "{unreadable}");
+        }
+        let no_argv = background();
+        no_argv.forget(PTY_HOST);
+        no_argv.process(testing::row(PTY_HOST, DAEMON, 600));
+        no_argv.client(PTY_HOST, Client::Claude);
+        let not_claude = background();
+        not_claude.forget(PTY_HOST);
+        not_claude.process(Row {
+            argv: Some(vec!["/bin/other".into(), "--bg-pty-host".into()]),
+            ..testing::row(PTY_HOST, DAEMON, 600)
+        });
+        let unlisted = background();
+        unlisted.table_fails();
+        unlisted.deny(SHELL);
+        for fakes in [no_argv, not_claude, unlisted] {
+            assert_eq!(outcome(resolve_in(&fakes, &[])), not_inside);
+        }
+        // The same with TMUX set by hand: the caller refusal stays.
+        let fakes = background();
+        fakes.deny(BG_CLAUDE);
+        let tmux = format!("{},{SERVER},0", socket());
+        assert_eq!(
+            outcome(resolve_in(&fakes, &[("TMUX", tmux.as_str()), ("TMUX_PANE", "%1")])),
+            "1 caller caller is not below its tmux pane"
+        );
+    }
+
     #[test]
     fn human_kind_when_no_client() {
         let fakes = human();
