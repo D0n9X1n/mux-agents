@@ -173,6 +173,13 @@ flowchart TD
 - `kill_hard` kills the core outright (SIGKILL; on Windows `taskkill /F`) and starts it again; the terminals it ran survive in hc's `hold`, so a core kill alone loses no member. The teardown sweep ends every holder whose argv names this fixture's socket prefix, `<socket stem>.holder.`, checked by pid and start.
 - `PrivateCore::installed()` fails with `live tests require hc >=0.1.21` when neither `hc` nor `herdr-core` is on `PATH`, or its `--version` is older. `scripts/dev/hc.sh` needs `RUNNER_TEMP` and `GITHUB_PATH`, so it runs in CI only; locally, install herdr-core yourself.
 
+### What a fixture may end or remove
+
+- A fixture never kills what is not proven its own: a process is a kill target only when it was identified by its pid and the start read then, and it is ended only through a handle bound to that process (a Linux pidfd), never by pid number.
+- A fixture never deletes a folder whose core may still run. A failed stop, a sweep stop that failed, a holder the sweep could not end, or a core never proven stopped keeps the folder as evidence, and the test fails naming the pid, the socket and the kept folder.
+- No socket found after a start proves nothing, and neither does a stop that exits 0 for a process never identified.
+- The model does not cover a deliberate attacker running as the same user.
+
 ### The fake client
 
 - `src/bin/fake-client.rs` is copied to `<dir>/bin/claude` and `<dir>/bin/copilot`, first on `PATH`, so a pane that starts a client starts it. Without `MUX_IT_DIR` it exits 2 at once.

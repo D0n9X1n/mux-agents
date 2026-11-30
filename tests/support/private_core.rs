@@ -1,3 +1,9 @@
+//! A private hc core per fixture, in a folder of its own.
+//!
+//! The fixture model, which every teardown follows: a fixture never kills what is not proven its own (a pid with the
+//! start read when it was identified, ended only through a handle bound to it), and never deletes a folder whose core
+//! may still run (a stop that failed, a sweep that could not end a holder, or a core never proven stopped keeps it,
+//! and the test fails naming it). It does not cover a deliberate attacker running as the same user.
 #![allow(dead_code)]
 use serde_json::Value;
 use std::{
@@ -273,8 +279,15 @@ impl PrivateCore {
         let marks = self.holder_marks();
         let mut left = Vec::new();
         for _ in 0..3 {
-            if self.started {
-                let _ = run(self.command(&["server", "stop", "--json"]), &self.dir);
+            if self.started
+                && let Err(e) = run(self.command(&["server", "stop", "--json"]), &self.dir)
+            {
+                // A core that will not stop may still run in the folder, holder or not: the folder is kept.
+                self.failed.store(true, Ordering::SeqCst);
+                let _ = fs::write(
+                    self.dir.join("core-stop-failed"),
+                    format!("sweep stop: {e}"),
+                );
             }
             let Ok(table) = host.table() else {
                 return left;

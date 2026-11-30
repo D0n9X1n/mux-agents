@@ -436,15 +436,52 @@ fn own_group_pin(text: &str, start: &str, inner: usize) -> Result<(), String> {
             format!("{start} does not call own_group at its top level before it spawns")
         })?;
     // No attribute takes the call away on some target (`#[cfg(unix)]` above it). Rust applies an attribute across
-    // comment and blank lines (comments are blank here), so the line checked is the first code line above the call.
-    let above = body[..at].iter().rev().find(|l| !l.trim().is_empty());
-    match above {
-        Some(l) if l.trim_start().starts_with("#[") => Err(format!(
-            "{start}'s own_group call has an attribute: {}",
-            l.trim()
+    // comment and blank lines (comments are blank here), and its tokens may be split by whitespace and comments over
+    // several lines, so the check is on the code above the call as one text.
+    let above: Vec<&str> = body[..at].iter().map(|l| l.as_str()).collect();
+    match attribute_before(&above.join("\n")) {
+        Some(attribute) => Err(format!(
+            "{start}'s own_group call has an attribute: {attribute}"
         )),
-        _ => Ok(()),
+        None => Ok(()),
     }
+}
+
+// The attribute that ends `code` (comments already blanked), if one does: the code ends with `]`, and the `[` that
+// opens that bracket follows a `#` (or `#` and `!`), with only whitespace between those tokens.
+fn attribute_before(code: &str) -> Option<String> {
+    let chars: Vec<char> = code.trim_end().chars().collect();
+    if chars.last() != Some(&']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut open = None;
+    for at in (0..chars.len()).rev() {
+        match chars[at] {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let before = |at: usize| (0..at).rev().find(|&i| !chars[i].is_whitespace());
+    let mut mark = before(open?)?;
+    if chars[mark] == '!' {
+        mark = before(mark)?;
+    }
+    (chars[mark] == '#').then(|| {
+        chars[mark..]
+            .iter()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 // The pin refuses an attribute above the call however far up it is: Rust applies it across comment and blank lines, so
@@ -478,6 +515,31 @@ fn the_own_group_pin_refuses_an_attribute_above_comment_lines() {
     }
     let plain = "fn captured_kill(\n    let mut command = Command::new(path);\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}\n";
     assert_eq!(own_group_pin(plain, "fn captured_kill(", 4), Ok(()));
+}
+
+// An attribute is `#`, then `[` (or `!` and `[`), with whitespace and comments allowed between the tokens, and may run
+// over several lines: the pin refuses every such spelling above the call, not only a line that starts with `#[`.
+#[test]
+fn the_own_group_pin_refuses_an_attribute_however_it_is_spelled() {
+    let source = |attribute: &str| {
+        format!(
+            "fn captured_kill(\n    let mut command = Command::new(path);\n{attribute}\n    // Its own group.\n\n    own_group(&mut command);\n    command.spawn()\n}}\n"
+        )
+    };
+    for attribute in [
+        "    # /* c */ [cfg(unix)]",
+        "    #\n    [cfg(unix)]",
+        "    #[cfg(all(\n        unix,\n    ))]",
+        "    # ! [cfg(unix)]",
+    ] {
+        let refused = own_group_pin(&source(attribute), "fn captured_kill(", 4);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("attribute")),
+            "the attribute {attribute:?} was let through: {refused:?}"
+        );
+    }
+    let indexed = "fn captured_kill(\n    let mut command = Command::new(path);\n    let mode = modes[0];\n    own_group(&mut command);\n    command.spawn()\n}\n";
+    assert_eq!(own_group_pin(indexed, "fn captured_kill(", 4), Ok(()));
 }
 
 // Spec A decision 3: the board's feed processes join their kill-on-close job at creation, never after it. That

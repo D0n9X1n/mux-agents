@@ -173,6 +173,13 @@ flowchart TD
 - `kill_hard` 直接杀掉核心（SIGKILL；Windows 上为 `taskkill /F`）再重新启动它；它运行的终端在 hc 的 `hold` 中存活，因此仅杀掉核心不会丢失任何成员。清理扫描会结束每个 argv 指名此夹具套接字前缀 `<socket stem>.holder.` 的 holder，并按 pid 和启动时间核对。
 - 当 `PATH` 上既没有 `hc` 也没有 `herdr-core`，或其 `--version` 更旧时，`PrivateCore::installed()` 以 `live tests require hc >=0.1.21` 失败。`scripts/dev/hc.sh` 需要 `RUNNER_TEMP` 和 `GITHUB_PATH`，因此只在 CI 中运行；在本地请自行安装 herdr-core。
 
+### 夹具可以结束或删除什么
+
+- 夹具从不杀掉未被证明属于自己的进程：只有按 pid 和当时读到的启动时间识别出的进程才是杀死目标，并且只通过绑定到该进程的句柄（Linux pidfd）结束它，从不按 pid 数字发信号。
+- 夹具从不删除其核心可能仍在运行的文件夹。停止失败、清理扫描的停止失败、扫描无法结束的 holder，或从未被证明已停止的核心，都会把文件夹保留为证据，并且测试会失败，指名 pid、套接字和被保留的文件夹。
+- 启动后没有找到套接字不能证明任何事；对从未识别的进程，退出码为 0 的停止也不能证明任何事。
+- 该模型不防范以同一用户身份运行的蓄意攻击者。
+
 ### 假客户端
 
 - `src/bin/fake-client.rs` 被复制为 `<dir>/bin/claude` 和 `<dir>/bin/copilot`，位于 `PATH` 最前，因此窗格启动客户端时启动的就是它。没有 `MUX_IT_DIR` 时它立即以 2 退出。
