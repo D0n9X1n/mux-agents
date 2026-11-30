@@ -165,6 +165,14 @@ fn real_lock_root() -> std::path::PathBuf {
 #[cfg(all(unix, feature = "test-panic"))]
 #[test]
 fn a_test_run_locks_nothing_under_the_real_lock_root() {
+    if std::env::var_os(RERUN).is_none() {
+        // As under a gate, which names one absolute root for its whole run: the child and the check both use it.
+        let gate = fixture_dir("mxit-").join("gate-locks");
+        rerun(
+            "a_test_run_locks_nothing_under_the_real_lock_root",
+            &[(mux_agent::state::lock::TEST_LOCKS, gate.to_str().unwrap())],
+        );
+    }
     let real = real_lock_root();
     let core = format!("mt-{}", mux_agent::util::hex_id().unwrap());
     let keeper = mux_agent::goals::keeper_spec::lock_key(&core);
