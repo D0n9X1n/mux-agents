@@ -43,7 +43,7 @@ flowchart LR
 | 动词 | 示例 | 作用 |
 |---|---|---|
 | `spawn` | `spawn -Client copilot -Name add-tests -TaskFile task.md -BriefFile brief.md -Split h` | 按会话的 `placement` 启动代理（默认是新窗口）；`-Split h\|v` 或 `-Tab` 只决定这一次；`-Model <model>` 指定它的模型（否则用客户端的默认模型）；`-Effort low\|medium\|high` 设置它的推理强度；`-NoFork` 或 `-Context brief` 让它从简报而不是你对话的分叉开始；`-Role <name>` 让它从你客户端自己的一个代理定义启动（见下文关于角色的段落） |
-| `goal` | `goal t3 "ship the parser"`，`goal -Session "keep the tests green"`，`goal -Clear t3`，`goal -List` | 为一个代理或你核心上的每个代理设定长期目标；代理自己的目标优先；Claude Code 以 `/goal` 收到它，Copilot 以消息收到（[目标](Goals-zh-CN)） |
+| `goal` | `goal t3 "ship the parser"`，`goal -Session "keep the tests green"`，`goal -Clear t3`，`goal -List` | 为一个代理或你核心上的每个代理设定长期目标；代理自己的目标优先；在目标守护进程送达之前只做记录（[目标](Goals-zh-CN)） |
 | `placement` | `placement h`，`placement tab` | 本会话之后 `spawn` 在哪里打开代理：`tab`（新窗口，默认）、`h` 或 `v`（在你旁边分屏）；单独的 `placement` 显示当前选择 |
 | `list` | `list -All` | 存活的代理、各自在做什么，以及各自的未读消息（它发出的报告，与侧边栏的 ✉ 标记计数相同，从不计入它自己结束的通知）；`-All` 加上已结束的，各带其 `exitCode`；每行最后是 `statusAt`（所显示状态的时间）、`pingedAt` 和 `noAnswer`（见 `ping`） |
 | `focus` | `focus claude-1`、`focus -Next` | 切换到代理的视图，视图已关闭时重新打开它；`-Next` / `-Prev` 按侧边栏的顺序逐个切换 |

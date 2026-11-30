@@ -10,38 +10,64 @@ use crate::state::evidence;
 use crate::state::fs::{write_json, write_json_durable};
 use crate::util::utc_o;
 
+/// A core id as the goals record keys it: lowercase (so one lock and one file on a case-insensitive volume), only
+/// `a-z0-9-`, 1 to 64 characters, never a Windows device name.
+pub fn canonical_core_id(core_id: &str) -> Result<String, &'static str> {
+    let id = core_id.to_ascii_lowercase();
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let device = matches!(id.as_str(), "con" | "prn" | "aux" | "nul")
+        || (id.len() == 4
+            && (id.starts_with("com") || id.starts_with("lpt"))
+            && id.as_bytes()[3].is_ascii_digit());
+    if !ok || device {
+        return Err("not a core id");
+    }
+    Ok(id)
+}
+
+/// The largest goals record written: well under the state reader's 1 MB, so a written record always reads back.
+pub const GOALS_MAX: usize = 512 * 1024;
+
 /// The goals record of hc core `core_id` (R11), `<state root>/goals/<core id>.json`: under the core's goals lock, read
-/// (a new empty record when none), changed by `f`, and written durably only when `f` succeeds. The outer `Res` is the
-/// lock and the files; the inner `Result` is `f`'s own answer.
-pub fn goals<T, E>(
+/// as a regular file only (a FIFO or a link is refused unopened; a new empty record when none), changed by `f`, and
+/// written durably only when `f` succeeds and changes it, and only while it stays within `GOALS_MAX`. The outer `Res`
+/// is the lock and the files; the inner `Result` is `f`'s own answer.
+pub fn goals<T, E: From<&'static str>>(
     ctx: &Ctx,
     core_id: &str,
     f: impl FnOnce(&mut crate::goals::Goals) -> Result<T, E>,
 ) -> Res<Result<T, E>> {
-    if core_id.is_empty()
-        || !core_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return Err(Refusal::internal("not a core id"));
-    }
+    let core_id = canonical_core_id(core_id).map_err(Refusal::internal)?;
     let dir = ctx.state_root.join("goals");
     let path = dir.join(format!("{core_id}.json"));
     super::lock(ctx, &format!("goals-{core_id}"), || {
-        let mut goals = match crate::state::fs::read_json(&path)? {
-            None => crate::goals::Goals::new(core_id),
-            Some(v) => crate::goals::Goals::from_json(&v)
+        let mut goals = match evidence::read(&path) {
+            evidence::Evidence::Absent => crate::goals::Goals::new(&core_id),
+            evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
                 .filter(|g| g.core_id == core_id)
                 .ok_or_else(|| Refusal::internal("the goals record is not readable"))?,
+            evidence::Evidence::Unreadable => {
+                return Err(Refusal::internal("the goals record is not readable"));
+            }
         };
         let before = goals.clone();
         let out = f(&mut goals);
         if out.is_ok() && goals != before {
+            let json = goals.to_json();
+            if json.to_string().len() > GOALS_MAX {
+                return Ok(Err(E::from(
+                    "too many goals on this core: clear some first",
+                )));
+            }
             #[cfg(unix)]
             crate::state::private_unix::private_dirs(&ctx.state_root, &[&dir])?;
             #[cfg(windows)]
             crate::state::private_windows::private_dirs(&[&dir])?;
-            write_json_durable(&path, &goals.to_json())?;
+            write_json_durable(&path, &json)?;
         }
         Ok(out)
     })

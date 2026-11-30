@@ -4,6 +4,8 @@
 
 A goal is a standing instruction an agent keeps working toward until it is met or you clear it. You can give one to a single agent, or to every agent of your herdr-core core (the session goal), at any time, while they run.
 
+**Not delivered yet.** In this release `goal` only records: no agent is told its goal until the goal keeper runs, which comes next. Every change answers `recorded; delivered when the goal keeper runs`.
+
 ## Set, replace, clear, list
 
 | Command | What it does |
@@ -14,15 +16,15 @@ A goal is a standing instruction an agent keeps working toward until it is met o
 | `goal -Clear -Session` | ends the session goal and every agent goal |
 | `goal -List` | shows the session goal and each agent goal |
 
-An agent's own goal wins over the session goal. A goal is one line of text, at most 4000 characters. Only you set goals: a call from a sandboxed agent is refused, as every command is. Managed members may have goals; nothing is ever killed.
+An agent's own goal wins over the session goal. A goal is one line of text, at most 4000 characters as Claude Code counts them (UTF-16 units), and not one of Claude Code's own clear words (`clear`, `stop`, `off`, `reset`, `none`, `cancel`), which it would read as a clear. Only you change goals: an agent's call, a managed member's included, is refused; anyone may list them. Managed members may have goals; nothing is ever killed.
 
 ## Where it is kept
 
-Each core has one goals record, `<state root>/goals/<core id>.json`, changed only under that core's lock: read, changed, written durably. `-List` reads it. The core is the one `hc server status` reports for you, so goals never cross to another core.
+Each core has one goals record, `<state root>/goals/<core id>.json` (the id in lowercase), changed only under that core's lock: read (as a regular file only), changed, written durably. A change that would make it larger than 512 KB is refused, so it always reads back. `-List` reads it. The core is the one `hc server status` reports for you, so goals never cross to another core.
 
-## How an agent gets it
+## How an agent will get it
 
-Each client gets its goal in its own goal form, through `hc send`, which waits while a person is typing at the agent's prompt:
+The goal keeper will give each client its goal in its own goal form, from the record, through `hc send`, which waits while a person is typing at the agent's prompt:
 
 | Client | Set or replace | Clear | Met |
 |---|---|---|---|
@@ -33,7 +35,7 @@ Copilot has no goal of its own (measured on 1.0.118): only an autopilot mode, st
 
 ## The keeper
 
-The keeper is not running yet: this release records goals and delivers agent goals at once. A session goal is recorded, and reaches each agent when the keeper delivers it. Its rules are fixed and tested:
+The keeper is not running yet: this release only records goals. Its rules are fixed and tested:
 
 While goals remain, one keeper per core follows the core's events and gives an idle agent one "continue toward your goal" nudge:
 

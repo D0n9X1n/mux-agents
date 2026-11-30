@@ -165,22 +165,44 @@ fn the_goals_of_a_core_are_changed_under_its_lock_and_kept() {
         .unwrap()
         .unwrap();
     assert_eq!(after.agents["t1"].set_ms, 5);
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root);
 }
 
-fn goal_world() -> (crate::testing::Fakes, crate::ctx::Ctx, std::path::PathBuf) {
-    let fakes = crate::testing::Fakes::default();
-    fakes.hc_install("hc");
-    let mut ctx = fakes.ctx();
-    let root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("mxg-{}", crate::util::hex_id().unwrap()));
-    std::fs::create_dir_all(&root).unwrap();
+// A person in pane %1 (the agents fixture), with a fake hc on its PATH.
+fn goal_world() -> (
+    crate::testing::Fakes,
+    crate::ctx::Ctx,
+    crate::agents::fixture::World,
+) {
+    person_or_agent(false)
+}
+
+fn person_or_agent(
+    agent: bool,
+) -> (
+    crate::testing::Fakes,
+    crate::ctx::Ctx,
+    crate::agents::fixture::World,
+) {
+    let w = if agent {
+        crate::agents::fixture::World::agent("")
+    } else {
+        crate::agents::fixture::World::human("")
+    };
+    w.fakes.hc_install("hc");
+    let fakes = w.fakes.clone();
+    let mut ctx = w.fakes.ctx();
+    ctx.env = w.ctx.env.clone();
+    ctx.state_root = w.ctx.state_root.clone();
+    ctx.cwd = w.ctx.cwd.clone();
+    std::fs::create_dir_all(&ctx.state_root).unwrap();
     #[cfg(unix)]
-    std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    ctx.state_root = root.clone();
-    (fakes, ctx, root)
+    std::fs::set_permissions(
+        &ctx.state_root,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    (fakes, ctx, w)
 }
 
 fn ok(stdout: &str) -> crate::error::Res<crate::spawn::Out> {
@@ -202,32 +224,34 @@ fn request(positional: &[&str], switches: &[&'static str]) -> crate::cli::Reques
     }
 }
 
-// `goal t1 "<text>"`: the caller's core (by its status) gets the goal in its record, and the agent gets `/goal <text>`
-// through `hc send`, which waits for a person's draft.
+// `goal t1 "<text>"`: the caller's core (by its status) gets the goal in its record. Nothing is sent: delivery is
+// the goal keeper's, and the reply says so.
 #[test]
-fn the_goal_verb_records_and_delivers_one_agent_goal() {
+fn the_goal_verb_records_one_agent_goal_and_sends_nothing() {
     let (fakes, ctx, root) = goal_world();
     fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
     fakes.hc_expect(
         &["server", "status", "--json"],
         ok(r#"{"core":{"id":"core-a"},"pid":1}"#),
     );
-    fakes.hc_expect(&["send", "t1", "/goal ship the parser", "--json"], ok("{}"));
     let reply = super::verb::goal(&ctx, &request(&["t1", "ship the parser"], &[])).unwrap();
     assert_eq!(reply["coreId"], "core-a");
     assert_eq!(reply["changes"][0]["after"], "ship the parser");
+    assert_eq!(
+        reply["delivery"],
+        "recorded; delivered when the goal keeper runs"
+    );
     fakes.hc_done().unwrap();
     let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
         .unwrap()
         .unwrap();
     assert_eq!(kept.agents["t1"].text, "ship the parser");
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root);
 }
 
-// `-Clear t1`: the client's own goal ends (`/goal clear`) and the record forgets it; nothing is sent for a goal that
-// is not there.
+// `-Clear t1`: the record forgets it; the client's own goal is ended by the keeper.
 #[test]
-fn the_goal_verb_clears_in_the_client_and_the_record() {
+fn the_goal_verb_clears_the_record_and_sends_nothing() {
     let (fakes, ctx, root) = goal_world();
     crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
         .unwrap()
@@ -237,14 +261,13 @@ fn the_goal_verb_clears_in_the_client_and_the_record() {
         &["server", "status", "--json"],
         ok(r#"{"core":{"id":"core-a"}}"#),
     );
-    fakes.hc_expect(&["send", "t1", "/goal clear", "--json"], ok("{}"));
     super::verb::goal(&ctx, &request(&["t1"], &["Clear"])).unwrap();
     fakes.hc_done().unwrap();
     let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
         .unwrap()
         .unwrap();
     assert!(kept.is_empty());
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root);
 }
 
 // `-List`: the session goal and every agent goal of the caller's core; it sends nothing.
@@ -266,5 +289,178 @@ fn the_goal_verb_lists_without_sending() {
     assert_eq!(reply["session"]["text"], "all");
     assert_eq!(reply["agents"]["t2"]["text"], "two");
     fakes.hc_done().unwrap();
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root);
+}
+
+// Only the five forms parse; anything else is refused before any record is read or written.
+#[test]
+fn only_the_goal_forms_parse() {
+    use super::verb::{Form, form};
+    let r = |pos: &[&str], sw: &[&'static str]| form(&request(pos, sw));
+    assert_eq!(
+        r(&["t1", "ship"], &[]),
+        Ok(Form::Set(Some("t1".into()), "ship".into()))
+    );
+    assert_eq!(
+        r(&["ship"], &["Session"]),
+        Ok(Form::Set(None, "ship".into()))
+    );
+    assert_eq!(r(&["t1"], &["Clear"]), Ok(Form::Clear(Some("t1".into()))));
+    assert_eq!(r(&[], &["Clear", "Session"]), Ok(Form::Clear(None)));
+    assert_eq!(r(&[], &["List"]), Ok(Form::List));
+    for (pos, sw) in [
+        (&[][..], &["Session"][..]),
+        (&["t1"], &[]),
+        (&[], &[]),
+        (&["t1"], &["Clear", "List"]),
+        (&["t1", "x"], &["Clear"]),
+        (&["x"], &["Session", "List"]),
+        (&[], &["Clear"]),
+        (&["t1", "x"], &["Session"]),
+    ] {
+        assert!(r(pos, sw).is_err(), "{pos:?} {sw:?} parsed");
+    }
+}
+
+// A goal text that Claude Code reads as its own clear word (the whole text, trimmed, any case) is refused.
+#[test]
+fn a_clear_word_is_not_a_goal() {
+    let mut g = Goals::new("core-a");
+    for word in ["clear", " STOP ", "Off", "reset", "none", "CANCEL"] {
+        assert!(g.set(Some("t1"), word, 1).is_err(), "{word:?}");
+    }
+    assert!(g.set(Some("t1"), "stop the leaks", 1).is_ok());
+}
+
+// The length is Claude Code's own unit: UTF-16 code units.
+#[test]
+fn the_length_is_counted_as_claude_counts_it() {
+    let mut g = Goals::new("core-a");
+    assert!(
+        g.set(Some("t1"), &"\u{1F600}".repeat(2000), 1).is_ok(),
+        "4000 units"
+    );
+    assert!(
+        g.set(Some("t1"), &"\u{1F600}".repeat(2001), 1).is_err(),
+        "4002 units"
+    );
+}
+
+// A session set and a session clear, through the parser: recorded, nothing sent.
+#[test]
+fn a_session_goal_is_set_and_cleared_through_the_verb() {
+    let (fakes, ctx, root) = goal_world();
+    for (pos, sw) in [
+        (&["all of you"][..], &["Session"][..]),
+        (&[], &["Clear", "Session"]),
+    ] {
+        fakes.hc_expect(&["--version"], ok("hc 0.1.22"));
+        fakes.hc_expect(
+            &["server", "status", "--json"],
+            ok(r#"{"core":{"id":"core-a"}}"#),
+        );
+        super::verb::goal(&ctx, &request(pos, sw)).unwrap();
+        if sw == ["Session"] {
+            let kept =
+                crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(kept.session.map(|g| g.text).as_deref(), Some("all of you"));
+        }
+    }
+    fakes.hc_done().unwrap();
+    let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(kept.is_empty());
+    drop(root);
+}
+
+// An agent, a managed member included, never sets or clears a goal; a person does.
+#[test]
+fn only_a_person_changes_goals() {
+    use super::verb::person_only;
+    assert_eq!(person_only(false, false), Ok(()));
+    assert!(person_only(true, false).is_err(), "a managed member");
+    assert!(person_only(false, true).is_err(), "an agent");
+    assert!(person_only(true, true).is_err());
+}
+
+// An agent's call to set a goal is refused before anything is read or written.
+#[test]
+fn an_agent_never_sets_a_goal() {
+    let (fakes, ctx, _w) = person_or_agent(true);
+    let refused = super::verb::goal(&ctx, &request(&["t1", "ship"], &[])).unwrap_err();
+    assert_eq!(refused.check, "authority");
+    assert!(fakes.hc_calls().is_empty(), "an agent's goal reached hc");
+}
+
+// The core id names one lock and one file whatever its case, and only a core id does.
+#[test]
+fn a_core_id_is_one_lowercase_name() {
+    use crate::agents::team_state::canonical_core_id;
+    assert_eq!(canonical_core_id("Core-A").as_deref(), Ok("core-a"));
+    assert_eq!(
+        canonical_core_id("ecf47921f3a23640").as_deref(),
+        Ok("ecf47921f3a23640")
+    );
+    for bad in [
+        "",
+        "a/b",
+        "..",
+        "a.b",
+        "nul",
+        "NUL",
+        "con",
+        "com1",
+        &"a".repeat(65),
+    ] {
+        assert!(canonical_core_id(bad).is_err(), "{bad:?}");
+    }
+}
+
+// A record that is not a regular file (a FIFO, a link) is refused unopened, never followed or waited on.
+#[cfg(unix)]
+#[test]
+fn the_record_is_read_only_as_a_regular_file() {
+    let (_fakes, ctx, _w) = goal_world();
+    let dir = ctx.state_root.join("goals");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = ctx.state_root.join("elsewhere.json");
+    std::fs::write(&target, r#"{"coreId":"core-a"}"#).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("core-a.json")).unwrap();
+    assert!(
+        crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone())).is_err(),
+        "a link was followed"
+    );
+}
+
+// A change that would make the record too large to read back is refused, and the record stays as it was.
+#[test]
+fn the_record_never_grows_past_what_it_can_read() {
+    let (_fakes, ctx, _w) = goal_world();
+    let text = "x".repeat(crate::goals::MAX_TEXT);
+    let mut refused = None;
+    for i in 0..400 {
+        let r = crate::agents::team_state::goals(&ctx, "core-a", |g| {
+            g.set(Some(&format!("t{i}")), &text, 1)
+        })
+        .unwrap();
+        if let Err(why) = r {
+            refused = Some((i, why));
+            break;
+        }
+    }
+    let (at, why) = refused.expect("the record grew past its limit");
+    assert!(why.contains("too many goals"), "{why}");
+    let kept = crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.agents.len(), at, "a refused change was written");
+    // A clear still works on a full record.
+    let cleared =
+        crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clear(None)))
+            .unwrap()
+            .unwrap();
+    assert_eq!(cleared.len(), at);
 }

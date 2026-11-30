@@ -1,7 +1,7 @@
-//! `mux-agent goal` (R11): set, replace or clear a goal of one agent or of the caller's session, or list them.
-//! The goal is kept in the caller's core's goals record (team_state) and given to the client in its own goal form:
-//! Claude Code's `/goal <text>` and `/goal clear` (measured, 2.1.326), through `hc send`, which waits for a person's
-//! draft. Copilot has no goal form (measured, 1.0.118): its goal is only recorded and nudged.
+//! `mux-agent goal` (R11): set, replace or clear a goal of one agent or of the caller's core's session, or list them.
+//! It only records, in the caller's core's goals record (team_state). Every delivery is the goal keeper's: it gives
+//! each client its goal in the client's own form, from the record, and until it runs nothing is sent (the reply
+//! says so). Only a person changes goals.
 
 use serde_json::{Map, Value, json};
 
@@ -9,6 +9,43 @@ use crate::cli::Request;
 use crate::ctx::Ctx;
 use crate::error::{Res, refuse};
 use crate::goals::{Change, Goal};
+
+/// One `goal` call, parsed: exactly one of the five forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Form {
+    /// `goal <address> <text>` (`Some`), or `goal -Session <text>` (`None`).
+    Set(Option<String>, String),
+    /// `goal -Clear <address>` (`Some`), or `goal -Clear -Session` (`None`).
+    Clear(Option<String>),
+    /// `goal -List`.
+    List,
+}
+
+/// The form of `request`, or the usage refusal for anything else (a session set with no text never clears).
+pub fn form(request: &Request) -> Result<Form, &'static str> {
+    let (session, clear, list) = (
+        request.switch("Session"),
+        request.switch("Clear"),
+        request.switch("List"),
+    );
+    match (session, clear, list, request.positional.as_slice()) {
+        (false, false, false, [a, text]) => Ok(Form::Set(Some(a.clone()), text.clone())),
+        (true, false, false, [text]) => Ok(Form::Set(None, text.clone())),
+        (false, true, false, [a]) => Ok(Form::Clear(Some(a.clone()))),
+        (true, true, false, []) => Ok(Form::Clear(None)),
+        (false, false, true, []) => Ok(Form::List),
+        _ => Err(crate::goals::USAGE),
+    }
+}
+
+/// Only a person sets or clears goals: an agent (sandboxed or not, a managed member included) is refused, as `notify`
+/// refuses one. Listing is anyone's.
+pub fn person_only(member: bool, agent: bool) -> Result<(), &'static str> {
+    if member || agent {
+        return Err("only a person sets or clears goals");
+    }
+    Ok(())
+}
 
 /// What the client is told for one change: the new goal, or the end of the old one.
 pub fn client_form(change: &Change) -> Option<String> {
@@ -30,52 +67,59 @@ fn goal_json(g: &Goal) -> Value {
     json!({"text": g.text, "setMs": g.set_ms})
 }
 
+/// What the reply says of delivery while the goal keeper is not running: the goal is kept, not yet given.
+pub const DELIVERY: &str = "recorded; delivered when the goal keeper runs";
+
 pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
-    let core = crate::hc::connect(ctx)?;
-    let core_id = core.core_id()?;
-    let session = request.switch("Session");
+    let form = match form(request) {
+        Ok(f) => f,
+        Err(why) => return refuse(2, "usage", why),
+    };
+    if form != Form::List {
+        let caller = crate::caller::resolve(ctx)?;
+        if let Err(why) = person_only(
+            caller.member.is_some(),
+            caller.kind == crate::caller::Kind::Agent,
+        ) {
+            return refuse(2, "authority", why);
+        }
+    }
+    let core_id = crate::hc::connect(ctx)?.core_id()?;
     let mut reply = Map::new();
     reply.insert("coreId".into(), core_id.clone().into());
-    if request.switch("List") {
-        let goals = crate::agents::team_state::goals(ctx, &core_id, |g| Ok::<_, ()>(g.clone()))?
-            .unwrap_or_default();
-        reply.insert(
-            "session".into(),
-            goals.session.as_ref().map(goal_json).into(),
-        );
-        reply.insert(
-            "agents".into(),
-            goals
-                .agents
-                .iter()
-                .map(|(a, g)| (a.clone(), goal_json(g)))
-                .collect::<Map<_, _>>()
-                .into(),
-        );
-        return Ok(reply);
-    }
-    let (address, text) = match (session, request.positional.as_slice()) {
-        (true, [text]) if !request.switch("Clear") => (None, Some(text.as_str())),
-        (true, []) => (None, None),
-        (false, [a, text]) if !request.switch("Clear") => (Some(a.as_str()), Some(text.as_str())),
-        (false, [a]) if request.switch("Clear") => (Some(a.as_str()), None),
-        _ => return refuse(2, "usage", crate::goals::USAGE),
-    };
     let now = now_ms(ctx);
-    let changes = crate::agents::team_state::goals(ctx, &core_id, |g| match text {
-        Some(t) => g.set(address, t, now).map(|c| vec![c]),
-        None => Ok(g.clear(address)),
-    })?;
+    let changes = match form {
+        Form::List => {
+            let goals =
+                crate::agents::team_state::goals(ctx, &core_id, |g| Ok::<_, &str>(g.clone()))?
+                    .unwrap_or_default();
+            reply.insert(
+                "session".into(),
+                goals.session.as_ref().map(goal_json).into(),
+            );
+            reply.insert(
+                "agents".into(),
+                goals
+                    .agents
+                    .iter()
+                    .map(|(a, g)| (a.clone(), goal_json(g)))
+                    .collect::<Map<_, _>>()
+                    .into(),
+            );
+            return Ok(reply);
+        }
+        // Recorded only: the goal keeper gives each agent its goal (and ends one) from the record.
+        Form::Set(address, text) => crate::agents::team_state::goals(ctx, &core_id, |g| {
+            g.set(address.as_deref(), &text, now).map(|c| vec![c])
+        })?,
+        Form::Clear(address) => crate::agents::team_state::goals(ctx, &core_id, |g| {
+            Ok::<_, &str>(g.clear(address.as_deref()))
+        })?,
+    };
     let changes = match changes {
         Ok(c) => c,
         Err(why) => return refuse(2, "usage", why),
     };
-    // A session goal reaches its agents through the keeper, as each one is ready; an agent goal goes now.
-    for change in &changes {
-        if let (Some(a), Some(form)) = (&change.address, client_form(change)) {
-            core.send(a, &form)?;
-        }
-    }
     reply.insert(
         "changes".into(),
         changes
@@ -84,6 +128,7 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             .collect::<Vec<_>>()
             .into(),
     );
+    reply.insert("delivery".into(), DELIVERY.into());
     Ok(reply)
 }
 

@@ -154,6 +154,9 @@ impl Goals {
 /// The `goal` verb's usage line.
 pub const USAGE: &str = "usage: mux-agent goal <address> <text> | goal -Clear <address> | goal -Session <text> | goal -Clear -Session | goal -List [-Text]";
 
+/// The words Claude Code's `/goal` takes as a clear (measured, 2.1.326).
+pub const CLEAR_WORDS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "cancel"];
+
 /// The longest goal text: Claude Code's own limit for `/goal` (measured, 2.1.326).
 pub const MAX_TEXT: usize = 4000;
 
@@ -165,8 +168,13 @@ fn check_text(text: &str) -> Result<(), &'static str> {
     if text.contains(['\n', '\r']) {
         return Err("a goal is one line");
     }
-    if text.chars().count() > MAX_TEXT {
+    // Claude Code counts UTF-16 code units (measured, 2.1.326).
+    if text.encode_utf16().count() > MAX_TEXT {
         return Err("a goal is at most 4000 characters");
+    }
+    // Claude Code reads the whole text, trimmed, in any case, as its own clear when it is one of these words.
+    if CLEAR_WORDS.contains(&text.trim().to_lowercase().as_str()) {
+        return Err("that text is a clear word to Claude Code; say more");
     }
     Ok(())
 }
