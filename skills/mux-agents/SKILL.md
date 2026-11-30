@@ -130,7 +130,7 @@ Your first message names the notebook and lists its newest titles. When another 
 - `limit`: the team already has 10 members besides the leader. The message names each member made before v0.3.0 that holds a slot: `mux-agent stop <name>` frees one whose shell is lost or ended (nothing is killed) and stops one that runs; one hc cannot show stays held.
 - `name`: a bad or taken name.
 - `role`: `-Role` names no role of the spawning client, two in one place, or a role file it cannot use (over 64 KiB, not UTF-8, an unreadable frontmatter, or a tool that is not one plain name); the message names the folders searched.
-- `background`: this Claude Code session runs in the background under its daemon, not in a pane: nothing can be spawned, focused or placed from it. Tell the person to run `mux-agent sidebar` from a shell pane of the window where they view the session, or else `/mux-agents:sidebar` from a Claude session started in a tmux or rmux pane.
+- `background`: this Claude Code session runs in the background under its daemon, not in a pane: nothing can be spawned, focused or placed from it. Tell the person to run the command the message prints from a shell pane of the window where they view the session, or else to run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane.
 - Other check names: `brief`, `target`, `parent`, `endpoint`, `state`, `lock`, `caller`, `launch`, `rmux`, `sidebar`, `usage` and `internal`.
 
 ## Shell shortcuts

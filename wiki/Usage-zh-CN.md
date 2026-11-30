@@ -142,7 +142,9 @@ function rr { if (-not $args) { Write-Error 'usage: rr <name>'; return } & $env:
 
 侧边栏的宽度取 `@mux-agents-sidebar-min` 列（1-9999，默认 40）与窗口的 `@mux-agents-sidebar-percent`（1-100，默认 20）中较大的一个；可用 `set -g` 设置，也可按会话、窗口或窗格设置。当某个代理开始需要你，或者结束了，而你没有在看它时，侧边栏会显示 `mux-agents: w2 needs you` 5 秒；`@mux-agents-alerts` 设为 `off` 时不发送，设为 `blocked` 时只提示需要你的代理。
 
-Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它：它的对话启动不会打开侧边栏，从它运行 `/mux-agents:sidebar`、`spawn`、`placement` 和 `focus` 会以 `background` 拒绝。要在你查看该会话的窗口中显示侧边栏，请在该窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（如果查看器占满了窗口，先用 `split-window` 分出一个）。否则，请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar`；启动和聚焦智能体也从那里进行。mux-agents 通过其上方的 `claude --bg-pty-host` 进程，或已设置的 `CLAUDE_JOB_DIR`，识别后台会话，且仅在无法证明它位于某个窗格之下时才这样判断；`CLAUDE_CODE_CHILD_SESSION` 不是后台会话的标志，因为 Claude Code 会在每个工具 shell 中设置它。无法读取进程表时，拒绝仍为 `endpoint` 或 `caller`。
+Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它：它的对话启动不会打开侧边栏，从它运行 `/mux-agents:sidebar`、`spawn`、`placement` 和 `focus` 会以 `background` 拒绝。要在你查看该会话的窗口中显示侧边栏，请在该窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（如果查看器占满了窗口，先用 `split-window` 分出一个）；拒绝信息会按 shell 的写法给出带引号的命令 `'<path>' sidebar`，在 Windows 上则是供 PowerShell 窗格使用的 `& '<path>' sidebar`。否则，请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar`；启动和聚焦智能体也从那里进行。
+
+mux-agents 通过其上方 Claude Code 的 pty 宿主进程（`claude --bg-pty-host <socket> <cols> <rows> -- ...`，必须正是这种形式）识别后台会话，即使其变量所指的窗格是经由该进程到达的；或者在其上方的每个进程都已读取到进程树顶端且其中没有窗格时，通过已设置的 `CLAUDE_JOB_DIR` 识别。过期的 `HC_TERMINAL_ID` 不会掩盖它。`CLAUDE_CODE_CHILD_SESSION` 不是后台会话的标志，因为 Claude Code 会在每个工具 shell 中设置它。途中某个进程无法读取时，无论 `CLAUDE_JOB_DIR` 如何，拒绝仍为 `endpoint` 或 `caller`。
 
 侧边栏是 `sidebar` 启动的那个进程，而不是它的 `@agent-role sidebar` 标签，所以只带有该标签的窗格绝不会被关闭：`sidebar`、`sidebar -Close` 和 spawn 都会拒绝并指出它。用 `kill-pane -t <pane>` 关闭它；如果它是你自己的窗格，用 `set-option -p -u -t <pane> @agent-role` 清除标签。
 
@@ -208,7 +210,7 @@ copilot plugin marketplace update mux-agents && copilot plugin update mux-agents
 |---|---|---|
 | `entry` | 没有适用于此操作系统和架构的 `mux-agent` 二进制文件，或（`spawn` 时）二进制文件路径含有字母、数字、空格和 `_\/:.()-` 以外的字符 | 从插件市场重新安装插件，或按上文从源码构建；若是路径问题，把插件或二进制文件移到路径只含这些字符的文件夹 |
 | `endpoint` | 不在多路复用器窗格中、tmux 低于 3.2 或 rmux 低于 0.10、服务器没有应答，或服务器在此窗格启动后重启过 | 在 tmux 3.2+ 或 rmux 0.10+ 中启动客户端；服务器重启后，在新窗格中重新启动客户端 |
-| `background` | Claude Code 的后台会话：它运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它 | 要在你查看该会话的窗口中显示侧边栏，请在那里的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`；否则请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar` |
+| `background` | Claude Code 的后台会话：它运行在 Claude Code 的守护进程之下，而不在 tmux 或 rmux 窗格中，即使你正从某个窗格查看它 | 要在你查看该会话的窗口中显示侧边栏，请在那里的一个 shell 窗格中运行消息给出的命令（`'<path>' sidebar`；在 PowerShell 中为 `& '<path>' sidebar`）；否则请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar` |
 | `herdr` | 在 tmux 和 rmux 之外的 herdr 终端中，由已证明的团队成员以外的调用者运行的命令 | 在那里使用 herdr 自己的技能（`hc --skill`），或在 tmux 或 rmux 中启动客户端 |
 | `hc` | `PATH` 上没有 `hc`（或 `herdr-core`），或其版本低于 0.1.21，或它的 `--version` 连续两次没有回应（消息会说明），或某次 hc 调用失败 | 安装或升级 herdr-core 到 0.1.21 或更高版本；`--version` 没有回应时，确认 `hc --version` 能运行后重试；调用失败后，先用 `list` 检查再重试 |
 | `sandbox` | 调用者在沙箱中运行（`SANDBOX_RUNTIME=1`、macOS 沙箱、Linux `NoNewPrivs`、受限的 Windows 令牌） | 在沙箱外运行客户端 |

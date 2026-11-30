@@ -19,7 +19,7 @@
 
 只有你或团队的领导者能打开或关闭它；成员会得到 `tagged`，团队之外的智能体也一样。无法打开侧边栏的启动仍然成功，并报告 `sidebarError`。启动会打开或保留新智能体视图窗口的侧边栏：标签页放置方式下是该智能体自己的标签页，分屏时是你自己的窗口。`sidebar -Close` 只关闭侧边栏；Claude Code 的 `Agents` 窗格每 3 秒运行一次 `list -All`，与它相互独立。
 
-Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在窗格中，所以它的对话启动不会打开侧边栏，从它运行 `sidebar` 会以 `background` 拒绝。请在你查看该会话的窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`：侧边栏会在那里打开。否则，请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar`。
+Claude Code 的后台会话运行在 Claude Code 的守护进程之下，而不在窗格中，所以它的对话启动不会打开侧边栏，从它运行 `sidebar` 会以 `background` 拒绝。请在你查看该会话的窗口的一个 shell 窗格中运行 `<plugin>/scripts/mux-agent sidebar`（拒绝信息会按该 shell 的写法给出带引号的命令）：侧边栏会在那里打开。否则，请从在 tmux 或 rmux 窗格中启动的 Claude 会话运行 `/mux-agents:sidebar`。
 
 对话启动时，如果会话的团队没有本地智能体记录，侧边栏保持关闭；之后第一次 `spawn` 会在智能体视图的窗口中打开它。如果存在记录或无法检查记录，侧边栏像以前一样打开。团队跟随会话，而不是文件夹。不带 `-Quiet` 时回复为 `"skipped":"agents"`。
 
