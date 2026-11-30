@@ -229,7 +229,9 @@ impl PrivateCore {
             }
             Err(e) => {
                 let _ = fs::write(self.dir.join("core-stop-failed"), e.to_string());
-                eprintln!("private core retained: {e}");
+                // Reached from Drop, maybe while a test unwinds: a write that fails must not panic.
+                use std::io::Write;
+                let _ = writeln!(io::stderr(), "private core retained: {e}");
                 false
             }
         }

@@ -1819,8 +1819,13 @@ mod tests {
         if !probing() {
             return;
         }
-        // SAFETY: a valid handler for the process's life.
-        unsafe { SetConsoleCtrlHandler(Some(swallow), 1) };
+        // A process can start with Ctrl-C ignored (a CI runner's child does): then no handler of its own runs, and
+        // the event it sends never reaches it. Cleared first, then this driver's own handler.
+        // SAFETY: the null handler with FALSE restores normal Ctrl-C handling; `swallow` is valid for the process's life.
+        unsafe {
+            SetConsoleCtrlHandler(None, 0);
+            SetConsoleCtrlHandler(Some(swallow), 1);
+        }
         let ready = std::env::temp_dir().join(format!("mxc-{}", crate::util::hex_id().unwrap()));
         let ready_arg = ready.to_string_lossy().into_owned();
         let call = std::thread::spawn(move || {

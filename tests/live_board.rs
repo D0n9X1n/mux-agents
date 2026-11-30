@@ -316,10 +316,36 @@ mod pty {
             Some(opened) if opened.start == start => opened.handle().is_some() && host.kill(opened),
             // Another process has the pid now: ours is gone.
             Some(_) => true,
-            None => host
-                .table()
-                .is_ok_and(|t| !t.iter().any(|r| r.pid == pid && r.start == Some(start))),
+            None => host.table().is_ok_and(|t| absent(&t, pid, start)),
         }
+    }
+
+    // Whether a table read shows `pid` (started at `start`) gone. A row of that pid whose start cannot be read is
+    // still that process (`still_listed`'s rule: an unreadable start is never proof of another process).
+    fn absent(table: &[mux_agent::proc::Row], pid: u32, start: i64) -> bool {
+        private_core::still_listed(table, &[(pid, Some(start))]).is_empty()
+    }
+
+    #[test]
+    fn a_listed_pid_with_an_unreadable_start_is_not_gone() {
+        let row = |pid: u32, start: Option<i64>| mux_agent::proc::Row {
+            pid,
+            ppid: 1,
+            start,
+            path: None,
+            argv: None,
+            image: None,
+        };
+        assert!(
+            !absent(&[row(7, None)], 7, 100),
+            "an unreadable start was read as gone"
+        );
+        assert!(!absent(&[row(7, Some(100))], 7, 100));
+        assert!(
+            absent(&[row(7, Some(200))], 7, 100),
+            "another process took the pid"
+        );
+        assert!(absent(&[row(8, Some(100))], 7, 100));
     }
 
     // A note on stderr that never panics (a failed write is dropped).
@@ -522,7 +548,7 @@ mod pty {
         let core = fake.join("core.py");
         std::fs::write(
             &core,
-            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\nend = time.time() + 60\nwhile time.time() < end and not os.path.exists(sys.argv[2] + '.release'):\n    time.sleep(0.05)\nopen(sys.argv[2] + '.ack', 'w').close()\n",
+            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\nend = time.time() + 60\nwhile time.time() < end:\n    if os.path.exists(sys.argv[2] + '.release'):\n        open(sys.argv[2] + '.ack', 'w').close()\n        break\n    time.sleep(0.05)\n",
         )
         .unwrap();
         std::fs::write(
@@ -603,6 +629,37 @@ mod pty {
                 "the fake core {holder} did not end by itself"
             );
         }
+    }
+
+    // A proven core whose stop fails and whose process was never identified keeps its folder (the evidence) and is
+    // never signalled.
+    #[test]
+    fn a_core_that_would_not_stop_and_was_never_identified_keeps_its_folder() {
+        let fake = Folder::new();
+        std::fs::create_dir_all(&*fake).unwrap();
+        let hc = fake.join("hc");
+        std::fs::write(
+            &hc,
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'server start') mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && python3 -c \"import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])\" \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') exit 1 ;;\n  'server stop') exit 1 ;;\nesac\nexit 0\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let core = std::sync::Mutex::new(DefaultCore::new(hc.clone()));
+        let started =
+            std::panic::catch_unwind(|| core.lock().unwrap_or_else(|p| p.into_inner()).start());
+        let core = core.into_inner().unwrap_or_else(|p| p.into_inner());
+        assert!(started.is_err());
+        // The socket's binder exited at once: no process holds it, so none was identified.
+        assert_eq!(core.pid, None);
+        let kept = core.dir.clone();
+        drop(core);
+        let was_kept = kept.exists();
+        let _ = std::fs::remove_dir_all(&kept);
+        assert!(
+            was_kept,
+            "the folder of a core that would not stop was removed"
+        );
     }
 
     // A fixture whose private-socket check failed stops nothing: the core it reached was not proven its own.
