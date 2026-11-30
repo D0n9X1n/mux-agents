@@ -11,37 +11,40 @@ use crate::error::Refusal;
 use crate::parse::Client;
 use crate::proc::Row;
 
-/// The verbs that place or move a pane: an hc terminal proof that fails for them is asked about a background session.
-const PLACING: [&str; 4] = ["sidebar", "spawn", "placement", "focus"];
+/// The verbs that place or move a pane.
+pub(crate) const PLACING: [&str; 4] = ["sidebar", "spawn", "placement", "focus"];
 
 /// Proven a background session, once the pane proof failed. `walked` is what that failed pane walk read and how it
-/// ended; with none, the rows are read here, as that walk reads them (`super::climb`).
-/// - A Claude Code pty host among the rows proves it: every row from the caller up to it was read and ordered.
-/// - Else the job folder Claude Code's daemon gives the session proves it, only when the rows were read whole, to the
-///   top of the tree, and hold no pane: a walk that stopped at a row it could not read proves nothing, so the pane
+/// ended; with none (no walk had a pane to look for), the rows are read here as that walk reads them.
+/// - A Claude Code pty host in its exact form among the rows proves it.
+/// - Else the job folder Claude Code's daemon gives the session proves it, only for a walk that had the pane and read
+///   every row to the top of the tree, each one plain, without meeting it. Any other walk proves nothing, so the pane
 ///   proof's own refusal stays.
 /// - CLAUDE_CODE_CHILD_SESSION proves nothing: Claude Code sets it in every tool shell, a foreground session's too.
 pub(crate) fn proven(ctx: &Ctx, walked: Option<(Vec<Row>, End)>) -> bool {
-    let (rows, end) = walked.unwrap_or_else(|| super::climb(ctx, None));
+    let Some((rows, end)) = walked else {
+        return crossed(ctx, &super::climb(ctx, None).0);
+    };
     let job = ctx
         .env
         .get("CLAUDE_JOB_DIR")
         .is_some_and(|dir| !dir.is_empty());
-    crossed(ctx, &rows) || (job && end == End::Top)
+    crossed(ctx, &rows) || (job && end == End::Top && rows.iter().all(plain))
 }
 
 /// Whether any of `rows` is a Claude Code pty host.
-pub(crate) fn crossed(ctx: &Ctx, rows: &[Row]) -> bool {
+fn crossed(ctx: &Ctx, rows: &[Row]) -> bool {
     rows.iter().any(|row| pty_host(ctx, row))
 }
 
-/// For a failed hc terminal proof (`herdr`) of a placing verb: `background` when the session is proven one, so a stale
-/// HC_TERMINAL_ID the daemon passed on never hides it; any other refusal or verb is kept.
-pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refusal {
-    if refusal.check == "herdr" && PLACING.contains(&verb) && proven(ctx, None) {
-        return self::refusal(ctx);
-    }
-    refusal
+/// A row whose command line was read and holds no `--bg-pty-host` in any position or form. A foreground command
+/// line that only holds that word is not plain either: the cost of never proving a pane through an unknown host.
+pub(crate) fn plain(row: &Row) -> bool {
+    row.argv.as_deref().is_some_and(|argv| {
+        !argv
+            .iter()
+            .any(|arg| arg == "--bg-pty-host" || arg.starts_with("--bg-pty-host="))
+    })
 }
 
 /// A Claude client started exactly as Claude Code 2.1.326 starts its pty host:

@@ -2405,6 +2405,7 @@ mod tests {
         assert!(run(&w, &["-Client", "claude", "-Task", "hi"]).starts_with("ok "));
         // Not admitted, an agent caller is checked (C3 first) before the lock.
         let w = ready(World::agent(""));
+        disallowed_flag(&w);
         w.file("t.md", b"task");
         w.file("b.md", b"brief");
         assert_eq!(
@@ -2419,7 +2420,7 @@ mod tests {
                     "b.md"
                 ]
             ),
-            "2 flags a client command line cannot be read"
+            "2 flags the flag --not-allowed is not allowed for a spawning agent"
         );
         assert!(w.fakes.locks().is_empty());
         assert!(!w.ctx.state_root.exists());
@@ -3302,6 +3303,17 @@ mod tests {
         );
     }
 
+    // The agent's client runs with a flag outside the allowlist: C3 refuses it. Its command line must be readable, or
+    // the caller is not proven below its pane at all.
+    fn disallowed_flag(w: &World) {
+        use crate::agents::fixture::{CLAUDE, PANE};
+        w.fakes.forget(CLAUDE);
+        w.fakes.process(crate::proc::Row {
+            argv: Some(vec!["claude".into(), "--not-allowed".into()]),
+            ..crate::testing::row(CLAUDE, PANE, 1500)
+        });
+    }
+
     #[test]
     fn placement_never_masks_a_refusal() {
         // -Tab with -Split is usage, before any call.
@@ -3323,6 +3335,7 @@ mod tests {
         );
         assert_eq!(placement_reads(&w), 0);
         let w = ready(World::agent(""));
+        disallowed_flag(&w);
         w.file("t.md", b"task");
         w.file("b.md", b"brief");
         let args = [
@@ -3335,7 +3348,7 @@ mod tests {
         ];
         assert_eq!(
             run(&w, &args),
-            "2 flags a client command line cannot be read"
+            "2 flags the flag --not-allowed is not allowed for a spawning agent"
         );
         assert_eq!(placement_reads(&w), 0);
         // The cap is still the cap when the option cannot be read, or holds a split.

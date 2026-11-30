@@ -195,10 +195,6 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
             refusal
         }
     })?;
-    // A pane reached through a pty host is not the session's own: the daemon was started from that pane's shell.
-    if bg::crossed(ctx, &chain) {
-        return Err(bg::refusal(ctx));
-    }
     let server_key = crate::util::sha256_hex(format!(
         "{}|{}|{server_start}",
         endpoint.socket, endpoint.server_pid
@@ -313,6 +309,12 @@ fn pane_proof(ctx: &Ctx) -> Result<Proof, Unproven> {
             )))
         })?;
     let (chain, end) = climb(ctx, Some(probe.pane_pid));
+    // A pane proof needs every row up to the pane read whole, none of them a pty host in any form: a daemon started
+    // from that pane's shell has the pane above it too. A row that is not plain ends as a walk that is lost.
+    let end = match end == End::Pane && !chain.iter().all(bg::plain) {
+        true => End::Lost,
+        false => end,
+    };
     if end != End::Pane {
         let refusal = caller_refusal(1, &format!("caller is not below its {name} pane"));
         return Err(Box::new((refusal, Some((chain, end)))));
@@ -392,9 +394,22 @@ pub fn pty_host_argv(argv: &[String]) -> bool {
     bg::pty_host_form(argv)
 }
 
-/// An hc terminal proof's refusal for `verb`, or `background` in its place (`bg::instead_of_herdr`).
+/// For `sidebar`, `spawn`, `placement` and `focus`: 1 `background` when the caller's own rows, read from the process
+/// table alone, reach a Claude Code pty host. The entry asks before an hc terminal proof and in place of a sandbox
+/// refusal, so a stale HC_TERMINAL_ID or a leaked SANDBOX_RUNTIME never hides the step.
+pub(crate) fn background_first(ctx: &Ctx, verb: &str) -> Res<()> {
+    match bg::PLACING.contains(&verb) && bg::proven(ctx, None) {
+        true => Err(bg::refusal(ctx)),
+        false => Ok(()),
+    }
+}
+
+/// A failed hc terminal proof (`herdr`) of a placing verb, or `background` in its place (`background_first`).
 pub(crate) fn instead_of_herdr(ctx: &Ctx, verb: &str, refusal: Refusal) -> Refusal {
-    bg::instead_of_herdr(ctx, verb, refusal)
+    match refusal.check == "herdr" {
+        true => background_first(ctx, verb).err().unwrap_or(refusal),
+        false => refusal,
+    }
 }
 
 #[cfg(test)]

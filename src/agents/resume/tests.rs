@@ -795,15 +795,15 @@ fn resume_refuses_while_the_conversation_is_live_anywhere() {
                     OTHER_SESSION,
                 ],
             ),
-            "no-argv" => w.fakes.process(crate::testing::row(7001, 1, 1)),
+            "no-argv" => w.fakes.process(crate::testing::unknown_argv(7001, 1, 1)),
             "no-image" => {
-                let mut row = crate::testing::row(7001, 1, 1);
+                let mut row = crate::testing::unknown_argv(7001, 1, 1);
                 row.image = None;
                 w.fakes.process(row);
             }
             // A row whose argv cannot be read, judged by its image with the host's rules (H4.5).
             "client-path-no-argv" | "other-path-no-argv" => {
-                let mut row = crate::testing::row(7001, 1, 1);
+                let mut row = crate::testing::unknown_argv(7001, 1, 1);
                 let file = if case == "client-path-no-argv" {
                     "claude"
                 } else {
@@ -818,7 +818,7 @@ fn resume_refuses_while_the_conversation_is_live_anywhere() {
                 w.fakes.process(row);
             }
             "client-of-no-argv" | "copilot-no-argv" => {
-                w.fakes.process(crate::testing::row(7001, 1, 1));
+                w.fakes.process(crate::testing::unknown_argv(7001, 1, 1));
                 let client = if case == "client-of-no-argv" {
                     crate::parse::Client::Claude
                 } else {

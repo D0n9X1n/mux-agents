@@ -656,6 +656,14 @@ impl Os for Fakes {
     }
 }
 
+/// A row whose command line cannot be read.
+pub fn unknown_argv(pid: u32, ppid: u32, start: i64) -> Row {
+    Row {
+        argv: None,
+        ..row(pid, ppid, start)
+    }
+}
+
 /// A row whose start is unknown (Windows: listed by Toolhelp but not openable).
 pub fn unknown_start(pid: u32, ppid: u32) -> Row {
     Row {
@@ -681,14 +689,14 @@ pub fn seed_entry(ctx: &Ctx, case: &str) {
     }
 }
 
-/// A row with no path or argv.
+/// A row with no path, and a command line that is its image alone, as a readable process has.
 pub fn row(pid: u32, ppid: u32, start: i64) -> Row {
     Row {
         pid,
         ppid,
         start: Some(start),
         path: None,
-        argv: None,
+        argv: Some(vec!["fixture".into()]),
         image: Some("fixture".into()),
     }
 }
