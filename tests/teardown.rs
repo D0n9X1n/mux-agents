@@ -221,6 +221,8 @@ struct FakeHolders {
     held: Arc<AtomicBool>,
     // Held only until a core's stop: holders a stopped core takes with it.
     until_stop: Arc<AtomicBool>,
+    // Held for the first read only: holders that leave by themselves.
+    fade: Arc<AtomicBool>,
 }
 
 impl Holders for FakeHolders {
@@ -229,6 +231,9 @@ impl Holders for FakeHolders {
         say(&self.log, "holders".into());
         let held = self.held.load(Ordering::SeqCst)
             && !(self.until_stop.load(Ordering::SeqCst) && stopped);
+        if held && self.fade.load(Ordering::SeqCst) {
+            self.held.store(false, Ordering::SeqCst);
+        }
         if held {
             Err("pid 9 names the folder".into())
         } else {
@@ -243,6 +248,7 @@ struct World {
     cascade: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
     until_stop: Arc<AtomicBool>,
+    fade: Arc<AtomicBool>,
     starts: Arc<Mutex<HashMap<u32, VecDeque<i64>>>>,
 }
 
@@ -254,6 +260,7 @@ impl World {
             cascade: Arc::new(AtomicBool::new(false)),
             held: Arc::new(AtomicBool::new(false)),
             until_stop: Arc::new(AtomicBool::new(false)),
+            fade: Arc::new(AtomicBool::new(false)),
             starts: Arc::default(),
         }
     }
@@ -269,6 +276,7 @@ impl World {
                 log: self.log.clone(),
                 held: self.held.clone(),
                 until_stop: self.until_stop.clone(),
+                fade: self.fade.clone(),
             }),
         }
     }
@@ -764,4 +772,16 @@ fn a_second_link_for_an_endpoint_replaces_the_first() {
     assert_eq!(said(&w.log).iter().filter(|l| *l == "stop").count(), 1, "{:?}", said(&w.log));
     second.stop_fails.store(false, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
+}
+
+// Holders of a gone core that leave by themselves are waited out first: no core is started to adopt them.
+#[test]
+fn holders_that_leave_by_themselves_start_no_core() {
+    let w = World::new();
+    let root = w.root();
+    root.handle().core(FakeCore::new(&w.log, vec![Ok(None)]));
+    w.held.store(true, Ordering::SeqCst);
+    w.fade.store(true, Ordering::SeqCst);
+    assert_eq!(root.release(), Verdict::Gone);
+    assert!(!said(&w.log).contains(&"start".to_string()), "{:?}", said(&w.log));
 }
