@@ -1115,3 +1115,97 @@ fn reconcile_runs_before_any_session_is_made() {
 
 #[cfg(test)]
 pub(crate) mod create;
+
+// `up -Client copilot -Goal "<text>"`: Copilot starts in autopilot (`--mode autopilot` among its stored options), the
+// leader's goal is recorded on the caller's core for its terminal, and that core's keeper is started. Claude Code gets
+// no flag: the keeper gives it `/goal`. A goal the verb would refuse is refused before anything is made.
+#[test]
+fn up_with_a_goal_records_it_for_the_leader_and_copilot_starts_in_autopilot() {
+    let raw = |w: &World| {
+        w.fakes.hc_expect(
+            &["@raw", "hello"],
+            Ok(Out {
+                stdout: r#"{"core":{"id":"core-a"}}"#.into(),
+                ..Out::default()
+            }),
+        );
+        w.fakes.hc_expect(
+            &["@raw", "terminal.run"],
+            Ok(Out {
+                stdout: r#"{"address":"t9"}"#.into(),
+                ..Out::default()
+            }),
+        );
+    };
+    let mut w = ready();
+    w.ctx.env = crate::ctx::Env::from_pairs(
+        w.ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([("XDG_RUNTIME_DIR".to_string(), "/run/u".to_string())]),
+    );
+    raw(&w);
+    let reply = run(
+        &w,
+        &["up", "-Client", "copilot", "-Goal", "ship the parser"],
+    )
+    .unwrap();
+    let id = reply["leader"]["id"].as_str().unwrap().to_string();
+    let spec = crate::state::fs::read_json(&gens::path(&agents(&w).join(&id), 0, "spec"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec["flags"], json!(["--mode", "autopilot"]));
+    let goals = crate::agents::team_state::goals_read(&w.ctx, "core-a").unwrap();
+    assert_eq!(goals.agents["t1"].text, "ship the parser");
+    assert_eq!(reply["goal"]["keeper"], "started");
+    assert_eq!(reply["goal"]["address"], "t1");
+
+    let w = ready();
+    let before = w.fakes.mux_calls().len();
+    let refused = run(&w, &["up", "-Client", "claude", "-Goal", "clear"]).unwrap_err();
+    assert_eq!(refused.check, "usage");
+    assert_eq!(
+        w.fakes.mux_calls().len(),
+        before,
+        "a refused goal made something"
+    );
+    assert!(!ran(&w));
+}
+
+#[test]
+fn a_goal_puts_no_flag_on_claude() {
+    let mut w = ready();
+    w.ctx.env = crate::ctx::Env::from_pairs(
+        w.ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .chain([("XDG_RUNTIME_DIR".to_string(), "/run/u".to_string())]),
+    );
+    for (argv, out) in [
+        (&["@raw", "hello"][..], r#"{"core":{"id":"core-a"}}"#),
+        (&["@raw", "terminal.run"], r#"{"address":"t9"}"#),
+    ] {
+        w.fakes.hc_expect(
+            argv,
+            Ok(Out {
+                stdout: out.into(),
+                ..Out::default()
+            }),
+        );
+    }
+    let reply = run(&w, &["up", "-Client", "claude", "-Goal", "ship it"]).unwrap();
+    let id = reply["leader"]["id"].as_str().unwrap().to_string();
+    let spec = crate::state::fs::read_json(&gens::path(&agents(&w).join(&id), 0, "spec"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(spec["flags"], json!([]));
+    assert_eq!(
+        crate::agents::team_state::goals_read(&w.ctx, "core-a")
+            .unwrap()
+            .agents["t1"]
+            .text,
+        "ship it"
+    );
+}

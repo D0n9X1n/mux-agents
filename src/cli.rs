@@ -206,11 +206,11 @@ pub static VERBS: &[VerbDef] = &[
     },
     VerbDef {
         name: "up",
-        values: &["Client", "Name"],
+        values: &["Client", "Name", "Goal"],
         switches: &[],
         min: 0,
         max: 0,
-        usage: "usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Text] [-- <client flags>]",
+        usage: "usage: mux-agent up -Client <claude|copilot> [-Name <name>] [-Goal <text>] [-Text] [-- <client flags>]",
         handler: crate::agents::up::up,
         text: json::lines,
     },

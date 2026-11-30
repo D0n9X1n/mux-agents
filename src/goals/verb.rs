@@ -113,6 +113,26 @@ fn keeper_reply(ctx: &Ctx, core_id: &str, reply: &mut Map<String, Value>) {
     reply.insert("delivery".into(), delivery.into());
 }
 
+/// `up -Goal`'s entry, after the leader is launched: records `text` as the goal of the agent at `address` on the
+/// caller's core (by a raw hello) and starts that core's keeper. The caller is already proven a person (`up`'s gate).
+pub(crate) fn record_agent_goal(ctx: &Ctx, address: &str, text: &str) -> Res<Map<String, Value>> {
+    let core_id = crate::agents::team_state::canonical_core_id(&crate::hc::core_id(ctx)?)
+        .map_err(crate::error::Refusal::internal)?;
+    let now = now_ms(ctx);
+    let changes = match crate::agents::team_state::goals(ctx, &core_id, |g| {
+        g.set(Some(address), text, now).map(|c| vec![c])
+    })? {
+        Ok(c) => c,
+        Err(why) => return refuse(2, "usage", why),
+    };
+    let mut reply = Map::new();
+    reply.insert("coreId".into(), core_id.clone().into());
+    reply.insert("address".into(), address.into());
+    reply.insert("changes".into(), changes_json(&changes));
+    keeper_reply(ctx, &core_id, &mut reply);
+    Ok(reply)
+}
+
 /// `open -Goal`'s entry: records `text` as the session goal of the named core `core_id` (any case; the record's id is
 /// canonical) with the verb's own checks (a person only, the text rules, the cap), then starts that core's keeper as
 /// `goal -Session` does. The reply is `goal -Session`'s.

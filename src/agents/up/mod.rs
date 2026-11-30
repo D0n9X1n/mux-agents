@@ -47,7 +47,17 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
         .and_then(client_named)
         .ok_or_else(|| usage("up"))?;
     // E1: an unknown client flag refuses usage before anything is made or connected; session selectors are dropped.
-    let classified = super::options::classify(client, &request.rest)?;
+    let mut classified = super::options::classify(client, &request.rest)?;
+    // `-Goal`: checked as `goal` checks it before anything is made. Copilot has no goal mode, so it starts in
+    // autopilot (unless its own flags pick a mode); Claude Code gets its goal as `/goal` from the keeper.
+    let goal = request.value("Goal");
+    if let Some(text) = goal {
+        if let Err(why) = crate::goals::check_text(text) {
+            return refuse(2, "usage", why);
+        }
+        let extra = crate::goals::start::goal_flags(client, &classified.options);
+        classified.options.extend(extra);
+    }
     // Windows accepts a relative MUX_AGENTS_STATE. `hold` and the launcher take only an absolute root, and `up` cannot
     // hand its later steps another root (they read ctx.state_root); a verb or bar run later would also resolve the same
     // text against its own folder. So a relative root is refused before anything is made.
@@ -96,8 +106,28 @@ pub fn up(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             index::write(ctx, &made)?; // E6.1, call 20: {team, inputs, pending}
             halt("index")?;
         }
-        drive(ctx, &caller, &core, &team, fresh)
+        let mut reply = drive(ctx, &caller, &core, &team, fresh)?;
+        if let Some(text) = goal {
+            reply.insert("goal".into(), leader_goal(ctx, &reply, text).into());
+        }
+        Ok(reply)
     })
+}
+
+/// `-Goal` after the launch: the leader's goal recorded for its terminal and the keeper started. Never fails `up`,
+/// whose team already stands: a failure is said in the reply, and `goal <address> "<text>"` sets it again.
+fn leader_goal(ctx: &Ctx, reply: &Map<String, Value>, text: &str) -> Map<String, Value> {
+    let failed = |message: String| {
+        let mut m = Map::new();
+        m.insert("error".into(), message.into());
+        m
+    };
+    let Some(address) = reply["leader"]["hcAddress"].as_str() else {
+        return failed(
+            "the leader has no terminal address; set its goal with goal <address>".into(),
+        );
+    };
+    crate::goals::verb::record_agent_goal(ctx, address, text).unwrap_or_else(|e| failed(e.message))
 }
 
 /// Call 1.
