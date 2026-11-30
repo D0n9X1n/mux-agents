@@ -5772,8 +5772,103 @@ fn private_env_findings(
     allowed: &[(&str, &str, &str, &str)],
     fields: &[(&str, &str)],
 ) -> (Vec<String>, Vec<(String, String)>) {
-    let _ = (file, src, allowed, fields);
-    (Vec::new(), Vec::new())
+    // Structure from the masked code (strings blank), text from the code with its strings kept; both keep every byte
+    // position.
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let b = code.as_bytes();
+    let fns = fn_bodies(&code);
+    let enclosing = |at: usize| {
+        fns.iter()
+            .filter(|f| f.1 < at && at < f.2)
+            .max_by_key(|f| f.1)
+    };
+    let close_of = |open: usize| {
+        let mut depth = 0;
+        (open..b.len())
+            .find(|&k| {
+                depth += match b[k] {
+                    b'(' => 1,
+                    b')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .unwrap_or(b.len())
+    };
+    // The names holding one: a `let` (in scope in its function) or a `const` or `static` (in the whole file).
+    let mut holders: Vec<(String, Option<usize>)> = Vec::new();
+    for spawned in SPAWN_NAMES {
+        for (at, _) in kept.match_indices(spawned) {
+            let start = code[..at].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+            let statement = kept[start..at].trim_start();
+            let statement = statement.strip_prefix("pub ").unwrap_or(statement);
+            let (scope, rest) = if let Some(rest) = statement.strip_prefix("let ") {
+                (enclosing(at).map(|f| f.1), rest)
+            } else if let Some(rest) = statement
+                .strip_prefix("const ")
+                .or_else(|| statement.strip_prefix("static "))
+            {
+                (None, rest)
+            } else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                holders.push((name, scope));
+            }
+        }
+    }
+    const NEW: &str = "Command::new(";
+    let starts: Vec<(usize, String)> = code
+        .match_indices(NEW)
+        .map(|(at, _)| {
+            let open = at + NEW.len() - 1;
+            (at, kept[open + 1..close_of(open)].trim().to_string())
+        })
+        .filter(|(at, arg)| {
+            let bare = arg.trim_start_matches('&');
+            SPAWN_NAMES.iter().any(|n| arg.contains(n))
+                || fields.iter().any(|f| f.0 == file && f.1 == arg)
+                || holders.iter().any(|(name, scope)| {
+                    name == bare
+                        && scope.is_none_or(|open| enclosing(*at).is_some_and(|f| f.1 == open))
+                })
+        })
+        .collect();
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    for (n, (at, arg)) in starts.iter().enumerate() {
+        let Some((name, open, end)) = enclosing(*at) else {
+            found.push(format!("{file}: Command::new({arg}) outside a function"));
+            continue;
+        };
+        let line = kept[..*at].rfind('\n').map_or(0, |k| k + 1);
+        let statement = kept[line..].trim_start();
+        if let Some(a) = allowed
+            .iter()
+            .find(|a| a.0 == file && a.1 == name && statement.starts_with(a.2))
+        {
+            seen.push((name.clone(), a.2.to_string()));
+            continue;
+        }
+        // This command runs to the next spawn in the same function, or the function's end.
+        let until = starts.get(n + 1).map_or(*end, |next| next.0.min(*end));
+        if !code[*open..*end].contains("private_env(") {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) without private_env( in its function"
+            ));
+        } else if code[*at..until].contains("env_clear()") {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) clears its environment"
+            ));
+        }
+    }
+    (found, seen)
 }
 
 #[test]
@@ -5812,7 +5907,7 @@ fn the_private_env_pin_refuses_an_unguarded_spawn() {
     let (found, seen) = private_env_findings("f.rs", good, &allowed, &fields);
     assert_eq!(found, Vec::<String>::new());
     assert_eq!(seen, [("keeper".to_string(), allowed[0].2.to_string())]);
-    // The field is only that file's: in another file `&self.hc` is no spawn, and the exception is no exception.
+    // The exception is only that file's: in another file its statement is an unguarded spawn.
     assert_eq!(
         private_env_findings("g.rs", good, &allowed, &fields)
             .0
