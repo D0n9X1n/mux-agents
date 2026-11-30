@@ -562,3 +562,36 @@ fn a_session_records_its_canonical_windows_folder() {
         assert_eq!(Session::from_json(&s.to_json()), None, "{bad:?}");
     }
 }
+
+// `open` registers a workspace with its folder in the same claim: a crash after the claim never leaves a workspace that
+// `open` with no name cannot find again. A folder that is not canonical is refused before any core starts.
+#[cfg(unix)]
+#[test]
+fn register_records_the_folder_in_its_claim() {
+    let d = Dir(temp());
+    let fakes = crate::testing::Fakes::default();
+    let mut ctx = fakes.ctx();
+    ctx.state_root = d.0.clone();
+    let folder = PathBuf::from("/w/web app");
+    let made = register_for(
+        &ctx,
+        "web",
+        Some(&folder),
+        5,
+        |_| true,
+        |_, _| Ok(r#"{"core":{"id":"id-9"},"uptime_ms":5,"live":0,"finished":0}"#.into()),
+    )
+    .unwrap();
+    assert_eq!(made.folder.as_deref(), Some(folder.as_path()));
+    assert_eq!(read(&d.0, "web").unwrap().unwrap().folder, Some(folder));
+    let refused = register_for(
+        &ctx,
+        "rel",
+        Some(Path::new("w/x")),
+        6,
+        |_| true,
+        |_, _| panic!("started a core for a folder that is not canonical"),
+    );
+    assert!(refused.is_err());
+    assert_eq!(read(&d.0, "rel").unwrap(), None);
+}

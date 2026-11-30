@@ -345,8 +345,29 @@ pub fn register(
     free: impl Fn(&str) -> bool,
     start: impl FnOnce(&str, &[Session]) -> Result<String, String>,
 ) -> Res<Session> {
+    register_for(ctx, name, None, now_ms, free, start)
+}
+
+/// `register` of a workspace: the record claims `folder` with the core, in one claim, so a crash after it never leaves
+/// a workspace `open` cannot find by its folder. A folder that is not canonical (`is_folder`) is refused before any
+/// core starts.
+pub fn register_for(
+    ctx: &crate::ctx::Ctx,
+    name: &str,
+    folder: Option<&Path>,
+    now_ms: u64,
+    free: impl Fn(&str) -> bool,
+    start: impl FnOnce(&str, &[Session]) -> Result<String, String>,
+) -> Res<Session> {
     if let Err(why) = check_name(name) {
         return crate::error::refuse(2, "usage", why);
+    }
+    if folder.is_some_and(|f| !is_folder(f)) {
+        return crate::error::refuse(
+            2,
+            "usage",
+            "the workspace folder is not a canonical absolute path",
+        );
     }
     let root = ctx.state_root.clone();
     crate::agents::lock(ctx, REGISTRY_LOCK, || {
@@ -372,6 +393,7 @@ pub fn register(
             core: Some(core),
             core_id,
             created_ms: now_ms,
+            folder: folder.map(Path::to_path_buf),
             ..Session::default()
         };
         if !claim(&root, &session)? {
