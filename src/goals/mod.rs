@@ -5,6 +5,7 @@
 pub mod driver;
 pub mod keeper;
 pub mod keeper_spec;
+pub mod link;
 pub mod nudge;
 pub mod rpc;
 pub mod run;
