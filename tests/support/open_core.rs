@@ -268,8 +268,99 @@ impl OpenCores {
     }
 }
 
+/// Every `herdr-core hold --socket <path>` process in `table` whose socket is inside `dir` (as given, or under its real
+/// path: macOS `/tmp` is `/private/tmp`), as `pid command`: what a test leaves running there, whichever of its cores
+/// started it.
+pub fn holders_under(table: &[mux_agent::proc::Row], dir: &Path) -> Vec<String> {
+    let mut forms = vec![dir.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        forms.push(real);
+    }
+    // macOS: `/tmp` is a link to `/private/tmp`, so a socket may be named under either.
+    let snapshot = forms.clone();
+    for f in snapshot {
+        if let Ok(rest) = f.strip_prefix("/private/tmp") {
+            forms.push(Path::new("/tmp").join(rest));
+        } else if let Ok(rest) = f.strip_prefix("/tmp") {
+            forms.push(Path::new("/private/tmp").join(rest));
+        }
+    }
+    let inside = |socket: &str| forms.iter().any(|f| Path::new(socket).starts_with(f));
+    table
+        .iter()
+        .filter(|r| {
+            r.argv.as_deref().is_some_and(|argv| {
+                argv.windows(3)
+                    .any(|w| w[0] == "hold" && w[1] == "--socket" && inside(&w[2]))
+            })
+        })
+        .map(|r| {
+            format!(
+                "{} {}",
+                r.pid,
+                r.argv.as_deref().unwrap_or_default().join(" ")
+            )
+        })
+        .collect()
+}
+
 impl Drop for OpenCores {
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+// The scan the open tests' guard runs when a test ends: a holder whose socket is inside the test's folder, by its given
+// or its real path, is named; a holder of another folder (one whose name only starts the same) and a process that
+// names the folder without holding are not.
+#[test]
+fn holders_under_names_only_the_holders_inside_the_folder() {
+    let row = |pid: u32, argv: &[&str]| mux_agent::proc::Row {
+        pid,
+        ppid: 1,
+        start: Some(1),
+        path: None,
+        argv: Some(argv.iter().map(|a| a.to_string()).collect()),
+        image: None,
+    };
+    let table = [
+        row(
+            10,
+            &[
+                "/x/herdr-core",
+                "hold",
+                "--socket",
+                "/private/tmp/mxit-1-1/h.holder.a.sock",
+            ],
+        ),
+        row(
+            11,
+            &[
+                "/x/herdr-core",
+                "hold",
+                "--socket",
+                "/tmp/mxit-1-1/run/herdr-core/sw-0123abcd.holder.b.sock",
+            ],
+        ),
+        row(
+            12,
+            &[
+                "/x/herdr-core",
+                "hold",
+                "--socket",
+                "/private/tmp/mxit-1-10/h.holder.c.sock",
+            ],
+        ),
+        row(
+            13,
+            &["/bin/sh", "-c", "ls /private/tmp/mxit-1-1/h.holder.a.sock"],
+        ),
+        row(14, &["/x/herdr-core", "hold", "--socket"]),
+    ];
+    let named = holders_under(&table, Path::new("/private/tmp/mxit-1-1"));
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(
+        named[0].starts_with("10 ") && named[1].starts_with("11 "),
+        "{named:?}"
+    );
 }

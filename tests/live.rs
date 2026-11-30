@@ -9808,6 +9808,31 @@ hc {}:
         cores: crate::open_core::OpenCores,
         live: Live,
         root: String,
+        torn_down: bool,
+        // Declared last, so dropped after `live` (its server and PrivateCore swept): no holder under the Dir is left.
+        _holders: HolderCheck,
+    }
+
+    /// When dropped, fails loudly naming every `herdr-core hold --socket` process still running with its socket inside
+    /// `dir`, whichever core started it (an `sw-` core `open` started, or the test's PrivateCore).
+    struct HolderCheck(std::path::PathBuf);
+
+    impl Drop for HolderCheck {
+        fn drop(&mut self) {
+            let Ok(table) = mux_agent::proc::host().table() else {
+                return;
+            };
+            let left = crate::open_core::holders_under(&table, &self.0);
+            if left.is_empty() {
+                return;
+            }
+            let message = format!("holders left under {}: {left:?}", self.0.display());
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 
     impl Ws {
@@ -9816,11 +9841,14 @@ hc {}:
             let hc = support::private_core::PrivateCore::installed();
             let env = live.server.core.as_ref().unwrap().env.clone();
             let cores = crate::open_core::OpenCores::new(hc, live.dir.path(), &env);
+            let dir = live.dir.path().to_path_buf();
             let mut ws = Ws {
                 client: None,
                 cores,
                 live,
                 root: String::new(),
+                torn_down: false,
+                _holders: HolderCheck(dir),
             };
             ws.attach();
             Some(ws)
@@ -9854,16 +9882,25 @@ hc {}:
             args: &[&str],
             extra: &[(&str, &str)],
         ) -> (i32, String, String) {
+            let out = self.run_unadopted(bin, args, extra);
+            self.cores.adopt_new(&self.live.state());
+            out
+        }
+
+        /// `run_raw` without the adoption after it: as a test that panics right after its run leaves it.
+        fn run_unadopted(
+            &mut self,
+            bin: &str,
+            args: &[&str],
+            extra: &[(&str, &str)],
+        ) -> (i32, String, String) {
             let state = self.live.state_text();
             let mut vars = vec![("MUX_AGENTS_STATE", state.as_str()), ("LC_ALL", "C")];
             vars.extend_from_slice(extra);
             let pane = self.live.server.pane().to_string();
-            let out =
-                self.live
-                    .server
-                    .run_raw_in(&pane, bin, args, &vars, &["HC_SESSION", "HC_SOCKET"]);
-            self.cores.adopt_new(&self.live.state());
-            out
+            self.live
+                .server
+                .run_raw_in(&pane, bin, args, &vars, &["HC_SESSION", "HC_SOCKET"])
         }
 
         /// `open <args> -Socket <Dir>/s`: this test's own server named on every run, so a run that lost its pane can never
@@ -9941,6 +9978,17 @@ hc {}:
 
     impl Drop for Ws {
         fn drop(&mut self) {
+            self.teardown();
+        }
+    }
+
+    impl Ws {
+        /// The guard's whole teardown, once.
+        fn teardown(&mut self) {
+            if self.torn_down {
+                return;
+            }
+            self.torn_down = true;
             self.client = None;
             self.live.server.kill();
             let state = self.live.state();
@@ -9954,6 +10002,9 @@ hc {}:
                     let _ = std::fs::remove_file(support::lock_file(&locks, &key));
                 }
             }
+            // Every core the registry names, adopted with its proof if no run adopted it yet (a test that panicked
+            // right after an open, or an open refused after its core started), then stopped.
+            self.cores.adopt_new(&state);
             self.cores.stop_all();
         }
     }
@@ -10416,6 +10467,47 @@ hc {}:
         assert_eq!(env.trim(), format!("HC_SESSION={core}"), "{mux:?}");
     }
 
+    // A refused open that had already started its core, with no adoption after it (as a test that panics right after
+    // its open): the guard still ends that core, by its proof, and leaves no holder under the test's folder. The open
+    // is refused because a session of the workspace's name is not one of ours, after the registration started its core.
+    fn workspace_a_refused_open_after_its_core_started_leaves_nothing(mux: Mux) {
+        let Some(mut ws) = Ws::new(mux) else {
+            return;
+        };
+        let f = ws.folder("w/app");
+        ws.live.call(&["new-session", "-d", "-s", "app"]);
+        let socket = ws.live.server.socket().to_string_lossy().into_owned();
+        let (code, out, err) = ws.run_unadopted(
+            env!("CARGO_BIN_EXE_mux-agent"),
+            &["open", "-Cwd", &f, "-Socket", &socket],
+            &[],
+        );
+        assert_eq!(code, 1, "{mux:?}: {out} {err}");
+        assert!(out.contains("not one of ours"), "{mux:?}: {out}");
+        let core = ws.record("app").core.unwrap();
+        let pid = ws
+            .cores
+            .status_pid(&core)
+            .expect("the core the refused open started answers");
+        let start = mux_agent::proc::host().open(pid).map(|o| o.start);
+        assert!(start.is_some(), "{mux:?}: core {core} pid {pid}");
+        let dir = ws.live.dir.path().to_path_buf();
+        ws.teardown();
+        let alive = mux_agent::proc::host().open(pid).map(|o| o.start) == start;
+        if alive {
+            // Ended here by the same proof, so a failing run leaves nothing running either.
+            ws.cores.adopt_new(&ws.live.state());
+            ws.cores.stop_all();
+        }
+        assert!(
+            !alive,
+            "{mux:?}: core {core} (pid {pid}) outlived the guard"
+        );
+        let table = mux_agent::proc::host().table().unwrap();
+        let left = crate::open_core::holders_under(&table, &dir);
+        assert!(left.is_empty(), "{mux:?}: holders left: {left:?}");
+    }
+
     macro_rules! workspace_scenarios {
         ($module:ident, $mux:ident) => {
             tests_on!(
@@ -10429,6 +10521,7 @@ hc {}:
                     workspace_attaches_from_outside_a_pane,
                     workspace_folder_names_reach_the_multiplexer_safely_or_refuse,
                     workspace_switch_keeps_the_sessions_core,
+                    workspace_a_refused_open_after_its_core_started_leaves_nothing,
                 ]
             );
         };
