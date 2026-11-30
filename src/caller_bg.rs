@@ -36,16 +36,17 @@ fn pty_host(ctx: &Ctx, row: &Row) -> bool {
     flagged && ctx.os.client_of(row) == Some(Client::Claude)
 }
 
-/// 1 `background`: names the cause and the step that gets the person a bar where they view the session.
+/// 1 `background`: names the cause, the step that gets the person a bar where they view the session, and, last, the
+/// next step from a chat: `/mux-agents:sidebar` from a Claude session started in a pane.
 pub(crate) fn refusal(ctx: &Ctx) -> Refusal {
     Refusal {
         code: 1,
         check: "background",
         message: format!(
             "this Claude Code session runs in the background under its daemon, not in a tmux or rmux pane, so \
-             mux-agents cannot place anything here. Open the side bar from a shell pane in the window where you view \
-             the session: run `\"{}\" sidebar` there. To spawn or focus agents, start Claude Code in a tmux or rmux \
-             pane.",
+             mux-agents cannot place anything here. For the side bar in the window where you view this session, run \
+             `\"{}\" sidebar` from a shell pane there. Otherwise, run `/mux-agents:sidebar` from a Claude session \
+             started in a tmux or rmux pane.",
             ctx.exe.display()
         ),
         reason: None,
