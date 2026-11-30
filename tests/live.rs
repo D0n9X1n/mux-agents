@@ -522,6 +522,208 @@ fn the_pane_guard_refuses_a_respawned_pane_under_a_window_token() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+#[cfg(unix)]
+static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The name of the pty whose master is `fd`: `ptsname_r` on Linux, `ptsname` under `PTSNAME` elsewhere.
+#[cfg(unix)]
+fn pts_name(fd: std::os::fd::RawFd) -> std::ffi::CString {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `buf` is valid for its whole length, which is the length given.
+        let rc = unsafe { libc::ptsname_r(fd, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "ptsname_r: {}",
+            std::io::Error::from_raw_os_error(rc)
+        );
+        // SAFETY: ptsname_r succeeded, so `buf` holds a NUL-terminated name.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _held = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `ptsname` takes any descriptor; its answer, a static buffer only this lock's holder uses, is copied
+        // before the lock is released.
+        unsafe {
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null(), "ptsname");
+            std::ffi::CStr::from_ptr(name).to_owned()
+        }
+    }
+}
+
+// `ptsname` answers from one static buffer, so two threads that call it at once can read each other's name. Every pty
+// name this binary reads goes through `pts_name`: `ptsname_r` on Linux, and elsewhere (macOS) `ptsname` only under
+// one process-wide lock. A name read waits while that lock is held, and answers once it is released.
+#[cfg(unix)]
+#[test]
+fn ptsname_reads_wait_for_the_process_wide_lock() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: posix_openpt, grantpt and unlockpt take the descriptor just returned.
+    let master = unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::grantpt(fd), 0, "grantpt");
+        assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+        OwnedFd::from_raw_fd(fd)
+    };
+    let fd = master.as_raw_fd();
+    let name = pts_name(fd);
+    assert!(name.to_bytes().starts_with(b"/dev/"), "{name:?}");
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    let held = PTSNAME.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let read = std::thread::spawn(move || tx.send(pts_name(fd)).unwrap());
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "a pty name was read while the ptsname lock was held"
+    );
+    drop(held);
+    let again = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the pty name read never ran");
+    assert_eq!(again, name);
+    read.join().unwrap();
+    drop(master);
+}
+/// A spec as `mark` takes it: private (0600) whatever the umask, checked so a fixture that leaves it open to the group
+/// or others fails here, by name, instead of as a refused spec and a timeout.
+#[cfg(unix)]
+fn write_spec(path: &std::path::Path, spec: &mux_agent::session::mark::Spec) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, spec.to_json().to_string()).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "the spec fixture is not private: {mode:o}");
+}
+
+// Spec B decision 3: `mux-agent mark <token> <spec>` runs the spec's program only in the pane the spec names; in any
+// other pane it refuses and runs nothing. The program it runs gets only its spec's core of every HC_*.
+#[cfg(unix)]
+#[test]
+fn mark_runs_its_spec_only_in_its_own_pane() {
+    use mux_agent::session::{mark, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let agent = env!("CARGO_BIN_EXE_mux-agent");
+        // The state root mark finds in the pane: the private core's XDG_STATE_HOME, as the server gave it the pane.
+        let state = dir.join("core-state").join("mux-agents").join("state");
+        let specs = state.join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        let out = dir.join("ran");
+        let launch = |pane_for: &str| -> (String, String) {
+            let nonce = quote::nonce().unwrap();
+            let spec = quote::spec_path(&state, &nonce).unwrap();
+            let program = mark::Spec {
+                nonce: nonce.clone(),
+                pane: pane_for.into(),
+                socket: server.socket().to_string_lossy().into_owned(),
+                core: None,
+                hc_socket: None,
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo \"$TMUX_PANE\" >> '{}'; sleep 30", out.display()),
+                ],
+            };
+            write_spec(&spec, &program);
+            let line =
+                quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+            (nonce, line)
+        };
+        // A pane for the spec: made first with a shell, so its id is known before the launch.
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", "sh"])
+            .trim()
+            .to_string();
+        let (_, line) = launch(&pane);
+        server.call(&["respawn-pane", "-k", "-t", &pane, &line]);
+        let got = server.wait("the spec's program", || {
+            std::fs::read_to_string(&out)
+                .ok()
+                .filter(|t| t.ends_with('\n'))
+        });
+        assert_eq!(got.trim(), pane, "{mux:?}: the program ran in another pane");
+        // A spec written for that pane, launched in another: refused, nothing run.
+        let (_, line) = launch(&pane);
+        let other = server
+            .call(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                &format!("{line}; sleep 30"),
+            ])
+            .trim()
+            .to_string();
+        assert_ne!(other, pane);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap().lines().count(),
+            1,
+            "{mux:?}: a spec ran in a pane it was not written for"
+        );
+        // The program's environment is its spec's: the pane's HC_* (the server's own core, and another core's left
+        // in the global environment) all dropped, and only the spec's core given.
+        for (k, v) in [
+            ("HC_SOCKET", "/elsewhere/h.sock"),
+            ("HC_TERMINAL_ID", "t9"),
+            ("HC_SESSION", "other"),
+        ] {
+            server.call(&["set-environment", "-g", k, v]);
+        }
+        let env = dir.join("program-env");
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", "sh"])
+            .trim()
+            .to_string();
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&state, &nonce).unwrap();
+        let program = mark::Spec {
+            nonce: nonce.clone(),
+            pane: pane.clone(),
+            socket: server.socket().to_string_lossy().into_owned(),
+            core: Some("sw-0123abcd".into()),
+            hc_socket: None,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "env > '{}.tmp'; mv '{0}.tmp' '{0}'; sleep 30",
+                    env.display()
+                ),
+            ],
+        };
+        write_spec(&spec, &program);
+        let line = quote::command(&[agent, "mark", &nonce, spec.to_str().unwrap()], false).unwrap();
+        let inherited = server.call(&["show-environment", "-g"]);
+        assert!(
+            inherited.contains("HC_TERMINAL_ID=t9"),
+            "{mux:?}: {inherited}"
+        );
+        server.call(&["respawn-pane", "-k", "-t", &pane, &line]);
+        let seen = server.wait("the program's environment", || {
+            std::fs::read_to_string(&env)
+                .ok()
+                .filter(|t| t.contains("PATH="))
+        });
+        let hc: Vec<&str> = seen.split('\n').filter(|l| l.starts_with("HC_")).collect();
+        assert_eq!(hc, ["HC_SESSION=sw-0123abcd"], "{mux:?}: {seen}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
@@ -5448,8 +5650,8 @@ hc {}:
             use std::os::unix::process::CommandExt;
             use std::process::Stdio;
 
-            // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `ptsname` returned
-            // for it, read before any other call (no other thread of this binary calls `ptsname`).
+            // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `crate::pts_name`
+            // copied for it.
             let (master, slave) = unsafe {
                 let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
                 assert!(
@@ -5462,9 +5664,11 @@ hc {}:
                 assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
                 assert_eq!(libc::grantpt(fd), 0, "grantpt");
                 assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
-                let name = libc::ptsname(fd);
-                assert!(!name.is_null(), "ptsname");
-                let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+                let name = crate::pts_name(fd);
+                let slave = libc::open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                );
                 assert!(
                     slave >= 0,
                     "open slave: {}",

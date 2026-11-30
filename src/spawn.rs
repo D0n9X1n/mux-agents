@@ -403,6 +403,27 @@ pub fn replace(path: &Path, args: &[String]) -> io::Error {
     command.exec()
 }
 
+/// Unix: becomes `path args` (exec) with exactly the environment `env`, keeping this process's terminal; returns
+/// only on failure.
+#[cfg(unix)]
+pub fn replace_env(
+    path: &Path,
+    args: &[String],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    if let Err(error) = audit(path) {
+        return error;
+    }
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let _alone = alone();
+    command.exec()
+}
+
 /// What a timeout kills: on Unix the child's own process group (true), which needs nothing held, or the child alone.
 #[cfg(unix)]
 struct Tree(bool);
