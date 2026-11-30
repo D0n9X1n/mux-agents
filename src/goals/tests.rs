@@ -464,3 +464,129 @@ fn the_record_never_grows_past_what_it_can_read() {
             .unwrap();
     assert_eq!(cleared.len(), at);
 }
+
+// Text Claude Code would read differently is refused: a byte-order mark around a clear word or alone (its trim drops
+// it), a line or paragraph separator, any control character.
+#[test]
+fn text_claude_reads_differently_is_refused() {
+    let mut g = Goals::new("core-a");
+    for bad in [
+        "\u{FEFF}",
+        "\u{FEFF}STOP\u{FEFF}",
+        "first\u{2028}second",
+        "a\u{2029}b",
+        "a\u{1b}[2Jb",
+        "tab\there",
+        "a\u{7f}",
+    ] {
+        assert!(g.set(Some("t1"), bad, 1).is_err(), "{bad:?}");
+    }
+    assert!(g.set(Some("t1"), "ship the parser — today", 1).is_ok());
+}
+
+// The same goal set again changes nothing: the record keeps its first time.
+#[test]
+fn setting_the_same_goal_again_changes_nothing() {
+    let mut g = Goals::new("core-a");
+    g.set(Some("t1"), "ship", 5).unwrap();
+    let before = g.clone();
+    let c = g.set(Some("t1"), "ship", 9).unwrap();
+    assert_eq!(g, before, "a repeat rewrote the record");
+    assert_eq!(c.before, c.after);
+}
+
+// A clear with no address is refused, as a set with none is.
+#[test]
+fn a_clear_needs_a_real_address() {
+    let mut g = Goals::new("core-a");
+    assert!(g.clear_checked(Some("")).is_err());
+    assert!(g.clear_checked(Some("-t1")).is_err());
+    assert!(g.clear_checked(Some("t1")).is_ok());
+}
+
+// `-Text` says nothing was delivered, and never prints a stored control character.
+#[test]
+fn the_text_reply_says_nothing_was_delivered_and_stays_plain() {
+    let mut reply = serde_json::Map::new();
+    reply.insert(
+        "changes".into(),
+        json!([{"address": "t1", "before": "x", "after": null}]),
+    );
+    reply.insert("delivery".into(), super::verb::DELIVERY.into());
+    let t = super::verb::goal_text(&reply, false);
+    assert!(
+        t.contains("recorded; delivered when the goal keeper runs"),
+        "{t}"
+    );
+    let mut empty = serde_json::Map::new();
+    empty.insert("changes".into(), json!([]));
+    empty.insert("delivery".into(), super::verb::DELIVERY.into());
+    assert!(super::verb::goal_text(&empty, false).contains("no goal changed"));
+    let mut list = serde_json::Map::new();
+    list.insert("agents".into(), json!({"t1": {"text": "a\u{1b}[2Jb"}}));
+    assert!(
+        !super::verb::goal_text(&list, false).contains('\u{1b}'),
+        "a control character reached the terminal"
+    );
+}
+
+// A goals folder that is a link is refused on a read too: the record is never taken from outside the state root.
+#[cfg(unix)]
+#[test]
+fn a_linked_goals_folder_is_refused_on_read() {
+    let (_fakes, ctx, _w) = goal_world();
+    let outside = ctx.state_root.parent().unwrap().join("outside-goals");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("core-a.json"),
+        r#"{"coreId":"core-a","agents":{"t1":{"text":"x","setMs":1}}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, ctx.state_root.join("goals")).unwrap();
+    assert!(
+        crate::agents::team_state::goals(&ctx, "core-a", |g| Ok::<_, &str>(g.clone())).is_err(),
+        "a linked folder was read"
+    );
+}
+
+// The cap is exactly 512 KiB of the record's JSON: the last change under it is written, the first over it is
+// refused and leaves the file byte for byte as it was.
+#[test]
+fn the_cap_is_exactly_the_records_json_size() {
+    let (_fakes, ctx, _w) = goal_world();
+    let path = ctx.state_root.join("goals").join("core-a.json");
+    let text = "x".repeat(crate::goals::MAX_TEXT);
+    let mut i = 0;
+    loop {
+        let r = crate::agents::team_state::goals(&ctx, "core-a", |g| {
+            g.set(Some(&format!("t{i}")), &text, 1)
+        })
+        .unwrap();
+        if r.is_err() {
+            break;
+        }
+        i += 1;
+    }
+    let kept = std::fs::read(&path).unwrap();
+    assert!(
+        kept.len() <= crate::agents::team_state::GOALS_MAX,
+        "{}",
+        kept.len()
+    );
+    let mut one_more = Goals::from_json(&serde_json::from_slice(&kept).unwrap()).unwrap();
+    one_more.set(Some(&format!("t{i}")), &text, 1).unwrap();
+    assert!(
+        one_more.to_json().to_string().len() > crate::agents::team_state::GOALS_MAX,
+        "refused under the cap"
+    );
+    let r = crate::agents::team_state::goals(&ctx, "core-a", |g| {
+        g.set(Some(&format!("t{i}")), &text, 2)
+    })
+    .unwrap();
+    assert!(r.is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        kept,
+        "a refused change touched the file"
+    );
+}

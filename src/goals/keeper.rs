@@ -44,19 +44,35 @@ pub fn socket_path(env: &crate::ctx::Env, session: Option<&str>) -> Option<std::
 /// the connect and nothing starts. None when it does not answer.
 #[cfg(unix)]
 pub fn hello(socket: &std::path::Path, timeout: std::time::Duration) -> Option<String> {
-    use std::io::{BufRead, Write};
-    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    let mut w = stream.try_clone().ok()?;
-    w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
+    use std::io::{Read, Write};
+    let deadline = std::time::Instant::now() + timeout;
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    stream.set_write_timeout(left()).ok()?;
+    stream
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}\n")
         .ok()?;
-    let mut line = String::new();
-    // One reply line, bounded: a core that sends more than this is not answering a hello.
-    std::io::BufReader::new(std::io::Read::take(stream, 64 * 1024))
-        .read_line(&mut line)
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    // One reply line, read against one deadline (each read waits only what is left), bounded in size.
+    let mut line = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !line.contains(&b'\n') {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 || line.len() + n > 64 * 1024 {
+            return None;
+        }
+        line.extend_from_slice(&buf[..n]);
+    }
+    let end = line.iter().position(|&b| b == b'\n')?;
+    let v: serde_json::Value = serde_json::from_slice(&line[..end]).ok()?;
+    // The response to this request: JSON-RPC 2.0, id 1, a result.
+    if v["jsonrpc"] != "2.0" || v["id"] != 1 {
+        return None;
+    }
     v["result"]["core"]["id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -162,6 +178,51 @@ mod tests {
             hello(&sock, std::time::Duration::from_secs(1)),
             None,
             "a stopped core answers nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A reply that is not the response to this hello (another id, not JSON-RPC 2.0) is no hello; a stalled endpoint
+    // is given up at the deadline, however it trickles.
+    #[cfg(unix)]
+    #[test]
+    fn hello_takes_only_its_own_reply_within_its_deadline() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("mxk-{}", crate::util::hex_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for reply in [
+            &b"{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"core\":{\"id\":\"core-a\"}}}\n"[..],
+            b"{\"id\":1,\"result\":{\"core\":{\"id\":\"core-a\"}}}\n",
+        ] {
+            let sock = dir.join("c.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let reply = reply.to_vec();
+            let t = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.write_all(&reply);
+            });
+            assert_eq!(hello(&sock, std::time::Duration::from_secs(2)), None);
+            t.join().unwrap();
+        }
+        // A byte every 300 ms, never a line: given up at the 1 s deadline, not after.
+        let sock = dir.join("slow.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let _t = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(hello(&sock, std::time::Duration::from_secs(1)), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1800),
+            "{:?}",
+            started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

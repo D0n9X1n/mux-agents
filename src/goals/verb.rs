@@ -113,7 +113,7 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
             g.set(address.as_deref(), &text, now).map(|c| vec![c])
         })?,
         Form::Clear(address) => crate::agents::team_state::goals(ctx, &core_id, |g| {
-            Ok::<_, &str>(g.clear(address.as_deref()))
+            g.clear_checked(address.as_deref())
         })?,
     };
     let changes = match changes {
@@ -133,26 +133,35 @@ pub fn goal(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
 }
 
 pub fn goal_text(reply: &Map<String, Value>, _color: bool) -> String {
+    let clean = |v: &Value| crate::paint::clean(v.as_str().unwrap_or(""));
     if let Some(changes) = reply.get("changes").and_then(Value::as_array) {
-        return changes
+        let mut lines: Vec<String> = changes
             .iter()
             .map(|c| {
-                let who = c["address"].as_str().unwrap_or("session");
+                let who = c["address"]
+                    .as_str()
+                    .map_or("session".to_string(), crate::paint::clean);
                 match c["after"].as_str() {
-                    Some(t) => format!("{who}: {t}"),
+                    Some(_) => format!("{who}: {}", clean(&c["after"])),
                     None => format!("{who}: cleared"),
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        if lines.is_empty() {
+            lines.push("no goal changed".into());
+        }
+        if let Some(d) = reply.get("delivery").and_then(Value::as_str) {
+            lines.push(d.to_string());
+        }
+        return lines.join("\n");
     }
     let mut lines = Vec::new();
-    if let Some(t) = reply.get("session").and_then(|s| s["text"].as_str()) {
-        lines.push(format!("session: {t}"));
+    if let Some(g) = reply.get("session").filter(|s| !s.is_null()) {
+        lines.push(format!("session: {}", clean(&g["text"])));
     }
     if let Some(agents) = reply.get("agents").and_then(Value::as_object) {
         for (a, g) in agents {
-            lines.push(format!("{a}: {}", g["text"].as_str().unwrap_or("")));
+            lines.push(format!("{}: {}", crate::paint::clean(a), clean(&g["text"])));
         }
     }
     if lines.is_empty() {

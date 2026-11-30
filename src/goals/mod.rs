@@ -52,6 +52,18 @@ impl Goals {
         if let Some(a) = address {
             check_address(a)?;
         }
+        // The same goal again changes nothing: the record keeps its first time.
+        let current = match address {
+            Some(a) => self.agents.get(a),
+            None => self.session.as_ref(),
+        };
+        if current.is_some_and(|g| g.text == text) {
+            return Ok(Change {
+                address: address.map(String::from),
+                before: Some(text.to_string()),
+                after: Some(text.to_string()),
+            });
+        }
         let goal = Goal {
             text: text.to_string(),
             set_ms: now_ms,
@@ -96,6 +108,14 @@ impl Goals {
                 out
             }
         }
+    }
+
+    /// `clear`, with the address checked as `set` checks it: a blank or flag-like address is refused.
+    pub fn clear_checked(&mut self, address: Option<&str>) -> Result<Vec<Change>, &'static str> {
+        if let Some(a) = address {
+            check_address(a)?;
+        }
+        Ok(self.clear(address))
     }
 
     /// The goal `address` works toward: its own, else its session's.
@@ -152,7 +172,7 @@ impl Goals {
 }
 
 /// The `goal` verb's usage line.
-pub const USAGE: &str = "usage: mux-agent goal <address> <text> | goal -Clear <address> | goal -Session <text> | goal -Clear -Session | goal -List [-Text]";
+pub const USAGE: &str = "usage: mux-agent goal <address> [--] <text> | goal -Clear <address> | goal -Session [--] <text> | goal -Clear -Session | goal -List [-Text]";
 
 /// The words Claude Code's `/goal` takes as a clear (measured, 2.1.326).
 pub const CLEAR_WORDS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "cancel"];
@@ -162,21 +182,31 @@ pub const MAX_TEXT: usize = 4000;
 
 /// A goal is one line of text (a newline would submit it early), not blank, at most `MAX_TEXT` characters.
 fn check_text(text: &str) -> Result<(), &'static str> {
-    if text.trim().is_empty() {
-        return Err("a goal needs some text");
+    // One line, plain: no control character (a newline would submit it early, an escape would reach the terminal),
+    // no Unicode line or paragraph separator.
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("a goal is one plain line");
     }
-    if text.contains(['\n', '\r']) {
-        return Err("a goal is one line");
+    if js_trim(text).is_empty() {
+        return Err("a goal needs some text");
     }
     // Claude Code counts UTF-16 code units (measured, 2.1.326).
     if text.encode_utf16().count() > MAX_TEXT {
         return Err("a goal is at most 4000 characters");
     }
     // Claude Code reads the whole text, trimmed, in any case, as its own clear when it is one of these words.
-    if CLEAR_WORDS.contains(&text.trim().to_lowercase().as_str()) {
+    if CLEAR_WORDS.contains(&js_trim(text).to_lowercase().as_str()) {
         return Err("that text is a clear word to Claude Code; say more");
     }
     Ok(())
+}
+
+/// JavaScript's `String.prototype.trim`, as Claude Code applies it: Rust's whitespace, and U+FEFF too.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
 }
 
 /// A terminal address as hc names one (`t7`), never a flag.

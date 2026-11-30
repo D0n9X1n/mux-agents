@@ -383,9 +383,15 @@ pub fn parse(args: &[String]) -> Res<(&'static VerbDef, Request)> {
         } else if let Some(name) = flag(def.switches, token) {
             if !request.switch(name) {
                 request.switches.push(name);
+            } else if def.name == "goal" {
+                // A goal switch said twice is a mistake, never the same form again (`-Clear -Clear -Session`).
+                return refuse(2, "usage", def.usage);
             }
         } else if flag(&["Text"], token).is_some() {
             request.text = true;
+        } else if def.name == "goal" && token == "--" {
+            // After `--`, every token is an address or a goal text, a text that starts with `-` included.
+            request.positional.extend(tokens.by_ref().cloned());
         } else if def.name == "up" && token == "--" {
             request.rest = tokens.by_ref().cloned().collect(); // `up` only: every later token is the client's, byte for byte
         } else if token.starts_with('-') {
@@ -504,6 +510,15 @@ fn dispatch(def: &VerbDef, request: &Request, ctx: &Ctx) -> Res<Map<String, Valu
     // The board reads the default core and writes nothing: it proves no member and needs no team, so it runs in any
     // terminal, a herdr one included.
     if def.name == "board" {
+        crate::sandbox::assert_unsandboxed(ctx)?;
+        return Ok(success(def, (def.handler)(ctx, request)?));
+    }
+    // `goal`: its form first (a wrong one is a usage refusal, before any caller proof), then the sandbox check; the
+    // handler proves the caller is a person before it changes anything. Listing needs no team, so any terminal may.
+    if def.name == "goal" {
+        if let Err(why) = crate::goals::verb::form(request) {
+            return refuse(2, "usage", why);
+        }
         crate::sandbox::assert_unsandboxed(ctx)?;
         return Ok(success(def, (def.handler)(ctx, request)?));
     }
@@ -1101,6 +1116,16 @@ mod tests {
                 assert!(w.fakes.mux_calls().is_empty());
                 continue;
             }
+            // Listing goals reads the core's record and needs no team: a herdr terminal may list (here it refuses
+            // only because the test has no hc). Changing a goal proves the caller a person, which stands down here.
+            if def.name == "goal" {
+                assert!(!out.contains(r#""check":"herdr""#), "{out}");
+                let (code, set) = call(&w, &["goal", "t1", "ship"]);
+                assert_eq!(code, 2, "{set}");
+                assert!(set.contains(r#""check":"herdr""#), "{set}");
+                assert!(w.fakes.mux_calls().is_empty());
+                continue;
+            }
             let want = format!(
                 r#"{{"ok":false,"verb":"{}","code":2,"check":"herdr","message":"{HERDR}"}}"#,
                 def.name
@@ -1146,6 +1171,32 @@ mod tests {
         );
         assert!(w.fakes.mux_calls().is_empty());
         assert!(w.fakes.hc_calls().is_empty());
+    }
+
+    // `goal`: a repeated switch is a usage refusal, never a second reading of the first; a text that starts with `-`
+    // after its address is the text; a wrong form is refused before any caller proof.
+    #[test]
+    fn goal_forms_are_exact_at_the_command_line() {
+        let w = World::human("");
+        let (code, out) = call(&w, &["goal", "-Clear", "-Clear", "-Session"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains(r#""check":"usage""#), "{out}");
+        assert!(
+            w.fakes.hc_calls().is_empty(),
+            "a repeated -Clear reached hc"
+        );
+        let (code, out) = call(&w, &["goal", "-Session"]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains(r#""check":"usage""#), "{out}");
+        assert!(
+            w.fakes.mux_calls().is_empty(),
+            "a usage error proved the caller first"
+        );
+        // A goal text that begins with a dash, after `--`, is the text.
+        let parsed = parse(&args(&["goal", "t1", "--", "- finish the parser"]))
+            .unwrap()
+            .1;
+        assert_eq!(parsed.positional, ["t1", "- finish the parser"]);
     }
 
     #[test]

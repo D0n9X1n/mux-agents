@@ -45,6 +45,12 @@ pub fn goals<T, E: From<&'static str>>(
     let dir = ctx.state_root.join("goals");
     let path = dir.join(format!("{core_id}.json"));
     super::lock(ctx, &format!("goals-{core_id}"), || {
+        // The folder is a real folder of the state root, never a link to one elsewhere: checked before any read.
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+            return Err(Refusal::internal(
+                "the goals folder is not a folder of the state root",
+            ));
+        }
         let mut goals = match evidence::read(&path) {
             evidence::Evidence::Absent => crate::goals::Goals::new(&core_id),
             evidence::Evidence::Present(v) => crate::goals::Goals::from_json(&v)
@@ -67,6 +73,8 @@ pub fn goals<T, E: From<&'static str>>(
             crate::state::private_unix::private_dirs(&ctx.state_root, &[&dir])?;
             #[cfg(windows)]
             crate::state::private_windows::private_dirs(&[&dir])?;
+            // A folder made just now is durable in the state root too, before the first record in it.
+            crate::state::fs::durable_dir(&dir, &ctx.state_root)?;
             write_json_durable(&path, &json)?;
         }
         Ok(out)
