@@ -55,7 +55,7 @@ pub fn no_reparse(
 }
 
 #[cfg(windows)]
-pub use win::{private_dirs, user_sid};
+pub use win::{check_dir, check_root, private_dirs, user_sid};
 
 #[cfg(windows)]
 mod win {
@@ -167,6 +167,35 @@ mod win {
             private_dir(&sid, &std::path::absolute(path)?)?;
         }
         Ok(())
+    }
+
+    /// Checks `path` as `private_dirs` checks a folder that is there, and creates nothing: the walk of a read. Whether
+    /// it is there; missing is `false`. A file, a junction or link on its path, or a shared ACL is refused.
+    pub fn check_dir(path: &Path) -> Res<bool> {
+        let path = std::path::absolute(path)?;
+        no_reparse(&path, &mut attributes)?;
+        match attributes(&path)? {
+            None => Ok(false),
+            Some(a) if a & FILE_ATTRIBUTE_DIRECTORY == 0 => {
+                refuse(1, "state", "the state folder path is a file")
+            }
+            Some(_) => check(&user_sid()?, &path).map(|()| true),
+        }
+    }
+
+    /// The state root as a read below it needs it, creating nothing: a folder, with no junction or link on its path.
+    /// Whether it is there. Its ACL is not checked here, as no state writer checks it: each checks the folders it owns
+    /// below the root.
+    pub fn check_root(path: &Path) -> Res<bool> {
+        let path = std::path::absolute(path)?;
+        no_reparse(&path, &mut attributes)?;
+        match attributes(&path)? {
+            None => Ok(false),
+            Some(a) if a & FILE_ATTRIBUTE_DIRECTORY == 0 => {
+                refuse(1, "state", "the state folder path is a file")
+            }
+            Some(_) => Ok(true),
+        }
     }
 
     fn private_dir(sid: &str, path: &Path) -> Res<()> {

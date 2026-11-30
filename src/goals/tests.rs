@@ -1026,15 +1026,26 @@ fn a_goals_folder_that_cannot_be_looked_up_refuses_a_list() {
     crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "one", 1))
         .unwrap()
         .unwrap();
+    // The root itself unsearchable: refused for its mode, never read as no goals.
     std::fs::set_permissions(&ctx.state_root, std::fs::Permissions::from_mode(0o600)).unwrap();
     let got = crate::agents::team_state::goals_read(&ctx, "core-a");
     std::fs::set_permissions(&ctx.state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        got.map(|g| g.agents.len()).map_err(|e| e.check),
+        Err("state"),
+        "a root that could not be searched listed"
+    );
+    // The folder above the root unsearchable: the root cannot be looked up, and the refusal names it and the OS error.
+    let above = ctx.state_root.parent().unwrap().to_path_buf();
+    let was = std::fs::metadata(&above).unwrap().permissions();
+    std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let got = crate::agents::team_state::goals_read(&ctx, "core-a");
+    std::fs::set_permissions(&above, was).unwrap();
     let why = got
         .map(|g| g.agents.len())
         .expect_err("a folder that could not be looked up listed as no goals");
-    let dir = ctx.state_root.join("goals");
     assert!(
-        why.message.contains(&dir.display().to_string()),
+        why.message.contains(&ctx.state_root.display().to_string()),
         "{}",
         why.message
     );
@@ -1109,11 +1120,12 @@ fn a_record_over_the_cap_on_disk_is_refused_on_read_and_on_a_retry() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "the record changed");
 }
 
-// Windows: a state root that also lets another user read it (an allow ACE for Everyone beside the user's own),
-// with a private goals folder below it, refuses a list: the record is read only where it is private.
+// Windows: a goals folder that also lets another user read it (an allow ACE for Everyone beside the user's own)
+// refuses a list: the record is read only where it is private. The state root is checked as every state writer checks
+// it, a folder with no junction or link on its path; its ACL is the runner's or the user's own.
 #[cfg(windows)]
 #[test]
-fn a_state_root_others_may_read_refuses_a_list_on_windows() {
+fn a_goals_folder_others_may_read_refuses_a_list_on_windows() {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
@@ -1137,10 +1149,10 @@ fn a_state_root_others_may_read_refuses_a_list_on_windows() {
     );
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let sid = crate::state::private_windows::user_sid().unwrap();
-    // The user's own full control, and read for Everyone on the root only (not inherited: goals/ stays private).
+    // The user's own full control, and read for Everyone, on the goals folder.
     let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;WD)");
     let sddl = wide(sddl.as_ref());
-    let name = wide(ctx.state_root.as_os_str());
+    let name = wide(ctx.state_root.join("goals").as_os_str());
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc descriptor, freed below.
     let made = unsafe {
@@ -1176,7 +1188,7 @@ fn a_state_root_others_may_read_refuses_a_list_on_windows() {
     assert_eq!(
         got.map(|g| g.agents.len()).map_err(|e| e.check),
         Err("state"),
-        "a state root others may read was listed"
+        "a goals folder others may read was listed"
     );
 }
 
@@ -1239,4 +1251,45 @@ fn a_read_racing_a_write_sees_the_old_record_or_the_new_one() {
     }
     let writes = writer.join().unwrap();
     assert!(writes > 1 && reads > 0, "{writes} writes, {reads} reads");
+}
+
+// A state root that is a regular file is refused by name before anything below it is looked up: never read as "no
+// goals" (on Windows a lookup below a file can answer "not found").
+#[test]
+fn a_state_root_that_is_a_file_refuses_a_list() {
+    let (_fakes, ctx, _w) = goal_world();
+    std::fs::remove_dir_all(&ctx.state_root).unwrap();
+    std::fs::write(&ctx.state_root, "").unwrap();
+    let got = crate::agents::team_state::goals_read(&ctx, "core-a");
+    std::fs::remove_file(&ctx.state_root).unwrap();
+    std::fs::create_dir_all(&ctx.state_root).unwrap();
+    let why = got
+        .map(|g| g.agents.len())
+        .expect_err("a state root that is a file listed as no goals");
+    assert_eq!(why.check, "state");
+    assert_eq!(why.message, "the state folder path is a file");
+}
+
+// A list on a state root with no goals folder answers no goals and leaves no goals folder behind, on every OS.
+#[test]
+fn a_list_on_an_empty_state_root_leaves_no_goals_folder() {
+    let (_fakes, ctx, _w) = goal_world();
+    assert!(
+        crate::agents::team_state::goals_read(&ctx, "core-a")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !ctx.state_root.join("goals").exists(),
+        "a list made the goals folder"
+    );
+    // With no state root at all: no goals, and nothing made.
+    std::fs::remove_dir_all(&ctx.state_root).unwrap();
+    assert!(
+        crate::agents::team_state::goals_read(&ctx, "core-a")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!ctx.state_root.exists(), "a list made the state root");
+    std::fs::create_dir_all(&ctx.state_root).unwrap();
 }

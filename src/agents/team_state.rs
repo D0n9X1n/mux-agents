@@ -114,11 +114,12 @@ fn goals_lock<T>(ctx: &Ctx, dir: &Path, core_id: &str, f: impl FnOnce() -> Res<T
     }
 }
 
-/// The record as stored, and whether a file is there. Only a definite "not found" is no record: any other failure to
-/// look up the goals folder or the file refuses, with the path and the OS error. The goals folder, when there, gets the
-/// write's own privacy check, the state root's too (Unix: owned by the user at 0700, no link; Windows: no junction or
-/// link and a private ACL), else the read is refused and nothing is read: no record someone else may have put there is
-/// ever listed. No folder: a new empty record, nothing read or made. The file is read as a regular file only (a FIFO
+/// The record as stored, and whether a file is there. The state root and the goals folder are checked by a walk that
+/// creates nothing (Unix: each owned by the user at 0700, no link; Windows: the root a folder with no junction or link
+/// on its path, the goals folder private by its ACL, as every state writer checks the folders it owns). A root or
+/// folder that is not there is no record; one that is there and fails is refused, so no record someone else may have
+/// put there is ever listed. Only a definite "not found" of the file is no record: any other failure to look it up
+/// refuses, with the path and the OS error. The file is read as a regular file only (a FIFO
 /// or a link is refused unopened), at most `GOALS_MAX` bytes (a larger one is refused, so the cap holds on every read,
 /// and so on every write, an identical retry included). It must hold each key once (`goals::duplicate_key`) and every
 /// goal in it must pass the verb's own rules (`Goals::from_json`), else the whole record is refused.
@@ -139,17 +140,16 @@ fn read_goals(
         leftover: None,
         details: Default::default(),
     };
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((crate::goals::Goals::new(core_id), false));
-        }
-        Err(e) => return Err(lookup(dir, e)),
-    }
+    // A check-only walk: nothing is created, a missing root or goals folder is no record, and whatever is there gets
+    // the write's own checks (a file where a folder should be is refused, never read as missing).
     #[cfg(unix)]
-    crate::state::private_unix::private_dirs(&ctx.state_root, &[dir])?;
+    let there = crate::state::private_unix::check_dirs(&ctx.state_root, &[dir])?;
     #[cfg(windows)]
-    crate::state::private_windows::private_dirs(&[&ctx.state_root, dir])?;
+    let there = crate::state::private_windows::check_root(&ctx.state_root)?
+        && crate::state::private_windows::check_dir(dir)?;
+    if !there {
+        return Ok((crate::goals::Goals::new(core_id), false));
+    }
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => return Err(Refusal::internal("the goals record is not readable")),

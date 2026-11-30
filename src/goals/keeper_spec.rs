@@ -417,8 +417,13 @@ mod tests {
                 Some("sw-0123abcd"),
                 false
             )
-            .as_deref(),
-            Some("/run/u/herdr-core/sw-0123abcd.sock")
+            .map(std::path::PathBuf::from),
+            Some(
+                std::path::Path::new("/run/u")
+                    .join("herdr-core")
+                    .join("sw-0123abcd.sock")
+            ),
+            "the measured socket, joined as this OS joins a path"
         );
         assert_eq!(
             endpoint(&env(&[]), Some("sw-0123abcd"), false),

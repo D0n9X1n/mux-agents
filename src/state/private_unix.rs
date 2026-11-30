@@ -117,6 +117,12 @@ pub fn private_dirs(root: &Path, paths: &[&Path]) -> Res<()> {
 }
 
 pub fn private_dirs_with(steps: &dyn Steps, root: &Path, paths: &[&Path]) -> Res<()> {
+    walk(steps, root, paths, true).map(|_| ())
+}
+
+// The walk of `private_dirs` (`make`: missing folders are created) and of `check_dirs` (nothing is created: the first
+// missing folder ends the walk, answered `false`). Every folder that is there gets the same checks either way.
+fn walk(steps: &dyn Steps, root: &Path, paths: &[&Path], make: bool) -> Res<bool> {
     let root = root.as_os_str().as_bytes();
     let inside = |path: &[u8]| {
         path == root || (path.starts_with(root) && path.get(root.len()) == Some(&b'/'))
@@ -151,7 +157,30 @@ pub fn private_dirs_with(steps: &dyn Steps, root: &Path, paths: &[&Path]) -> Res
                 continue;
             }
             let path = Path::new(OsStr::from_bytes(&prefix));
-            if new_dir(steps, path)? || inside(&prefix) {
+            if !make {
+                // A lookup that fails (no search permission above it) names the path and the OS error: only a
+                // definite "not there" is no folder.
+                let stat = match steps.lstat(path) {
+                    Ok(stat) => stat,
+                    Err(e) => {
+                        return refuse(
+                            1,
+                            "state",
+                            format!(
+                                "the state folder {} cannot be looked up: {e}",
+                                path.display()
+                            ),
+                        );
+                    }
+                };
+                match stat.kind {
+                    Kind::Missing => return Ok(false),
+                    // Below a file nothing can be there: refused, never read as no folder.
+                    Kind::File => return refuse(1, "state", "the state folder path is a file"),
+                    Kind::Dir | Kind::Link => {}
+                }
+            }
+            if (make && new_dir(steps, path)?) || inside(&prefix) {
                 decide(&facts(steps, path)?, uid)?;
             } else {
                 check_parent(steps, path, uid)?;
@@ -159,7 +188,17 @@ pub fn private_dirs_with(steps: &dyn Steps, root: &Path, paths: &[&Path]) -> Res
             checked.insert(prefix.clone());
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Checks each of `paths` under `root` as `private_dirs` does, and creates nothing: the walk of a read. Whether every
+/// one is there; a missing folder is `false`, never made.
+pub fn check_dirs(root: &Path, paths: &[&Path]) -> Res<bool> {
+    check_dirs_with(&Real, root, paths)
+}
+
+pub fn check_dirs_with(steps: &dyn Steps, root: &Path, paths: &[&Path]) -> Res<bool> {
+    walk(steps, root, paths, false)
 }
 
 // Creates `path` when nothing is there; whether it did. An existing entry, link or not, is left for the
@@ -393,6 +432,59 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "chmod +a {ace}");
+    }
+
+    // A read's walk makes nothing: a missing root or folder is "not there", never created; a folder that is there gets
+    // the write's own checks (a file, a link or a folder others may write is refused).
+    #[test]
+    fn a_check_makes_nothing_and_refuses_what_a_write_refuses() {
+        let dir = TempDir::new();
+        let root = dir.path().join("state");
+        let goals = root.join("goals");
+        let check = |paths: &[&Path]| match check_dirs(&root, paths) {
+            Ok(there) => there.to_string(),
+            Err(r) => r.message,
+        };
+        assert_eq!(check(&[&goals]), "false");
+        assert!(!root.exists(), "a check made the root");
+        mkdir_mode(&root, 0o700);
+        assert_eq!(check(&[&goals]), "false");
+        assert!(!goals.exists(), "a check made the folder");
+        mkdir_mode(&goals, 0o700);
+        assert_eq!(check(&[&goals]), "true");
+        set_mode(&goals, 0o770);
+        assert_eq!(check(&[&goals]), "the state folder mode is 770, not 700");
+        set_mode(&goals, 0o700);
+        set_mode(&root, 0o707);
+        assert_eq!(check(&[&goals]), "the state folder mode is 707, not 700");
+        set_mode(&root, 0o700);
+        std::fs::remove_dir(&goals).unwrap();
+        symlink(dir.path(), &goals).unwrap();
+        assert_eq!(check(&[&goals]), LINK);
+        std::fs::remove_file(&goals).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, "").unwrap();
+        assert_eq!(check(&[&goals]), "the state folder path is a file");
+        // Above the root, a file is refused too: never read as "not there".
+        let below = root.join("deeper");
+        assert_eq!(
+            message(check_dirs(&below, &[&below.join("goals")]).map(|_| ())),
+            "the state folder path is a file"
+        );
+    }
+
+    // A check never calls mkdir, whatever it finds missing.
+    #[test]
+    fn a_check_never_calls_mkdir() {
+        struct NoMkdir;
+        impl Steps for NoMkdir {
+            fn mkdir(&self, path: &Path) -> io::Result<()> {
+                panic!("a check made {path:?}")
+            }
+        }
+        let dir = TempDir::new();
+        let root = dir.path().join("state");
+        assert!(!check_dirs_with(&NoMkdir, &root, &[&root.join("goals")]).unwrap());
     }
 
     #[test]
