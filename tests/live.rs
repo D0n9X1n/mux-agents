@@ -26,6 +26,502 @@ mod native;
 #[cfg(unix)]
 use support::{Dir, Mux, Server};
 
+// Spec B decision 3 (as the PM updated it): the pane guard. The board launches one command string; tmux 3.8, tmux
+// 3.2a and rmux report it as `expected_report` of that string, and the guard (that whole report AND the pane's
+// `@swarm-nonce`) is 1 only on the pane the board launched: not before the token is set, not on a foreign job whose
+// argument holds the whole ` mark <nonce> ` sequence and the same token, not after the pane was respawned with another
+// program. The binary path has a space: `mark` gets exactly its three arguments.
+#[cfg(unix)]
+#[test]
+fn the_pane_guard_matches_only_the_pane_the_board_launched() {
+    use mux_agent::session::quote;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let tools = dir.join("my tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let agent = tools.join("agent");
+        let args = dir.join("args");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > '{}'\nexec sleep 60\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+        let launched = quote::command(
+            &[
+                agent.to_str().unwrap(),
+                "mark",
+                &nonce,
+                spec.to_str().unwrap(),
+            ],
+            false,
+        )
+        .unwrap();
+        let guard = quote::guard(&launched, &nonce).unwrap();
+        server.call(&["new-window", "-d", "-n", "ours", &launched]);
+        let target = "ours";
+        let report = server.wait("the start command", || {
+            Some(server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{pane_start_command}",
+            ]))
+            .filter(|r| !r.trim().is_empty())
+        });
+        assert_eq!(
+            report.trim_end_matches('\n'),
+            quote::expected_report(&launched),
+            "{mux:?} reports the launch string another way"
+        );
+        let check = |t: &str| {
+            server
+                .call(&["display-message", "-p", "-t", t, &guard])
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            check(target),
+            "0",
+            "{mux:?}: matched before the token was set"
+        );
+        server.call(&["set-option", "-p", "-t", target, "@swarm-nonce", &nonce]);
+        assert_eq!(
+            check(target),
+            "1",
+            "{mux:?}: the board's own pane did not match"
+        );
+        // mark got exactly three arguments, the path with its space whole.
+        let got = server.wait("mark's arguments", || std::fs::read_to_string(&args).ok());
+        assert_eq!(
+            got.lines().collect::<Vec<_>>(),
+            ["3", "mark", nonce.as_str(), spec.to_str().unwrap()],
+            "{mux:?}"
+        );
+        // A foreign job whose one argument holds the whole ` mark <nonce> ` sequence, given the same token.
+        let foreign = format!(
+            "/bin/sh -c \"sleep 60\" \"/tmp/x mark {nonce} {}\"",
+            spec.display()
+        );
+        server.call(&["new-window", "-d", "-n", "foreign", &foreign]);
+        server.wait("the foreign job", || {
+            Some(server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                "foreign",
+                "#{pane_start_command}",
+            ]))
+            .filter(|r| !r.trim().is_empty())
+        });
+        server.call(&["set-option", "-p", "-t", "foreign", "@swarm-nonce", &nonce]);
+        assert_eq!(check("foreign"), "0", "{mux:?}: a foreign job matched");
+        // Respawned with another program: the token stays, the report changes, so no match.
+        server.call(&["respawn-pane", "-k", "-t", target, "/bin/sh -c 'sleep 60'"]);
+        assert_eq!(
+            check(target),
+            "0",
+            "{mux:?}: a respawned pane still matched"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// Spec B decision 3: the guarded refresh and kill act on the board's own pane only. A foreign job with the same token
+// and the whole ` mark <nonce> ` sequence in its argument, and a pane the user respawned with another program, are
+// neither refreshed nor killed; the board's pane is refreshed (its new start command is the next launch) and killed.
+#[cfg(unix)]
+#[test]
+fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        let spec = |n: &str| dir.join("state").join("specs").join(format!("{n}.json"));
+        // The pane's program, as `mark` would be: takes the token and a spec path, and stays. Its folder's name holds
+        // a comma, which the guard escapes as the format reads it.
+        let tools = dir.join("tools,local");
+        std::fs::create_dir_all(&tools).unwrap();
+        let agent = tools.join("agent");
+        std::fs::write(&agent, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let agent = agent.to_str().unwrap().to_string();
+        let launched = panes::Launch::new(
+            &[&agent, "mark", &nonce, spec("a").to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+        let next = panes::Launch::new(
+            &[&agent, "mark", &nonce, spec("b").to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+        let new_pane = |name: &str, command: &str| -> String {
+            server
+                .call(&[
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "-n",
+                    name,
+                    command,
+                ])
+                .trim()
+                .to_string()
+        };
+        let start_of = |pane: &str| {
+            server
+                .call(&["display-message", "-p", "-t", pane, "#{pane_start_command}"])
+                .trim_end_matches('\n')
+                .to_string()
+        };
+        // Listed: `display-message -t` a pane that is gone falls back to the current one and succeeds.
+        let alive = |pane: &str| {
+            server
+                .call(&["list-panes", "-a", "-F", "#{pane_id}"])
+                .lines()
+                .any(|l| l == pane)
+        };
+        let ours = new_pane("ours", launched.line());
+        let foreign = new_pane(
+            "foreign",
+            &format!(
+                "/bin/sh -c \"sleep 60\" \"/tmp/x mark {nonce} {}\"",
+                spec("a").display()
+            ),
+        );
+        let theirs = new_pane("theirs", launched.line());
+        for pane in [&ours, &foreign, &theirs] {
+            server.call(&["set-option", "-p", "-t", pane, "@swarm-nonce", &nonce]);
+        }
+        // The user respawned `theirs` with a program of their own: the token stays.
+        server.call(&["respawn-pane", "-k", "-t", &theirs, "/bin/sh -c 'sleep 60'"]);
+        let refresh = |pane: &str| {
+            let args = panes::refresh(pane, &launched, &nonce, &next, false).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        let kill = |pane: &str| {
+            let args = panes::kill(pane, &launched, &nonce, false).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        let (foreign_before, theirs_before) = (start_of(&foreign), start_of(&theirs));
+        for pane in [&foreign, &theirs] {
+            refresh(pane);
+            kill(pane);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            alive(&foreign) && alive(&theirs),
+            "{mux:?}: another pane was killed"
+        );
+        assert_eq!(
+            start_of(&foreign),
+            foreign_before,
+            "{mux:?}: a foreign pane was refreshed"
+        );
+        assert_eq!(
+            start_of(&theirs),
+            theirs_before,
+            "{mux:?}: the user's pane was refreshed"
+        );
+        // The board's own pane: refreshed to the next launch, which the old guard no longer matches.
+        refresh(&ours);
+        server.wait("the refresh", || {
+            (start_of(&ours) == quote::expected_report(next.line())).then_some(())
+        });
+        kill(&ours);
+        assert!(
+            alive(&ours),
+            "{mux:?}: the old guard still matched after the refresh"
+        );
+        let args = panes::kill(&ours, &next, &nonce, false).unwrap();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        server.call(&args);
+        server.wait("the kill", || (!alive(&ours)).then_some(()));
+        assert!(alive(&foreign) && alive(&theirs), "{mux:?}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// Spec B decision 3: the single retry respawns only a pane that shows the board's own launch and token and has no
+// process. A dead pane of the board's is respawned; a second marked job that took the pane during the delay (the same
+// launch and token, running) is left running; so is a dead pane showing another launch.
+#[cfg(unix)]
+#[test]
+fn the_retry_respawns_only_the_boards_own_dead_pane() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        // The board's program: exits at once the first time (a failed start), then stays.
+        let agent = dir.join("bin").join("agent");
+        let once = dir.join("once");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{o}' ]; then : > '{o}'; exit 3; fi\nexec sleep 60\n",
+                o = once.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let launched =
+            panes::Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        let other = panes::Launch::new(&["/bin/sh", "-c", "exit 4"], false).unwrap();
+        server.call(&["set-option", "-g", "remain-on-exit", "on"]);
+        let new_pane = |command: &str| -> String {
+            let pane = server
+                .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", command])
+                .trim()
+                .to_string();
+            server.call(&["set-option", "-p", "-t", &pane, "@swarm-nonce", &nonce]);
+            pane
+        };
+        let dead = |pane: &str| {
+            server
+                .call(&["display-message", "-p", "-t", pane, "#{pane_dead}"])
+                .trim()
+                == "1"
+        };
+        let retry = |pane: &str, launch: &panes::Launch| {
+            let args = panes::retry(pane, launch, &nonce, false).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        // The board's pane, dead after a failed start: the retry brings it back.
+        let ours = new_pane(launched.line());
+        server.wait("the failed start", || dead(&ours).then_some(()));
+        // The retry runs when `Retry` says it is due: not before RETRY_MS after the launch, and once.
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
+        let mut when = panes::Retry::default();
+        when.refreshed(0);
+        assert!(
+            !when.due(ms().min(panes::RETRY_MS - 1)),
+            "{mux:?}: due before its delay"
+        );
+        while !when.due(ms()) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ms() >= panes::RETRY_MS);
+        retry(&ours, &launched);
+        assert!(!when.due(ms() + panes::RETRY_MS), "{mux:?}: due twice");
+        server.wait("the retried start", || (!dead(&ours)).then_some(()));
+        let pid = server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]);
+        // Running now (as a second marked job that took the pane would be): another retry leaves it as it is.
+        retry(&ours, &launched);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!dead(&ours), "{mux:?}");
+        assert_eq!(
+            server.call(&["display-message", "-p", "-t", &ours, "#{pane_pid}"]),
+            pid,
+            "{mux:?}: a running pane was respawned"
+        );
+        // Dead, but showing another launch: left dead.
+        let theirs = new_pane(other.line());
+        server.wait("the other pane's end", || dead(&theirs).then_some(()));
+        retry(&theirs, &launched);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            dead(&theirs),
+            "{mux:?}: a pane of another launch was respawned"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// The retry and a replacement installed during its delay: the board refreshes its pane, the start fails (the pane is
+// dead), and before the retry is due a second marked job (the same launch and token) takes the pane. The first due
+// retry then runs, and the replacement's process survives it.
+#[cfg(unix)]
+#[test]
+fn the_retry_leaves_a_replacement_installed_during_its_delay() {
+    use mux_agent::session::panes;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = mux_agent::session::quote::nonce().unwrap();
+        // The board's next program: exits at once the first time (a failed start), then stays.
+        let agent = dir.join("bin").join("agent");
+        let once = dir.join("once");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{o}' ]; then : > '{o}'; exit 3; fi\nexec sleep 60\n",
+                o = once.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let before = panes::Launch::new(&["/bin/sh", "-c", "exec sleep 60"], false).unwrap();
+        let launched =
+            panes::Launch::new(&[agent.to_str().unwrap(), "mark", &nonce], false).unwrap();
+        server.call(&["set-option", "-g", "remain-on-exit", "on"]);
+        let pane = server
+            .call(&["new-window", "-d", "-P", "-F", "#{pane_id}", before.line()])
+            .trim()
+            .to_string();
+        server.call(&["set-option", "-p", "-t", &pane, "@swarm-nonce", &nonce]);
+        let dead = || {
+            server
+                .call(&["display-message", "-p", "-t", &pane, "#{pane_dead}"])
+                .trim()
+                == "1"
+        };
+        let pid = || server.call(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
+        let run = |args: Vec<String>| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        };
+        // The refresh: its start fails.
+        let started = std::time::Instant::now();
+        let ms = || started.elapsed().as_millis() as u64;
+        let mut when = panes::Retry::default();
+        when.refreshed(0);
+        run(panes::refresh(&pane, &before, &nonce, &launched, false).unwrap());
+        server.wait("the failed start", || dead().then_some(()));
+        // During the delay: a second marked job takes the pane, and runs.
+        server.call(&["respawn-pane", "-k", "-t", &pane, launched.line()]);
+        server.wait("the replacement", || (!dead()).then_some(()));
+        let replacement = pid();
+        assert!(
+            ms() < panes::RETRY_MS,
+            "{mux:?}: the replacement came after the delay ({} ms); the case was not exercised",
+            ms()
+        );
+        while !when.due(ms()) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        run(panes::retry(&pane, &launched, &nonce, false).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!dead(), "{mux:?}: the replacement died");
+        assert_eq!(
+            pid(),
+            replacement,
+            "{mux:?}: the retry respawned the replacement"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
+// An inherited token binds nothing by itself: a window-level `@swarm-nonce` equal to the token shows through
+// `#{@swarm-nonce}` in each of its panes, but the guard also requires the pane's whole reported start command, which
+// holds the token. A pane respawned with another program under that window token is refused: neither refreshed nor
+// killed.
+#[cfg(unix)]
+#[test]
+fn the_pane_guard_refuses_a_respawned_pane_under_a_window_token() {
+    use mux_agent::session::{panes, quote};
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        let nonce = quote::nonce().unwrap();
+        let spec = quote::spec_path(&dir.join("state"), &nonce).unwrap();
+        let launched = panes::Launch::new(
+            &[
+                "/bin/sh",
+                "-c",
+                "exec sleep 60",
+                "mark",
+                &nonce,
+                spec.to_str().unwrap(),
+            ],
+            false,
+        )
+        .unwrap();
+        let next = panes::Launch::new(&["/bin/sh", "-c", "exec sleep 61"], false).unwrap();
+        let pane = server
+            .call(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                launched.line(),
+            ])
+            .trim()
+            .to_string();
+        // The token on the window only, never on the pane.
+        server.call(&["set-option", "-w", "-t", &pane, "@swarm-nonce", &nonce]);
+        let shown = server.call(&["display-message", "-p", "-t", &pane, "#{@swarm-nonce}"]);
+        assert_eq!(
+            shown.trim(),
+            nonce,
+            "{mux:?}: the window token does not show in the pane"
+        );
+        server.call(&["respawn-pane", "-k", "-t", &pane, "/bin/sh -c 'sleep 60'"]);
+        let guard = quote::guard(launched.line(), &nonce).unwrap();
+        let check = server.call(&["display-message", "-p", "-t", &pane, &guard]);
+        assert_eq!(
+            check.trim(),
+            "0",
+            "{mux:?}: a respawned pane matched by the window token"
+        );
+        let start = || {
+            server.call(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane,
+                "#{pane_start_command}",
+            ])
+        };
+        let before = start();
+        for args in [
+            panes::refresh(&pane, &launched, &nonce, &next, false).unwrap(),
+            panes::kill(&pane, &launched, &nonce, false).unwrap(),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            server.call(&args);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let alive = server
+            .call(&["list-panes", "-a", "-F", "#{pane_id}"])
+            .lines()
+            .any(|l| l == pane);
+        assert!(alive, "{mux:?}: the respawned pane was killed");
+        assert_eq!(start(), before, "{mux:?}: the respawned pane was refreshed");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
