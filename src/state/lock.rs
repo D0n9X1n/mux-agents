@@ -72,12 +72,32 @@ pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
-/// The variable naming the lock root of a test build (the crate's own tests and the `test-panic` feature).
+/// The variable naming the lock root of a test build: the crate's own tests and the test-only `test-panic` and `live`
+/// features. A release build never reads it.
 pub const TEST_LOCKS: &str = "MUX_AGENTS_TEST_LOCKS";
 
-/// The lock root a run takes its locks under.
+/// The lock root a run takes its locks under: the per-user root of `admission_root`, which never follows HOME or
+/// MUX_AGENTS_STATE (an agent's pane runs with MUX_AGENTS_STATE set and its person's shell often without, and both must
+/// share each lock). A test build takes the absolute MUX_AGENTS_TEST_LOCKS instead and refuses 1 `state` without it, so
+/// no test run reaches the account's real lock folder.
+#[cfg(any(test, feature = "test-panic", feature = "live"))]
 pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {
-    let _ = ctx;
+    match ctx
+        .env
+        .get(TEST_LOCKS)
+        .filter(|r| Path::new(r).is_absolute())
+    {
+        Some(root) => Ok(PathBuf::from(root)),
+        None => refuse(
+            1,
+            "state",
+            "a test build takes its locks only under an absolute MUX_AGENTS_TEST_LOCKS",
+        ),
+    }
+}
+
+#[cfg(not(any(test, feature = "test-panic", feature = "live")))]
+pub fn root_of(_: &Ctx) -> Res<PathBuf> {
     admission_root()
 }
 
@@ -142,7 +162,7 @@ fn passwd_home() -> Res<PathBuf> {
 /// lock before the mailbox lock.
 #[cfg(unix)]
 pub fn with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    with_lock_under(ctx, &passwd_home()?, key, f)
+    with_lock_in(ctx, &root_of(ctx)?, key, LOCK_WAIT, f)
 }
 
 /// The real lock for tests that contend on it from real threads: a lock file under `root` (Unix), or a named mutex
@@ -178,7 +198,7 @@ pub(crate) fn try_with_lock_at<T>(
 }
 
 /// `with_lock` for a given passwd home, so tests never touch the real one.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn with_lock_under<T>(
     ctx: &Ctx,
     home: &Path,
@@ -249,7 +269,7 @@ fn hold_lock<T>(
 /// The admission lock of `up`: `<lock root>/<32 hex of sha256(key)>.lock`, a file lock on every OS, waited for
 /// up to LOCK_WAIT then refused 2 `lock`, released on every exit, unwinding included. The root never comes from the env.
 pub fn admission<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    admission_in(ctx, &admission_root()?, key, LOCK_WAIT, f)
+    admission_in(ctx, &root_of(ctx)?, key, LOCK_WAIT, f)
 }
 
 pub(crate) fn admission_in<T>(
@@ -277,11 +297,19 @@ pub(crate) fn admission_in<T>(
 
 /// Unix: the per-user lock root of `lock_root` (passwd home). Windows: `<FOLDERID_LocalAppData>\mux-agents\locks`.
 #[cfg(unix)]
+#[cfg_attr(
+    any(test, feature = "test-panic", feature = "live"),
+    allow(dead_code, reason = "a test build locks under MUX_AGENTS_TEST_LOCKS")
+)]
 pub(crate) fn admission_root() -> Res<PathBuf> {
     lock_root(&Real, &passwd_home()?)
 }
 
 #[cfg(windows)]
+#[cfg_attr(
+    any(test, feature = "test-panic", feature = "live"),
+    allow(dead_code, reason = "a test build locks under MUX_AGENTS_TEST_LOCKS")
+)]
 pub(crate) fn admission_root() -> Res<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -351,7 +379,7 @@ const BACK_OFF: Duration = Duration::from_millis(10);
 /// it, so the caller can defer its work. A refusal of `f`'s own is passed on.
 #[cfg(unix)]
 pub fn try_with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    try_with_lock_in(ctx, &lock_root(&Real, &passwd_home()?)?, key, f)
+    try_with_lock_in(ctx, &root_of(ctx)?, key, f)
 }
 
 /// `try_with_lock` under an explicit lock root, so tests never touch the real one.
@@ -1240,7 +1268,6 @@ mod tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    #[cfg(feature = "test-panic")]
     use crate::ctx::Env;
     use crate::testing::{Fakes, TempDir};
     use std::path::PathBuf;
@@ -1279,7 +1306,10 @@ mod admission_tests {
     fn admission_is_per_user_whatever_the_profile_variables() {
         let key = |d: &Path| format!("up|{}", d.display());
         if let Some(dir) = std::env::var_os("MUX_AGENTS_ADMISSION_CHILD").map(PathBuf::from) {
-            return admission(&Fakes::default().ctx(), &key(&dir), || {
+            // A test build locks only under MUX_AGENTS_TEST_LOCKS: the child's profile variables name a decoy.
+            let mut ctx = Fakes::default().ctx();
+            ctx.env = Env::from_pairs([(TEST_LOCKS, dir.join("locks").to_str().unwrap())]);
+            return admission(&ctx, &key(&dir), || {
                 std::fs::write(dir.join("ready"), "")?;
                 while !dir.join("done").exists() {
                     std::thread::sleep(Duration::from_millis(20));
@@ -1307,7 +1337,7 @@ mod admission_tests {
         }
         let e = admission_in(
             &Fakes::default().ctx(),
-            &admission_root().unwrap(),
+            &d.path().join("locks"),
             &key(d.path()),
             Duration::ZERO,
             || Ok(()),
