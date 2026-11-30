@@ -114,10 +114,6 @@ impl Parts {
 /// The `server.status` reply to request `id` in `line`: refused unless it is that request's result, with a pid and a
 /// holders list whose every entry has a pid.
 pub fn parse_status(line: &[u8], id: u64) -> Result<Status, String> {
-    let _ = (line, id);
-    if true {
-        return Ok(Status { pid: 0, holders: Vec::new() });
-    }
     let result = mux_agent::goals::rpc::response(line, id).map_err(|e| format!("{e:?}"))?;
     let pid = |v: &serde_json::Value| v.as_u64().and_then(|p| u32::try_from(p).ok());
     let core = pid(&result["pid"]).ok_or("a status without a pid")?;
@@ -157,10 +153,6 @@ impl Inner {
         }
         if let Some(why) = &self.broken {
             return Verdict::Kept(vec![why.clone()]);
-        }
-        if std::fs::remove_dir_all(&self.path).is_ok() {
-            self.gone = true;
-            return Verdict::Gone;
         }
         let mut why = Vec::new();
         for child in &self.children {
@@ -300,9 +292,6 @@ impl Handle {
     /// replies are read again with every handle open, and a signal goes only while its handle shows no exit; then each
     /// exit is waited on. Anything else signals nothing and is an error.
     pub fn crash(&self, pids: &[u32]) -> Result<(), String> {
-        if !pids.is_empty() {
-            return Ok(());
-        }
         let inner = lock(&self.0);
         let named = inner.named()?;
         if let Some(p) = pids.iter().find(|p| !named.contains(p)) {
@@ -324,6 +313,10 @@ impl Handle {
             return Err(format!("pid {p} is no longer named by this fixture's core"));
         }
         for (p, w) in &watches {
+            // A zero-timeout look right before the signal: a queued exit means the pid may name another process now.
+            if w.exited(Duration::ZERO) {
+                return Err(format!("pid {p}: its exit was queued before the signal; nothing sent"));
+            }
             w.signal().map_err(|e| format!("pid {p}: {e}"))?;
             if !w.exited(GONE) {
                 return Err(format!("pid {p} did not exit within {GONE:?} of its signal"));
@@ -486,9 +479,6 @@ impl Holders for TableHolders {
 
 impl TableHolders {
     fn read(&self, spellings: &Spellings) -> Result<(), String> {
-        if !spellings.roots.is_empty() {
-            return Ok(());
-        }
         let rows = (self.table)().map_err(|e| format!("the process table could not be read: {e}"))?;
         let roots: Vec<String> = spellings
             .roots
@@ -747,7 +737,7 @@ mod os {
             if !self.kill {
                 return Err("its handle was opened without the right to signal".into());
             }
-            if false && self.exited(Duration::ZERO) {
+            if self.exited(Duration::ZERO) {
                 return Err("its exit was seen before the signal; nothing sent".into());
             }
             // SAFETY: a live pidfd; a null siginfo asks for a plain SIGKILL.
@@ -847,7 +837,7 @@ mod os {
             if !self.kill {
                 return Err("its handle was opened without the right to signal".into());
             }
-            if false && self.exited(Duration::ZERO) {
+            if self.exited(Duration::ZERO) {
                 return Err("its exit was queued before the signal; nothing sent".into());
             }
             // SAFETY: a plain signal to the pid whose exit is registered and not yet queued.
@@ -896,7 +886,7 @@ mod os {
             if !self.kill {
                 return Err("its handle was opened without the right to signal".into());
             }
-            if false && self.exited(Duration::ZERO) {
+            if self.exited(Duration::ZERO) {
                 return Err("its exit was seen before the signal; nothing sent".into());
             }
             // SAFETY: a live process handle with PROCESS_TERMINATE.
