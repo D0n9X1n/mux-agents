@@ -1,5 +1,5 @@
 //! The multiplexer side of `open` (spec B decision 1, the plan's R1): the session `=<name>` made in one command
-//! sequence with its core and its mark, and every `HC_*` scrubbed from the server's global environment and the
+//! sequence with its core, its mark and its first pane's token, and every `HC_*` scrubbed from the server's global environment and the
 //! session's after it (a server takes the environment of the client that started it). Argument lists only;
 //! the caller runs them.
 
@@ -7,24 +7,52 @@ use std::ffi::OsString;
 
 use crate::session::panes::Launch;
 
-/// `new-session` of `name` for the session's core, marked `@swarm-session <core>` (the session's own option, its
-/// value the registered core), kept when unattached; one command sequence, so no client sees the session unmarked.
-/// Its first program is a `Launch` (in practice `mux-agent mark`, which gives the program its environment from the
-/// spec, so nothing the server inherited reaches it before the scrub).
-///
-/// `remain-on-exit off` is a window option, so it covers only the session's first window (`-w -t =<name>:`, its
-/// current and only window here). Every window the board makes must set `remain-on-exit off` too; slice 4, which
-/// makes them, pins that with its own test.
-pub fn create(name: &str, core: &str, first: &Launch) -> Vec<OsString> {
+/// How long the first pane's standby waits for the guarded swap to the board before it ends by itself.
+pub const STANDBY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `mux-agent standby`, exactly: the session's inert first program (never a shell), until the swap replaces it.
+pub fn is_standby(args: &[String]) -> bool {
+    matches!(args, [verb] if verb == "standby")
+}
+
+/// The standby's process: it waits `STANDBY` on `clock` and exits 0. None for any other arguments.
+pub fn standby_main(args: &[String], clock: &dyn crate::ctx::Clock) -> Option<u8> {
+    if !is_standby(args) {
+        return None;
+    }
+    clock.sleep(STANDBY);
+    Some(0)
+}
+
+/// `new-session` of `name` for its core, its first pane the inert `standby` launch, in one sequence with the mark
+/// (`@swarm-session <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token
+/// (`@swarm-nonce`); `-P -F '#{pane_id}'` prints the first pane's id alone. None when the name, the core or the token
+/// is not one.
+pub fn create_first(
+    name: &str,
+    core: &str,
+    standby: &Launch,
+    nonce: &str,
+) -> Option<Vec<OsString>> {
+    if crate::session::check_name(name).is_err()
+        || !crate::session::is_core_name(core)
+        || !crate::session::quote::is_nonce(nonce)
+    {
+        return None;
+    }
     let target = format!("={name}:");
-    [
+    let env = format!("HC_SESSION={core}");
+    let args = [
         "new-session",
         "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
         "-s",
         name,
         "-e",
-        &format!("HC_SESSION={core}"),
-        first.line(),
+        &env,
+        standby.line(),
         ";",
         "set-option",
         "-t",
@@ -44,10 +72,69 @@ pub fn create(name: &str, core: &str, first: &Launch) -> Vec<OsString> {
         &target,
         "remain-on-exit",
         "off",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect()
+        ";",
+        "set-option",
+        "-p",
+        "-t",
+        &target,
+        "@swarm-nonce",
+        nonce,
+    ];
+    Some(args.iter().map(OsString::from).collect())
+}
+
+/// The first pane's id from `create_first`'s output: one line holding `%` and digits, or None.
+pub fn pane_of(out: &[u8], windows: bool) -> Option<String> {
+    let body = line(out, windows)?;
+    let pane = std::str::from_utf8(body).ok()?;
+    crate::session::panes::pane_id(pane).then(|| pane.to_string())
+}
+
+/// The swap of the first pane to the board: the guarded refresh, which respawns `pane` with `board` only while its
+/// whole start command is the standby's report and its token is `nonce`. A person who typed into the pane or replaced
+/// it in the meantime is never overwritten.
+pub fn swap(
+    pane: &str,
+    standby: &Launch,
+    nonce: &str,
+    board: &Launch,
+) -> Result<Vec<String>, crate::session::panes::Refused> {
+    crate::session::panes::refresh(pane, standby, nonce, board)
+}
+
+/// The check after the swap: the guard of the board's own launch on `pane`, evaluated inside the server.
+pub fn took(pane: &str, board: &Launch, nonce: &str) -> Option<Vec<OsString>> {
+    if !crate::session::panes::pane_id(pane) {
+        return None;
+    }
+    let guard = crate::session::quote::guard(board.line(), nonce)?;
+    Some(
+        ["display-message", "-p", "-t", pane, &guard]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+    )
+}
+
+/// Whether `took`'s output says the swap took: exactly `1` on its one line.
+pub fn swap_took(out: &[u8], windows: bool) -> bool {
+    line(out, windows) == Some(b"1")
+}
+
+/// `attach-session` of exactly `name` (a client outside the server).
+pub fn attach(name: &str) -> Vec<OsString> {
+    ["attach-session", "-t", &format!("={name}")]
+        .iter()
+        .map(OsString::from)
+        .collect()
+}
+
+/// `switch-client` to exactly `name` (a client already on the server).
+pub fn switch(name: &str) -> Vec<OsString> {
+    ["switch-client", "-t", &format!("={name}")]
+        .iter()
+        .map(OsString::from)
+        .collect()
 }
 
 /// The probe of one session, compared inside the server: two bytes, whether a session is named exactly `name`
@@ -364,69 +451,146 @@ mod tests {
         v.iter().map(|a| a.to_str().unwrap()).collect()
     }
 
-    fn first() -> Launch {
-        Launch::new(
-            &["/x/mux-agent", "mark", "swn-1", "/s/specs/swn-1.json"],
-            false,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn the_session_is_made_and_marked_in_one_sequence() {
-        let c = create("eng", "sw-0123abcd", &first());
-        let c = strs(&c);
-        assert_eq!(c.iter().filter(|a| **a == ";").count(), 3);
-        assert_eq!(
-            &c[..8],
-            [
-                "new-session",
-                "-d",
-                "-s",
-                "eng",
-                "-e",
-                "HC_SESSION=sw-0123abcd",
-                first().line(),
-                ";"
-            ]
-        );
-        assert!(
-            c.windows(4)
-                .any(|w| w == ["set-option", "-t", "=eng:", "@swarm-session"])
-        );
-    }
-
-    // `remain-on-exit` is a window option: set as one (`-w`) on the session's first window, the current one of
-    // `=<name>:` while the session has only it. tmux 3.8, tmux 3.2a and rmux take this form (measured).
-    #[test]
-    fn panes_end_unkept_in_the_sessions_first_window() {
-        let c = create("eng", "sw-0123abcd", &first());
-        let c = strs(&c);
-        assert!(
-            c.windows(6)
-                .any(|w| w == ["set-option", "-w", "-t", "=eng:", "remain-on-exit", "off"]),
-            "{c:?}"
-        );
-        // The session options stay session options.
-        assert!(
-            c.windows(4)
-                .any(|w| w == ["set-option", "-t", "=eng:", "destroy-unattached"])
-        );
-    }
-
     #[test]
     fn the_mark_is_read_from_the_session_alone() {
         assert_eq!(
             strs(&mark("eng")),
             ["show-options", "-q", "-v", "-t", "=eng:", "@swarm-session"]
         );
-        let c = create("eng", "sw-0123abcd", &first());
+        let c = create_first("eng", "sw-0123abcd", &inert(), NONCE).unwrap();
         assert!(
             strs(&c)
                 .windows(5)
                 .any(|w| w == ["set-option", "-t", "=eng:", "@swarm-session", "sw-0123abcd"]),
             "the mark is the core: {c:?}"
         );
+    }
+
+    const NONCE: &str = "swn-0123456789abcdef0123456789abcdef";
+
+    fn inert() -> Launch {
+        Launch::new(&["/x/mux-agent", "standby"], false).unwrap()
+    }
+
+    // The first pane runs mux-agent's own bounded standby, never a shell: the session, its mark, its first window's
+    // `remain-on-exit off` and the pane's token are set in one sequence, which reports the pane id alone.
+    #[test]
+    fn the_first_pane_is_an_inert_standby_with_its_token_in_one_sequence() {
+        let c = create_first("eng", "sw-0123abcd", &inert(), NONCE).unwrap();
+        let c = strs(&c);
+        assert_eq!(
+            &c[..11],
+            [
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                "eng",
+                "-e",
+                "HC_SESSION=sw-0123abcd",
+                inert().line(),
+                ";"
+            ]
+        );
+        for want in [
+            &["set-option", "-t", "=eng:", "@swarm-session", "sw-0123abcd"][..],
+            &["set-option", "-t", "=eng:", "destroy-unattached", "off"],
+            &["set-option", "-w", "-t", "=eng:", "remain-on-exit", "off"],
+            &["set-option", "-p", "-t", "=eng:", "@swarm-nonce", NONCE],
+        ] {
+            assert!(
+                c.windows(want.len()).any(|w| w == want),
+                "{want:?} in {c:?}"
+            );
+        }
+        assert!(create_first("eng", "sw-0123abcd", &inert(), "swn-x").is_none());
+        assert!(create_first("Eng", "sw-0123abcd", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-1", &inert(), NONCE).is_none());
+    }
+
+    // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.
+    #[test]
+    fn the_first_pane_id_is_one_line_of_a_pane_id() {
+        assert_eq!(pane_of(b"%12\n", false).as_deref(), Some("%12"));
+        assert_eq!(pane_of(b"%12\r\n", true).as_deref(), Some("%12"));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"%\n",
+            b"%1x\n",
+            b"%1\n%2\n",
+            b"%1",
+            b"%12\r\n",
+        ] {
+            assert_eq!(pane_of(bad, false), None, "{bad:?}");
+        }
+    }
+
+    // The swap to the board is the guarded refresh (the inert launch and its token, or nothing runs), and it took only
+    // when the pane's guard for the board's own launch is then exactly `1`.
+    #[test]
+    fn the_swap_is_guarded_and_checked_inside_the_server() {
+        let board =
+            Launch::new(&["/x/mux-agent", "mark", NONCE, "/s/specs/a.json"], false).unwrap();
+        let swap = swap("%3", &inert(), NONCE, &board).unwrap();
+        assert_eq!(
+            swap,
+            crate::session::panes::refresh("%3", &inert(), NONCE, &board).unwrap()
+        );
+        let check = took("%3", &board, NONCE).unwrap();
+        assert_eq!(
+            strs(&check),
+            [
+                "display-message",
+                "-p",
+                "-t",
+                "%3",
+                crate::session::quote::guard(board.line(), NONCE)
+                    .unwrap()
+                    .as_str()
+            ]
+        );
+        assert!(swap_took(b"1\n", false));
+        for no in [&b"0\n"[..], b"", b"1", b"11\n", b"1\r\n"] {
+            assert!(!swap_took(no, false), "{no:?}");
+        }
+        assert!(swap_took(b"1\r\n", true));
+    }
+
+    #[test]
+    fn attach_and_switch_name_the_session_exactly() {
+        // A session target as `up`'s switch names one (`=<name>`, live-tested there): exact, never a prefix.
+        assert_eq!(strs(&attach("eng")), ["attach-session", "-t", "=eng"]);
+        assert_eq!(strs(&switch("eng")), ["switch-client", "-t", "=eng"]);
+    }
+
+    // The standby process waits its whole bound on the clock, once, then exits 0 by itself.
+    #[test]
+    fn the_standby_waits_its_bound_and_ends_by_itself() {
+        let fakes = crate::testing::Fakes::default();
+        let ctx = fakes.ctx();
+        assert_eq!(
+            standby_main(&["standby".into()], ctx.clock.as_ref()),
+            Some(0)
+        );
+        assert_eq!(fakes.slept(), [STANDBY.as_millis() as u64]);
+        assert_eq!(standby_main(&["board".into()], ctx.clock.as_ref()), None);
+        assert_eq!(
+            fakes.slept().len(),
+            1,
+            "a call that is not the standby slept"
+        );
+    }
+
+    // The standby: `standby` alone, never longer than its limit, and nothing else is it.
+    #[test]
+    fn the_standby_is_bounded() {
+        assert!(STANDBY < std::time::Duration::from_secs(30));
+        assert!(is_standby(&["standby".to_string()]));
+        assert!(!is_standby(&["standby".to_string(), "x".to_string()]));
+        assert!(!is_standby(&["board".to_string()]));
     }
 
     const CORE: &str = "sw-0123abcd";
