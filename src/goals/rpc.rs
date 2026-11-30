@@ -226,6 +226,187 @@ impl Conn {
     }
 }
 
+/// A connected named pipe (Windows): overlapped, so every read and write waits at most until its deadline and a
+/// timed-out operation is cancelled and collected before its buffer goes.
+#[cfg(windows)]
+pub struct Conn {
+    pipe: std::os::windows::io::OwnedHandle,
+    event: std::os::windows::io::OwnedHandle,
+    pending: Vec<u8>,
+}
+
+/// The milliseconds left before `deadline`, at least 1 while any remain; None once it has passed.
+#[cfg(windows)]
+fn left_ms(deadline: Instant) -> Option<u32> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    if left.is_zero() {
+        return None;
+    }
+    Some(left.as_millis().clamp(1, u32::MAX as u128 - 1) as u32)
+}
+
+/// Connects to the named pipe `name` (`\\.\pipe\<s>`) before `deadline`. A pipe that does not exist is `Down` at
+/// once; a pipe whose instances are all busy is waited for, at most until the deadline.
+#[cfg(windows)]
+pub fn connect(name: &std::path::Path, deadline: Instant) -> Result<Conn, Failed> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let wide: Vec<u16> = name.as_os_str().encode_wide().chain([0]).collect();
+    loop {
+        // SAFETY: a NUL-terminated name; no security attributes; no template.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE {
+            // SAFETY: a handle CreateFileW just returned, owned once.
+            let pipe = unsafe { OwnedHandle::from_raw_handle(h as _) };
+            // SAFETY: a manual-reset event, unnamed.
+            let e = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if e.is_null() {
+                return Err(Failed::Down);
+            }
+            // SAFETY: the event just created, owned once.
+            let event = unsafe { OwnedHandle::from_raw_handle(e as _) };
+            return Ok(Conn {
+                pipe,
+                event,
+                pending: Vec::new(),
+            });
+        }
+        // SAFETY: reads the calling thread's last error.
+        match unsafe { GetLastError() } {
+            ERROR_PIPE_BUSY => {
+                let ms = left_ms(deadline).ok_or(Failed::TimedOut)?;
+                // SAFETY: a NUL-terminated name. A false return is a timeout or a pipe gone: the loop decides.
+                unsafe { WaitNamedPipeW(wide.as_ptr(), ms) };
+                if left_ms(deadline).is_none() {
+                    return Err(Failed::TimedOut);
+                }
+            }
+            ERROR_FILE_NOT_FOUND => return Err(Failed::Down),
+            _ => return Err(Failed::Down),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Conn {
+    /// One overlapped read or write of `buf`, waited for at most until `deadline`; cancelled and collected on a
+    /// timeout. The count of bytes moved; 0 on a read is the pipe's end.
+    fn io(&mut self, buf: &mut [u8], write: bool, deadline: Instant) -> Result<usize, Failed> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+        let pipe = self.pipe.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let event = self.event.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: zeroed OVERLAPPED with our event; it and `buf` outlive the operation (it is collected below on
+        // every path before this returns).
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        unsafe { ResetEvent(event) };
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let ok = unsafe {
+            if write {
+                WriteFile(pipe, buf.as_ptr(), len, std::ptr::null_mut(), &mut ov)
+            } else {
+                ReadFile(pipe, buf.as_mut_ptr(), len, std::ptr::null_mut(), &mut ov)
+            }
+        };
+        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return Err(Failed::Down);
+        }
+        let ms = left_ms(deadline).unwrap_or(0);
+        // SAFETY: our event.
+        let waited = unsafe { WaitForSingleObject(event, ms) };
+        let mut n = 0u32;
+        if waited != WAIT_OBJECT_0 {
+            // SAFETY: cancel this operation, then wait for it to end, so `buf` is never written after we return.
+            unsafe {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &mut n, 1);
+            }
+            return Err(Failed::TimedOut);
+        }
+        // SAFETY: the completed operation's OVERLAPPED.
+        if unsafe { GetOverlappedResult(pipe, &ov, &mut n, 0) } == 0 {
+            return Err(Failed::Down);
+        }
+        Ok(n as usize)
+    }
+
+    /// Sends request `id` and reads its response before `deadline`.
+    pub fn call(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, Failed> {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(&line, deadline)?;
+        let reply = self.next_line(deadline)?;
+        response(&reply, id)
+    }
+
+    /// Writes one request line before `deadline`.
+    pub fn send(&mut self, line: &Value, deadline: Instant) -> Result<(), Failed> {
+        let mut bytes = serde_json::to_vec(line).map_err(|_| Failed::Bad("not JSON"))?;
+        bytes.push(b'\n');
+        let mut at = 0;
+        while at < bytes.len() {
+            let n = self.io(&mut bytes[at..], true, deadline)?;
+            if n == 0 {
+                return Err(Failed::Down);
+            }
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// The next line before `deadline`, at most `LINE_MAX` bytes.
+    pub fn next_line(&mut self, deadline: Instant) -> Result<Vec<u8>, Failed> {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+                let line = self.pending[..end].to_vec();
+                self.pending.drain(..=end);
+                return Ok(line);
+            }
+            if self.pending.len() > LINE_MAX {
+                return Err(Failed::Bad("a reply line too long"));
+            }
+            if left_ms(deadline).is_none() {
+                return Err(Failed::TimedOut);
+            }
+            match self.io(&mut buf, false, deadline)? {
+                0 => return Err(Failed::Down),
+                n => self.pending.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +594,92 @@ mod tests {
         drop(c);
         server.join().unwrap();
         cleanup(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_pipe_is_down_and_starts_nothing() {
+        let name =
+            std::path::PathBuf::from(format!(r"\\.\pipe\mxr-{}", crate::util::hex_id().unwrap()));
+        let begun = Instant::now();
+        assert_eq!(
+            connect(&name, begun + Duration::from_secs(2)).err(),
+            Some(Failed::Down)
+        );
+        assert!(begun.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_call_gets_its_answer_and_a_silent_one_times_out() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
+        use windows_sys::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        let name = format!(r"\\.\pipe\mxr-{}", crate::util::hex_id().unwrap());
+        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name; one instance, byte mode, local clients only.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                65536,
+                65536,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let server = server as usize;
+        let t = std::thread::spawn(move || {
+            let h = server as windows_sys::Win32::Foundation::HANDLE;
+            // SAFETY: the pipe created above, used only by this thread until it closes it.
+            unsafe {
+                ConnectNamedPipe(h, std::ptr::null_mut());
+                let mut buf = [0u8; 4096];
+                let mut n = 0u32;
+                ReadFile(
+                    h,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                );
+                let reply =
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"core\":{\"id\":\"c1\"}}}\n";
+                WriteFile(
+                    h,
+                    reply.as_ptr(),
+                    reply.len() as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                );
+                // Then silent: the next call times out.
+                std::thread::sleep(Duration::from_millis(1500));
+                CloseHandle(h);
+            }
+        });
+        let path = std::path::PathBuf::from(&name);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut c = connect(&path, deadline).unwrap();
+        let r = c.call(1, "hello", json!({}), deadline).unwrap();
+        assert_eq!(r["core"]["id"], "c1");
+        let begun = Instant::now();
+        assert_eq!(
+            c.call(2, "hello", json!({}), begun + Duration::from_millis(300))
+                .err(),
+            Some(Failed::TimedOut)
+        );
+        assert!(begun.elapsed() < Duration::from_millis(1200));
+        drop(c);
+        t.join().unwrap();
     }
 }
