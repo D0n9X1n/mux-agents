@@ -30,6 +30,8 @@ pub trait Host {
     fn nonce(&self) -> Res<String>;
     /// A Windows server: CRLF line ends, Windows names.
     fn windows(&self) -> bool;
+    /// The multiplexer binary's version gate: run once, after the core check and before any multiplexer call.
+    fn ready(&self) -> Res<()>;
 }
 
 /// How the caller gets to the session: attach (a client outside the server, given these arguments) or switched.
@@ -142,6 +144,8 @@ pub fn open_with(
             }
         };
         let core = session.core.clone().unwrap_or_default();
+        // The core is checked; only now is the multiplexer touched.
+        host.ready()?;
         let found = lookup(host, &name, &core)?;
         let same = session
             .mux_socket
@@ -291,6 +295,7 @@ fn create(ctx: &Ctx, host: &dyn Host, session: &Session, folder: &Path, exe: &st
 /// `open -List`: every registered workspace (never `default`) with its folder, core and state, read only: the lookup
 /// on `host`'s server and whether its folder is there. An answer that cannot be read shows the session as down.
 pub fn list_with(ctx: &Ctx, host: &dyn Host) -> Res<Vec<serde_json::Value>> {
+    host.ready()?;
     let mut rows = Vec::new();
     for s in registry::list(&ctx.state_root)? {
         let Some(core) = s.core.as_deref() else {
@@ -319,6 +324,7 @@ const START: std::time::Duration = std::time::Duration::from_secs(30);
 struct Real<'a> {
     ctx: &'a Ctx,
     bin: PathBuf,
+    kind: crate::mux::Kind,
     socket: String,
 }
 
@@ -407,6 +413,13 @@ impl Host for Real<'_> {
     fn windows(&self) -> bool {
         cfg!(windows)
     }
+
+    /// `<mux> -V` (which reaches no server), gated as every multiplexer use is.
+    fn ready(&self) -> Res<()> {
+        let version =
+            crate::spawn::captured(&self.bin, &["-V"], std::time::Duration::from_secs(5)).ok();
+        crate::mux::gate(self.kind, version.as_ref())
+    }
 }
 
 /// `folder` as a canonical absolute path (Windows: without the `\\?\` canonicalize adds), or refused when it is not
@@ -481,23 +494,27 @@ pub fn open(
     if list && (!request.positional.is_empty() || request.value("Cwd").is_some()) {
         return refuse(2, "usage", USAGE);
     }
+    // Only a person, proven from the process table alone (no multiplexer call before the core check), in a pane or not.
+    person(ctx)?;
+    // In a pane (any of its variables set), its own server, or a refusal: never the default server.
+    let set = |k: &str| ctx.env.get(k).is_some_and(|v| !v.is_empty());
+    let in_pane = set("TMUX") || set("RMUX") || set("TMUX_PANE");
     let pane = ctx.env.get("TMUX_PANE").is_some_and(crate::agents::pane_id);
     let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST).filter(|_| pane);
     let (bin, kind, socket, inside) = match endpoint {
+        None if in_pane => return refuse(1, "endpoint", UNREADABLE_PANE),
         Some(e) => {
-            crate::agents::up::person_as(ctx, "open a session")?;
             if let Some(given) = request.value("Socket")
                 && !same_socket(given, &e.socket)
             {
                 return refuse(2, "usage", "-Socket names another server than this pane's");
             }
             let image = ctx.os.row(e.server_pid).and_then(|r| r.path);
-            let rmux = ctx.env.get("RMUX").is_some_and(|v| !v.is_empty());
+            let rmux = set("RMUX");
             let (bin, kind) = crate::mux::binary(image.as_deref(), rmux, ctx.env.get("PATH"))?;
             (bin, kind, e.socket, true)
         }
         None => {
-            outside_person(ctx)?;
             let (bin, kind) = outside_binary(ctx)?;
             let socket = match request.value("Socket") {
                 Some(s) => s.to_string(),
@@ -506,12 +523,11 @@ pub fn open(
             (bin, kind, socket, false)
         }
     };
-    let version = crate::spawn::captured(&bin, &["-V"], std::time::Duration::from_secs(5)).ok();
-    crate::mux::gate(kind, version.as_ref())?;
     let socket = canonical_socket(&socket).or_else(|why| refuse(2, "usage", why))?;
     let host = Real {
         ctx,
         bin: bin.clone(),
+        kind,
         socket: socket.clone(),
     };
     let mut reply = Map::new();
@@ -651,10 +667,14 @@ pub fn default_socket(kind: crate::mux::Kind, env: &crate::ctx::Env, uid: u32) -
 /// How many processes the person walk reads at most before it refuses.
 pub const MAX_WALK: usize = 64;
 
-/// The caller outside any pane is a person only when no process from it up to the child of pid 1 (or 0) is an agent's
-/// client: refused 2 `tagged` when one is. Fail closed: the caller's own row, or any parent before that, unreadable
+/// Why `open` refuses in a pane whose server it cannot name.
+pub const UNREADABLE_PANE: &str =
+    "this pane's server endpoint (TMUX, RMUX or TMUX_PANE) cannot be read, so open names no server";
+
+/// The caller is a person only when no process from it up to the child of pid 1 (or 0) is an agent's client, read
+/// from the process table alone (in a pane or not): refused 2 `tagged` when one is. Fail closed: the caller's own row, or any parent before that, unreadable
 /// (or not older than its child, a reused pid), or a chain longer than `MAX_WALK`, refuses 1 `caller`.
-pub fn outside_person(ctx: &Ctx) -> Res<()> {
+pub fn person(ctx: &Ctx) -> Res<()> {
     let Some(mut row) = ctx.os.row(ctx.pid).filter(|r| r.start.is_some()) else {
         return refuse(1, "caller", "the caller's process cannot be read");
     };
@@ -696,6 +716,8 @@ mod tests {
         answers: RefCell<Vec<(String, i32, Vec<u8>)>>,
         /// Answers used once each, before `answers`.
         once: RefCell<Vec<(String, i32, Vec<u8>)>>,
+        /// What ran, in order: `core` (a start), `ready` (the gate), `mux` (a call).
+        order: RefCell<Vec<&'static str>>,
         started: RefCell<Vec<String>>,
         specs: RefCell<Vec<crate::session::mark::Spec>>,
         socket_up: std::cell::Cell<bool>,
@@ -733,6 +755,7 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             let line = line.join(" ");
+            self.order.borrow_mut().push("mux");
             self.calls.borrow_mut().push((line.clone(), start));
             let found = {
                 let mut once = self.once.borrow_mut();
@@ -760,6 +783,7 @@ mod tests {
             "/run/u/tmux-501/default".into()
         }
         fn start_core(&self, core: &str) -> Option<String> {
+            self.order.borrow_mut().push("core");
             self.started.borrow_mut().push(core.into());
             let id = if self.other_id.get() {
                 "someone-else".to_string()
@@ -782,6 +806,10 @@ mod tests {
         }
         fn windows(&self) -> bool {
             self.windows
+        }
+        fn ready(&self) -> Res<()> {
+            self.order.borrow_mut().push("ready");
+            Ok(())
         }
     }
 
@@ -897,6 +925,39 @@ mod tests {
             );
             assert!(crate::session::list(&w.ctx.state_root).unwrap().is_empty());
         }
+    }
+
+    // Item 5: the core is checked before the multiplexer is touched: the binary's version gate (`ready`) and every
+    // call come after the registered core answered with its id.
+    #[test]
+    fn the_core_is_checked_before_anything_reaches_the_multiplexer() {
+        let w = world();
+        let host = Fake::default();
+        made(&host);
+        open(&w, &host, None, "x/app", false).unwrap();
+        let again = Fake::default();
+        made(&again);
+        open(&w, &again, Some("app"), "x/app", false).unwrap();
+        for h in [&host, &again] {
+            let order = h.order.borrow();
+            let at = order
+                .iter()
+                .position(|o| *o == "ready")
+                .expect("the gate ran");
+            assert_eq!(
+                order.iter().filter(|o| **o == "ready").count(),
+                1,
+                "{order:?}"
+            );
+            assert!(
+                !order[..at].is_empty() && order[..at].iter().all(|o| *o == "core"),
+                "{order:?}"
+            );
+        }
+        // -List: the gate, then its reads.
+        let list = Fake::default();
+        list_with(&w.ctx, &list).unwrap();
+        assert_eq!(list.order.borrow().first(), Some(&"ready"));
     }
 
     // The pane was replaced before the swap: the guarded refresh did nothing, the check after it is not `1`, and open
@@ -1105,11 +1166,11 @@ mod tests {
         fakes.process(crate::testing::row(150, 1, 10));
         fakes.process(crate::testing::row(170, 150, 20));
         fakes.process(crate::testing::row(4242, 170, 30));
-        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Ok(()));
+        assert_eq!(person(&ctx).map_err(|r| r.check), Ok(()));
         fakes.client(150, crate::parse::Client::Claude);
-        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("tagged"));
+        assert_eq!(person(&ctx).map_err(|r| r.check), Err("tagged"));
         fakes.forget(4242);
-        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("caller"));
+        assert_eq!(person(&ctx).map_err(|r| r.check), Err("caller"));
     }
 
     // The socket passed outside a pane is canonical: its longest existing folder resolved, the rest kept. tmux reports a
@@ -1144,6 +1205,7 @@ mod tests {
         let host = Real {
             ctx: &ctx,
             bin: PathBuf::from("/x/tmux"),
+            kind: crate::mux::Kind::Tmux,
             socket: canonical_socket(d.path().join("lnk/s").to_str().unwrap()).unwrap(),
         };
         assert_eq!(host.socket(), real.join("s").to_string_lossy());
@@ -1200,10 +1262,10 @@ mod tests {
         fakes.process(crate::testing::row(150, 99, 10));
         fakes.process(crate::testing::row(170, 150, 20));
         fakes.process(crate::testing::row(4242, 170, 30));
-        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Err("caller"));
+        assert_eq!(person(&ctx).map_err(|r| r.check), Err("caller"));
         // With 99 readable and a child of pid 1: proven.
         fakes.process(crate::testing::row(99, 1, 5));
-        assert_eq!(outside_person(&ctx).map_err(|r| r.check), Ok(()));
+        assert_eq!(person(&ctx).map_err(|r| r.check), Ok(()));
         // A chain past the cap: refused.
         let deep = crate::testing::Fakes::default();
         let ctx = deep.ctx();
@@ -1214,7 +1276,7 @@ mod tests {
         }
         let mut c = ctx;
         c.pid = 2;
-        assert_eq!(outside_person(&c).map_err(|r| r.check), Err("caller"));
+        assert_eq!(person(&c).map_err(|r| r.check), Err("caller"));
     }
 
     // -List: every registered workspace with its folder and state, from the lookup alone; nothing is made or started.

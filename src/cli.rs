@@ -533,6 +533,12 @@ fn dispatch(def: &VerbDef, request: &Request, ctx: &Ctx) -> Res<Map<String, Valu
         crate::sandbox::assert_unsandboxed(ctx)?;
         return Ok(success(def, (def.handler)(ctx, request)?));
     }
+    // `open` proves its caller a person from the process table alone, and reaches hc only through its session's own
+    // environment: dispatched before any member resolution, which would run hc with the inherited environment.
+    if def.name == "open" {
+        crate::sandbox::assert_unsandboxed(ctx)?;
+        return Ok(success(def, (def.handler)(ctx, request)?));
+    }
     // `goal`: its form first (a wrong one is a usage refusal, before any caller proof), then the sandbox check; the
     // handler proves the caller is a person before it changes anything. Listing needs no team, so any terminal may.
     if def.name == "goal" {
@@ -1147,6 +1153,12 @@ mod tests {
                 assert!(w.fakes.mux_calls().is_empty());
                 continue;
             }
+            // `open` proves its caller a person from the process table alone and runs no hc (its own test).
+            if def.name == "open" {
+                assert!(!out.contains(r#""check":"herdr""#), "{out}");
+                assert!(w.fakes.hc_calls().is_empty() && w.fakes.mux_calls().is_empty());
+                continue;
+            }
             // Listing goals reads the core's record and needs no team: a herdr terminal may list (here it refuses
             // only because the test has no hc). Changing a goal proves the caller a person, which stands down here.
             if def.name == "goal" {
@@ -1245,6 +1257,55 @@ mod tests {
         let (code, out) = call(&w, &["open", "-Socket", "/elsewhere/s"]);
         assert_eq!(code, 2, "{out}");
         assert!(out.contains("another server"), "{out}");
+    }
+
+    // `open` is dispatched before any member resolution: in a herdr terminal outside a pane it never runs the hc CLI
+    // with the inherited environment (an inherited HC_SOCKET could name any core), and calls no multiplexer.
+    #[test]
+    fn open_runs_no_hc_and_no_member_resolution_in_a_herdr_terminal() {
+        let mut w = World::human("");
+        w.ctx.env = crate::ctx::Env::from_pairs([
+            ("HC_TERMINAL_ID", "t7"),
+            ("HC_SOCKET", "/elsewhere/h.sock"),
+        ]);
+        w.fakes.clear_log();
+        let (_, out) = call(&w, &["open", "-List"]);
+        assert!(!out.contains(r#""check":"herdr""#), "{out}");
+        assert!(w.fakes.hc_calls().is_empty(), "{:?}", w.fakes.hc_calls());
+        assert!(w.fakes.mux_calls().is_empty());
+    }
+
+    // Item 3: inside a pane whose endpoint cannot be read (a socket path `mux::endpoint` cannot hold, or a pane that is
+    // not a pane id), `open` refuses; it never takes the caller as outside and reaches the default server.
+    #[test]
+    fn open_in_a_pane_with_an_unreadable_endpoint_refuses() {
+        for pairs in [
+            [("TMUX", "/tmp/a,b/s,900,0"), ("TMUX_PANE", "%1")],
+            [("TMUX", "relative/s,900,0"), ("TMUX_PANE", "%1")],
+            [("TMUX", "/tmp/tmux-501/s,900,0"), ("TMUX_PANE", "x")],
+            [("RMUX", "/tmp/a,b/s,900,0"), ("TMUX_PANE", "%1")],
+        ] {
+            let mut w = World::human("");
+            w.ctx.env = crate::ctx::Env::from_pairs(pairs);
+            w.fakes.clear_log();
+            let (code, out) = call(&w, &["open", "-List"]);
+            assert_eq!(code, 1, "{pairs:?}: {out}");
+            assert!(out.contains(r#""check":"endpoint""#), "{pairs:?}: {out}");
+            assert!(out.contains("cannot be read"), "{pairs:?}: {out}");
+            assert!(w.fakes.mux_calls().is_empty(), "{pairs:?}");
+        }
+    }
+
+    // Item 5: inside a pane the person check reads only the process table: no multiplexer call comes before the core
+    // check (here `open` stops at the binary lookup, with nothing asked of any server).
+    #[test]
+    fn open_proves_a_person_in_a_pane_without_the_multiplexer() {
+        let w = World::human("");
+        w.fakes.clear_log();
+        let (code, out) = call(&w, &["open", "-List"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains(r#""check":"endpoint""#), "{out}");
+        assert!(w.fakes.mux_calls().is_empty(), "{:?}", w.fakes.mux_calls());
     }
 
     // `goal`: a repeated switch is a usage refusal, never a second reading of the first; a text that starts with `-`
