@@ -8,6 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/bounded.rs"]
+mod bounded;
+#[path = "support/teardown.rs"]
+mod teardown;
+
 const ALLOWED: &str = "src/spawn.rs";
 const EXCLUDED: &str = "src/bin/fake-client.rs";
 const NAMES: [&str; 2] = ["Command::new", "process::Command"];
@@ -3937,8 +3942,8 @@ fn no_powershell_needed() {
 /// Runs `sh scripts/release/gate.sh <args>` with a green CI push run for `sha`: (exit code, stdout).
 #[cfg(unix)]
 fn run_gate(args: &[&str]) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("mux-gate-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let root = teardown::Root::make("mxu-");
+    let dir = root.path().to_path_buf();
     let runs = dir.join("runs.json");
     std::fs::write(
         &runs,
@@ -3952,7 +3957,7 @@ fn run_gate(args: &[&str]) -> (i32, String) {
         .args(&argv)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(root);
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -5025,6 +5030,19 @@ fn the_leftover_drift_check_sees_a_missing_prefix_or_root() {
         found.len() == 1 && found[0].contains("no root"),
         "{found:?}"
     );
+    // The one maker: `Root::make` and a root's `child`, made under /tmp on Unix and temp_dir on Windows.
+    for src in [
+        "let r = teardown::Root::make(\"mxz-\");",
+        "let c = parent.child(\"mxz-\");",
+    ] {
+        let found = drift(src, &prefixes, &roots);
+        assert!(found.len() == 1 && found[0].contains("mxz-"), "{src}: {found:?}");
+    }
+    let made = "let r = teardown::Root::make(\"mxb-\");";
+    assert_eq!(drift(made, &prefixes, &roots), Vec::<String>::new());
+    let (_, tmp_only_roots) = lists(&[], &["/tmp"]);
+    let found = drift(made, &prefixes, &tmp_only_roots);
+    assert!(found.len() == 1 && found[0].contains("the root temp_dir"), "{found:?}");
     let clean = "// format!(\"mxz-{}\")\nlet s = \"mxz-1\";\nlet d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
     assert_eq!(drift(clean, &prefixes, &roots), Vec::<String>::new());
 }
