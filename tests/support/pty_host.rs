@@ -9,7 +9,20 @@ use mux_agent::proc::Row;
 const MAX_PARENTS: usize = 64;
 
 /// Whether a row above `pid` in the table `row` answers (`pid` itself included) is in the pty host's exact form.
-pub fn below_pty_host_in(_pid: u32, _row: impl Fn(u32) -> Option<Row>) -> bool {
+/// The walk ends, unproven, at a row it cannot read and at the top of the tree.
+pub fn below_pty_host_in(pid: u32, row: impl Fn(u32) -> Option<Row>) -> bool {
+    let mut next = row(pid);
+    for _ in 0..=MAX_PARENTS {
+        let Some(at) = next else { return false };
+        if at
+            .argv
+            .as_deref()
+            .is_some_and(mux_agent::caller::pty_host_argv)
+        {
+            return true;
+        }
+        next = (at.ppid != 0).then(|| row(at.ppid)).flatten();
+    }
     false
 }
 

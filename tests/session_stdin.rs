@@ -6,6 +6,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "support/pty_host.rs"]
+mod pty_host;
+
 const SID: &str = "0f11fc2f-2032-48ef-a920-4af2a8e5af50";
 
 /// hooks.json's `sessionStart` command for `field` (`bash` or `command`), without `-Quiet` so the reply can be read.
@@ -227,11 +230,12 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&line);
     let (code, reply, _) = run(sh, "sidebar-startup", &body());
-    assert_eq!(
-        (code, &reply["check"]),
-        (Some(1), &json!("endpoint")),
-        "{reply}"
-    );
+    // Run from a Claude Code background session, the same verb refuses `background`: right there too.
+    let check = match reply["check"] == "background" && pty_host::below_pty_host() {
+        true => json!("endpoint"),
+        false => reply["check"].clone(),
+    };
+    assert_eq!((code, &check), (Some(1), &json!("endpoint")), "{reply}");
     // As Copilot runs it: quiet, and success whatever happens.
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&cmd);
