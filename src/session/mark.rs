@@ -266,6 +266,14 @@ pub fn main_with(
     ))
 }
 
+/// The pane's server socket: the endpoint's (RMUX, else TMUX), made canonical as `open` writes a spec's
+/// (`verb::canonical_socket`), so a server given its `-S` path through a link is the same server whichever way its
+/// multiplexer reports it. None outside a pane.
+pub fn pane_socket(env: &crate::ctx::Env) -> Option<String> {
+    crate::mux::endpoint(env, crate::state::root::HOST)
+        .map(|e| crate::session::verb::canonical_socket(&e.socket))
+}
+
 /// The process entry: `mark <nonce> <spec>` in this pane, on this pane's server, under this user's state root; its
 /// program found on PATH when it names no folder, then run with the session's environment: in place of this process
 /// on Unix (exec), and on Windows (no exec) as its child on this console, this process ending with its exit code.
@@ -277,8 +285,8 @@ pub fn main(args: &[String]) -> Option<i32> {
     let env = crate::ctx::Env::from_os(std::env::vars_os());
     let root = crate::state::root::root(&env, crate::state::root::HOST).ok();
     let pane = std::env::var("TMUX_PANE").ok();
-    // The server's socket as the multiplexer gave it to the pane (RMUX, else TMUX), checked as the board checks it.
-    let socket = crate::mux::endpoint(&env, crate::state::root::HOST).map(|e| e.socket);
+    // The server's socket as the multiplexer gave it to the pane (RMUX, else TMUX), made canonical as `open` writes it.
+    let socket = pane_socket(&env);
     let place = match (&pane, &socket) {
         (Some(pane), Some(socket)) => Some(Place { pane, socket }),
         _ => None,
@@ -325,6 +333,29 @@ pub fn main(args: &[String]) -> Option<i32> {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{why}");
     Some(code)
+}
+
+// The pane's server socket as `mark` compares it: the endpoint's socket (RMUX, else TMUX) made canonical, as `open`
+// writes the spec's. tmux reports a `-S` path as it was given and rmux resolves it (measured), so a socket given
+// through a link still names the same server on both.
+#[cfg(all(test, unix))]
+mod pane_socket_tests {
+    use super::*;
+
+    #[test]
+    fn the_pane_socket_is_compared_canonically() {
+        let d = crate::testing::TempDir::new();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("lnk")).unwrap();
+        let via = d.path().join("lnk/s");
+        let env = crate::ctx::Env::from_pairs([("TMUX", format!("{},7,0", via.display()))]);
+        assert_eq!(
+            pane_socket(&env).as_deref(),
+            Some(real.join("s").to_str().unwrap())
+        );
+        assert_eq!(pane_socket(&crate::ctx::Env::default()), None);
+    }
 }
 
 #[cfg(test)]
