@@ -19,6 +19,8 @@ The side bar is a narrow split at the right edge of your window that lists every
 
 Only you or a team's leader opens or closes it; a member gets `tagged`, and an agent outside a team too. A spawn that cannot open the bar still succeeds and reports `sidebarError`. A spawn opens or keeps the bar of the new agent's view window: in tab placement the agent's own tab, in a split your own window. `sidebar -Close` closes only the side bars; the Claude Code `Agents` pane, which runs `list -All` every 3 seconds, is separate.
 
+A Claude Code background session runs under Claude Code's daemon, not in a pane, so its chat start opens no bar and `sidebar` from it refuses `background`. Run `<plugin>/scripts/mux-agent sidebar` from a shell pane of the window where you view the session: the bar opens there.
+
 A chat start leaves the side bar closed when the session's team has no local agent records; the first `spawn` then opens it in the agent view's window. If records exist or cannot be checked, the bar opens as before. The team follows the session, not the folder. Without `-Quiet` the reply says `"skipped":"agents"`.
 
 Closing an agent's tab or its split does not end the agent: it keeps running, detached, and stays on every bar left, with the bar beside your own pane. Enter on it, or a click, opens its view again where `placement` says, the same agent and terminal. A bar leaves a window only when that window's last view closed and nothing but the bar is left in it; beside your chat or a shell it stays. When no bar is left at all, `/mux-agents-sidebar` (or `sidebar`) opens one beside you that lists the agents still running.
