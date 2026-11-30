@@ -4179,11 +4179,8 @@ hc {}:
             .to_string();
         assert_eq!(key, live.server.key(), "{mux:?}");
         let session = live.field(live.server.pane(), "#{session_id}");
-        let path = support::lock_file(
-            &support::lock_root().unwrap(),
-            &format!("spawn|{key}|{session}"),
-        );
-        // The spawn above made it; the harness removes it with the server.
+        let path = support::lock_file(&live.server.lock_root(), &format!("spawn|{key}|{session}"));
+        // The spawn above made it, under the server's private lock root.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -4980,12 +4977,12 @@ hc {}:
         let Some(mut live) = Live::human(mux) else {
             return;
         };
-        // The first spawn opens the bar, and so makes the sidebar lock file; the harness removes it with the server.
+        // The first spawn opens the bar, and so makes the sidebar lock file under the server's private lock root.
         let w1 = live.spawn("w1", &["-Tab"]);
         let bar = s(&w1["sidebar"]).to_string();
         let session = live.field(live.server.pane(), "#{session_id}");
         let path = support::lock_file(
-            &support::lock_root().unwrap(),
+            &live.server.lock_root(),
             &format!("sidebar|{}|{session}", live.server.key()),
         );
         let held = std::fs::OpenOptions::new()
@@ -5563,7 +5560,7 @@ hc {}:
         let (bar, pane) = two_rows(&mut live);
         let id = live.field(&pane, "#{@agent-id}");
         let path = support::lock_file(
-            &support::lock_root().unwrap(),
+            &live.server.lock_root(),
             &format!("agent|{}|{id}", live.server.key()),
         );
         live.after_quiet_redraw(&bar);
@@ -9991,16 +9988,7 @@ hc {}:
             self.client = None;
             self.live.server.kill();
             let state = self.live.state();
-            if let Some(locks) = support::lock_root() {
-                let mut keys = vec![mux_agent::session::registry_lock(&state)];
-                for s in mux_agent::session::list(&state).unwrap_or_default() {
-                    keys.push(mux_agent::session::op_lock(&state, &s.name));
-                }
-                // Keyed by this test's own state root: no other test's lock.
-                for key in keys {
-                    let _ = std::fs::remove_file(support::lock_file(&locks, &key));
-                }
-            }
+            // The registry and op locks are under the server's private lock root and go with its folder.
             // Every core the registry names, adopted with its proof if no run adopted it yet (a test that panicked
             // right after an open, or an open refused after its core started), then stopped.
             self.cores.adopt_new(&state);
@@ -10343,6 +10331,7 @@ hc {}:
             "XDG_CONFIG_HOME",
             "TMPDIR",
             "PATH",
+            "MUX_AGENTS_TEST_LOCKS",
         ];
         for (k, v) in base.iter().filter(|(k, _)| private.contains(k)) {
             sh.env(k, v);

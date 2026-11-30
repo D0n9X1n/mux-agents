@@ -4,8 +4,7 @@
 #[path = "support/private_env.rs"]
 mod private_env;
 
-use private_env::{fixture_dir, locks_for, private_env};
-use std::path::Path;
+use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
 #[test]
@@ -64,6 +63,8 @@ fn the_private_env_drops_an_inherited_hc_socket_and_session() {
 #[cfg(unix)]
 #[test]
 fn the_lock_root_is_the_inherited_absolute_one_else_the_resolved_fixture() {
+    use private_env::locks_for;
+    use std::path::Path;
     let dir = fixture_dir("mxit-");
     std::fs::create_dir(dir.join("real")).unwrap();
     std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();

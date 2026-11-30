@@ -6143,9 +6143,8 @@ fn the_release_lock_root_reads_no_variable() {
 /// test run's lock never appears there.
 const REAL_LOCK_ROOT_READER: (&str, &str) = ("tests/private_env.rs", "real_lock_root");
 
-/// In Rust `src` (file `file`): each function that calls `getpwuid` (either form) or builds the real lock root's
-/// `.local/state/mux-agents` from a home, as `file: fn <name>: <what>`, except `REAL_LOCK_ROOT_READER`. Comments are
-/// not code.
+/// In Rust `src` (file `file`): each function that calls `getpwuid` (either form) or `home_dir(`, or names
+/// `mux-agents/locks`, as `file: fn <name>: <what>`, except `REAL_LOCK_ROOT_READER`. Comments are not code.
 fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
     let code = mask(src);
     let kept = blanked(src, false);
@@ -6157,10 +6156,12 @@ fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
         if code[open..close].contains("getpwuid") {
             found.push(format!("{file}: fn {name}: calls getpwuid"));
         }
-        if kept[open..close].contains("mux-agents/locks")
-            || kept[open..close].contains(".local/state/mux-agents")
-        {
+        // A fixture's own `<dir>/home/.local/state/mux-agents` is private; the locks below a home are the real root's.
+        if kept[open..close].contains("mux-agents/locks") {
             found.push(format!("{file}: fn {name}: names the real lock root"));
+        }
+        if code[open..close].contains("home_dir(") {
+            found.push(format!("{file}: fn {name}: asks the account's home"));
         }
     }
     found
@@ -6198,6 +6199,7 @@ fn no_test_names_the_real_lock_root_but_its_one_reader() {
     );
     // The finder sees both forms, in code only.
     let sample = "fn a() {\n    libc::getpwuid_r(uid);\n}\nfn b() {\n    home.join(\".local/state/mux-agents/locks\")\n}\n\
+        fn d() {\n    std::env::home_dir()\n}\nfn e() {\n    dir.join(\"home/.local/state/mux-agents\")\n}\n\
         fn c() {\n    // getpwuid and .local/state/mux-agents/locks in a comment\n}\n";
-    assert_eq!(real_lock_root_findings("tests/x.rs", sample).len(), 2);
+    assert_eq!(real_lock_root_findings("tests/x.rs", sample).len(), 3);
 }

@@ -13,10 +13,10 @@
 //!   reported after mux cleanup.
 //!   Every later mux call is `<mux> -S <socket> -N …`. Dropping the server (or `kill`) snapshots every descendant of
 //!   the server, writes `<dir>/quit`, kills the server, waits for its pid to go (SIGKILL after 5 s), waits for each
-//!   descendant to go (SIGKILL, same start only, after 5 s), removes the socket, then removes the lock files whose
-//!   keys name this server (`<passwd home>/.local/state/mux-agents/locks/<hex>.lock`; mux-agent never removes one).
-//!   Only keys built from this server's own key are touched, so no other lock is. The server's pid is trusted only
-//!   while it has the start read at `start`: a reused pid is neither walked nor signalled.
+//!   descendant to go (SIGKILL, same start only, after 5 s), and removes the socket. Every lock its panes take is under
+//!   its core's MUX_AGENTS_TEST_LOCKS (`<dir>/locks`, or the gate's one root), so the lock files go with that folder and
+//!   none is ever removed by name. The server's pid is trusted only while it has the start read at `start`: a reused
+//!   pid is neither walked nor signalled.
 //! - Files the harness waits on are written whole: shell lines write `<name>.tmp` and `mv` it into place, and the fake
 //!   client renames its files into place.
 #![allow(dead_code)]
@@ -670,7 +670,6 @@ impl Server {
         }
         let core_stopped = self.core.as_mut().is_none_or(|core| core.stop());
         self.killed = true;
-        let sessions = self.sessions();
         // A pid whose start is not the one recorded at `start` (or was never readable) is another process: its tree
         // is never collected and it is never signalled.
         let descendants = if same_process(self.pid, self.start) {
@@ -691,8 +690,6 @@ impl Server {
         }
         reap(&descendants);
         let _ = std::fs::remove_file(&self.socket);
-        // Only once nothing of this server can hold or take a lock.
-        let left = self.remove_locks(&sessions);
         if !core_stopped {
             let message = format!(
                 "private core stop failed; fixture kept at {}",
@@ -704,123 +701,23 @@ impl Server {
                 panic!("{message}");
             }
         }
-        if !left.is_empty() && !std::thread::panicking() {
-            panic!("{:?}: lock files left: {left:?}", self.mux);
-        }
     }
 
-    /// The server's session ids (`$0`, …), plus `$0`-`$3` in case it no longer answers.
-    fn sessions(&self) -> Vec<String> {
-        let mut ids: Vec<String> = (0..4).map(|n| format!("${n}")).collect();
-        let out = self.try_call(&["list-sessions", "-F", "#{session_id}"]);
-        for id in String::from_utf8_lossy(&out.stdout).lines() {
-            if !ids.iter().any(|known| known == id) {
-                ids.push(id.to_string());
-            }
-        }
-        ids
-    }
-
-    /// Every lock key mux-agent may have made for this server: spawn and sidebar per session, notice and agent per
-    /// agent id, mail per agent id and per `pane-<n>`. The server keys are this server's own and any state folder
-    /// key found under the private dir (a folder holding server.json). Removes each lock file that exists and
-    /// answers the paths that still exist afterwards.
-    fn remove_locks(&self, sessions: &[String]) -> Vec<PathBuf> {
-        let Some(root) = lock_root() else {
-            return Vec::new();
-        };
-        let (mut keys, mut ids) = (HashSet::new(), HashSet::new());
-        if !self.key.is_empty() {
-            keys.insert(self.key.clone());
-        }
-        scan(&self.dir, 0, &mut keys, &mut ids);
-        let mut paths = Vec::new();
-        for key in &keys {
-            for session in sessions {
-                for kind in ["spawn", "sidebar"] {
-                    paths.push(lock_file(&root, &format!("{kind}|{key}|{session}")));
-                }
-            }
-            for id in &ids {
-                for kind in ["notice", "agent", "mail"] {
-                    paths.push(lock_file(&root, &format!("{kind}|{key}|{id}")));
-                }
-            }
-            for pane in 0..256 {
-                paths.push(lock_file(&root, &format!("mail|{key}|pane-{pane}")));
-            }
-        }
-        let mut removed = 0;
-        for path in &paths {
-            if std::fs::remove_file(path).is_ok() {
-                removed += 1;
-            }
-        }
-        eprintln!(
-            "{:?}: removed {removed} lock file(s) of server key(s) {keys:?}",
-            self.mux
-        );
-        paths.into_iter().filter(|p| p.exists()).collect()
+    /// The lock root of this server's panes: its core's MUX_AGENTS_TEST_LOCKS (the fixture's `<dir>/locks`, or the
+    /// gate's one root). Never the account's own.
+    pub fn lock_root(&self) -> PathBuf {
+        let core = self.core.as_ref().expect("a server has its private core");
+        core.env
+            .iter()
+            .find(|(k, _)| *k == mux_agent::state::lock::TEST_LOCKS)
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("a private core names its lock root")
     }
 }
 
 /// `<root>/<32 hex of sha256(key)>.lock`, as mux-agent names it.
 pub fn lock_file(root: &Path, key: &str) -> PathBuf {
     mux_agent::state::lock::lock_path(root, key)
-}
-
-/// `<passwd home, resolved>/.local/state/mux-agents/locks`: the per-user lock root mux-agent uses whatever HOME is.
-pub fn lock_root() -> Option<PathBuf> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    // SAFETY: an all-zero passwd is a valid out value; getpwuid_r fills it from `buf`.
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found = std::ptr::null_mut();
-    // SAFETY: `pwd`, `buf` (with its length) and `found` are valid for the call.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            &mut pwd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut found,
-        )
-    };
-    if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: pw_dir points at a NUL-terminated string inside `buf`, still live.
-    let home = unsafe { CStr::from_ptr(pwd.pw_dir) };
-    let home = std::fs::canonicalize(std::ffi::OsStr::from_bytes(home.to_bytes())).ok()?;
-    Some(home.join(".local/state/mux-agents/locks"))
-}
-
-/// State folder keys (the name of a folder holding server.json) and agent ids (folders in an `agents` folder) under
-/// `dir`, links never followed.
-fn scan(dir: &Path, depth: u32, keys: &mut HashSet<String>, ids: &mut HashSet<String>) {
-    if depth > 8 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if kind.is_file() && name == "server.json" {
-            if let Some(key) = dir.file_name() {
-                keys.insert(key.to_string_lossy().into_owned());
-            }
-        } else if kind.is_dir() {
-            if dir.file_name().is_some_and(|n| n == "agents") {
-                ids.insert(name);
-            }
-            scan(&entry.path(), depth + 1, keys, ids);
-        }
-    }
 }
 
 /// Every descendant of `pid` with its start, from one process table.

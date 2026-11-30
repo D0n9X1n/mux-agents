@@ -108,6 +108,10 @@ impl PrivateCore {
             ("HC_SOCKET", socket),
             ("MUX_IT_DIR", dir.as_os_str().to_owned()),
             ("MUX_IT_ENTRY", env!("CARGO_BIN_EXE_mux-agent").into()),
+            (
+                mux_agent::state::lock::TEST_LOCKS,
+                private_env::test_locks(dir).into_os_string(),
+            ),
         ]);
         Self {
             bin,

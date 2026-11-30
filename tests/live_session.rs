@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod native;
+#[path = "support/private_env.rs"]
+mod private_env;
 
 use mux_agent::parse::Client;
 use mux_agent::state::live;
@@ -73,6 +75,10 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
             .env("MUX_IT_DIR", &dir)
             .env("MUX_IT_ENTRY", entry(&bin))
             .env("MUX_AGENTS_STATE", &state)
+            .env(
+                mux_agent::state::lock::TEST_LOCKS,
+                private_env::test_locks(&dir),
+            )
             .stdin(std::process::Stdio::null())
             .spawn()
             .unwrap();
