@@ -67,6 +67,26 @@ pub fn args(argv: &[String]) -> Option<&str> {
     }
 }
 
+/// The flags an agent started with a goal (`up -Goal`) adds, by client. Claude Code gets its goal as `/goal` once it is
+/// ready (the keeper's delivery), so it needs no flag. Copilot has no goal mode; it starts in autopilot, which keeps it
+/// working toward the goal text the keeper sends as a plain message. An agent whose flags already pick a mode keeps
+/// its own choice.
+pub fn goal_flags(client: crate::parse::Client, flags: &[String]) -> Vec<String> {
+    match client {
+        crate::parse::Client::Claude => Vec::new(),
+        crate::parse::Client::Copilot => {
+            let chose = flags
+                .iter()
+                .any(|f| f == "--autopilot" || f == "--mode" || f.starts_with("--mode="));
+            if chose {
+                Vec::new()
+            } else {
+                vec!["--mode".into(), "autopilot".into()]
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +151,29 @@ mod tests {
         assert_eq!(args(&a(&["goal-keeper"])), None);
         assert_eq!(args(&a(&["goal-keeper", CORE, "x"])), None);
         assert_eq!(args(&a(&["goal", CORE])), None);
+    }
+    #[test]
+    fn a_goal_start_puts_copilot_in_autopilot_and_leaves_claude_alone() {
+        use crate::parse::Client;
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            goal_flags(Client::Claude, &[]).is_empty(),
+            "Claude gets /goal, not a flag"
+        );
+        assert_eq!(goal_flags(Client::Copilot, &[]), ["--mode", "autopilot"]);
+        assert_eq!(
+            goal_flags(Client::Copilot, &f(&["--model", "x"])),
+            ["--mode", "autopilot"]
+        );
+        for own in [
+            &["--autopilot"][..],
+            &["--mode", "plan"],
+            &["--mode=interactive"],
+        ] {
+            assert!(
+                goal_flags(Client::Copilot, &f(own)).is_empty(),
+                "{own:?} keeps its own mode"
+            );
+        }
     }
 }
