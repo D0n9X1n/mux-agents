@@ -329,6 +329,23 @@ pub fn list_with(ctx: &Ctx, host: &dyn Host) -> Res<Vec<serde_json::Value>> {
 
 pub const USAGE: &str = "usage: mux-agent open [<name>] [-Cwd <folder>] [-Socket <path>] [-Text] | open -List [-Socket <path>] [-Text]";
 
+/// What a multiplexer call's bound may end: its whole tree (every call that starts no server), or only the client (the
+/// create, which may start the server: on Windows a kill-on-close job would end rmux's daemon with the call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    OutlivesTheCall,
+    EndsWithTheCall,
+}
+
+/// The reach of a call that may (`start`) or may not start the server.
+pub fn reach(start: bool) -> Reach {
+    if start {
+        Reach::OutlivesTheCall
+    } else {
+        Reach::EndsWithTheCall
+    }
+}
+
 /// The one server `open` works on: a socket path (a pane's own, or `-Socket`), or the platform multiplexer's default
 /// server named by its label, so the multiplexer resolves and checks its own socket folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,9 +395,15 @@ impl Host for Real<'_> {
         for a in args {
             argv.push(a.to_str()?);
         }
-        crate::spawn::captured(&self.bin, &argv, CALL)
-            .ok()
-            .map(|o| (o.code, o.stdout.into_bytes()))
+        let out = match reach(start) {
+            // The process environment as it is: the server started here takes it, and the scrub then clears HC_*.
+            Reach::OutlivesTheCall => {
+                let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+                crate::spawn::captured_start(&self.bin, &argv, CALL, &env)
+            }
+            Reach::EndsWithTheCall => crate::spawn::captured(&self.bin, &argv, CALL),
+        };
+        out.ok().map(|o| (o.code, o.stdout.into_bytes()))
     }
 
     fn server_up(&self) -> bool {
@@ -1095,6 +1118,14 @@ mod tests {
                 host.calls.borrow()
             );
         }
+    }
+
+    // Item 8: the one call that may start the server (the create) runs outside any kill-on-close job, so a server it
+    // starts (rmux's daemon on Windows) outlives the call; every other call is bounded with its whole tree.
+    #[test]
+    fn only_the_create_runs_outside_the_call_job() {
+        assert_eq!(reach(true), Reach::OutlivesTheCall);
+        assert_eq!(reach(false), Reach::EndsWithTheCall);
     }
 
     // Item 9: a core name is free only when nothing of it exists where its core would live: on Windows its session pipe
