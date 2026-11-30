@@ -5915,3 +5915,51 @@ fn the_private_env_pin_refuses_an_unguarded_spawn() {
         1
     );
 }
+
+/// The fields of tests/support that hold the hc binary: `PrivateCore::bin` and `OpenCores::hc`.
+const HC_FIELDS: [(&str, &str); 2] = [
+    ("tests/support/private_core.rs", "&self.bin"),
+    ("tests/support/open_core.rs", "&self.hc"),
+];
+
+/// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 0] = [];
+
+#[test]
+fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let (mut findings, mut seen) = (Vec::new(), Vec::new());
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Only tests/*.rs and tests/support/*.rs; this file's own samples are planted on purpose.
+        let depth = file.matches('/').count();
+        if file == "tests/repo.rs" || !(depth == 1 || file.starts_with("tests/support/")) {
+            continue;
+        }
+        let (found, allowed) = private_env_findings(
+            &file,
+            &repo_file(&file),
+            &PRIVATE_ENV_EXCEPTIONS,
+            &HC_FIELDS,
+        );
+        findings.extend(found);
+        seen.extend(allowed.into_iter().map(|(f, s)| (file.clone(), f, s)));
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    for (file, name, statement, _) in PRIVATE_ENV_EXCEPTIONS {
+        let count = seen
+            .iter()
+            .filter(|(f, n, s)| f == file && n == name && s == statement)
+            .count();
+        assert_eq!(
+            count, 1,
+            "{file}: fn {name}: the exception {statement:?} is gone or doubled"
+        );
+    }
+}
