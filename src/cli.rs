@@ -1134,6 +1134,68 @@ mod tests {
         assert!(out.contains(r#""toggled":"opened""#), "{out}");
     }
 
+    // A Claude Code background session: caller 4242 > shell 170 > `claude --session-id` 160 > `claude --bg-pty-host`
+    // 155 > `claude daemon run` 154, never below the world's pane %1. `pane` keeps the viewer pane's TMUX and
+    // TMUX_PANE (set by hand); otherwise the session's own environment, which has neither.
+    fn background_world(pane: bool) -> World {
+        let mut w = World::human("");
+        w.fakes.forget(crate::agents::fixture::SHELL);
+        w.fakes.forget(crate::agents::fixture::CALLER);
+        w.fakes.process(crate::testing::row(154, 1, 500));
+        w.fakes.process(crate::proc::Row {
+            argv: Some(vec!["/opt/claude".into(), "--bg-pty-host".into(), "/s".into()]),
+            ..crate::testing::row(155, 154, 600)
+        });
+        w.fakes.process(crate::testing::row(160, 155, 700));
+        w.fakes.process(crate::testing::row(170, 160, 1700));
+        w.fakes.process(crate::testing::row(4242, 170, 2000));
+        w.fakes.client(155, crate::parse::Client::Claude);
+        w.fakes.client(160, crate::parse::Client::Claude);
+        if !pane {
+            w.ctx.env = crate::ctx::Env::default();
+        }
+        w
+    }
+
+    #[test]
+    fn every_placing_verb_refuses_background_in_a_background_session() {
+        for pane in [false, true] {
+            for verb in ["sidebar", "spawn", "placement", "focus"] {
+                let w = background_world(pane);
+                let (code, out) = call(&w, &valid_call(verb));
+                assert_eq!(code, 1, "{verb} {pane}: {out}");
+                assert!(
+                    out.contains(r#""check":"background""#)
+                        && out.contains("runs in the background under its daemon")
+                        && out.contains("sidebar` there"),
+                    "{verb} {pane}: {out}"
+                );
+                // Nothing placed: no split, window or option write reached the multiplexer.
+                let placed = w.fakes.mux_calls().into_iter().any(|argv| {
+                    argv.iter()
+                        .any(|a| ["split-window", "new-window", "set-option"].contains(&a.as_str()))
+                });
+                assert!(!placed, "{verb} {pane}");
+            }
+        }
+    }
+
+    // The SessionStart hook's `sidebar -Auto -Quiet` in a background session: nothing printed, exit 0, nothing placed.
+    #[test]
+    fn the_session_start_bar_is_silent_in_a_background_session() {
+        for pane in [false, true] {
+            let w = background_world(pane);
+            let argv = ["sidebar", "-Auto", "-Source", "startup", "-Quiet"];
+            assert_eq!(call(&w, &argv), (0, String::new()), "{pane}");
+            let w = background_world(pane);
+            let (code, out) = call(&w, &argv[..4]);
+            assert!(
+                code == 1 && out.contains(r#""check":"background""#),
+                "{pane}: {out}"
+            );
+        }
+    }
+
     #[test]
     fn every_verb_stands_down_in_a_herdr_terminal() {
         // herdr-core gives every terminal it runs its address; there herdr's own skills drive agents.
