@@ -217,34 +217,39 @@ fn record(session: &Session) -> Res<Value> {
 }
 
 /// Registers `session` only if its name is free: true when this call made the record. Of two racers exactly one
-/// makes it. A record this call made is on disk when it returns: every folder this call made is flushed into its
-/// parent, up through the first that already existed, before the name is linked (and removed again when a flush
-/// fails, so the next claim flushes them); the registry folder is flushed after the name is linked.
+/// makes it. A record this call made is on disk when it returns: after the name is linked, the registry folder and
+/// every folder above it are flushed (`sync_ancestor`: one this user cannot add to is skipped), on the absolute path.
+/// So every folder on the way is in its parent whoever made it and whenever, and a claim that failed to flush leaves
+/// nothing for a later claim to miss. Nothing is ever removed on a failure: another process may have made a folder.
 pub fn claim(root: &Path, session: &Session) -> Res<bool> {
     let v = record(session)?;
-    let missing: Vec<PathBuf> = dir(root)
-        .ancestors()
-        .take_while(|d| std::fs::symlink_metadata(d).is_err())
-        .map(Path::to_path_buf)
-        .collect();
     let Some(sessions) = private_registry(root, true)? else {
         return Err(Refusal::internal(
             "the session registry folder cannot be made",
         ));
     };
-    for made in &missing {
-        if let Err(e) = fs::sync_dir(made.parent().unwrap_or(made)) {
-            for made in &missing {
-                let _ = std::fs::remove_dir(made);
-            }
-            return Err(e.into());
-        }
-    }
     let made = fs::claim_json(&path(root, &session.name), &v)?;
     if made {
-        fs::sync_dir(&sessions)?;
+        for folder in flush_chain(&sessions) {
+            if folder == std::path::absolute(&sessions).unwrap_or_else(|_| sessions.clone()) {
+                fs::sync_dir(&folder)?;
+            } else {
+                fs::sync_ancestor(&folder)?;
+            }
+        }
     }
     Ok(made)
+}
+
+/// `folder` and every folder above it, on the absolute path, from `folder` up: a relative path's top has an empty
+/// parent, which is never in the list.
+pub(crate) fn flush_chain(folder: &Path) -> Vec<PathBuf> {
+    let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    absolute
+        .ancestors()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// Replaces the registered record of `session.name` (the caller holds the session's op lock); refused when that
