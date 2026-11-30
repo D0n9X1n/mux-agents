@@ -50,8 +50,12 @@ impl OpenCores {
             .filter(|(k, _)| !k.starts_with("HC_"))
             .map(|(k, v)| (OsString::from(k), v.clone()))
             .collect();
-        let root = crate::support::teardown::Handle::of(dir)
-            .unwrap_or_else(|| panic!("open cores run only inside a teardown root: {}", dir.display()));
+        let root = crate::support::teardown::Handle::of(dir).unwrap_or_else(|| {
+            panic!(
+                "open cores run only inside a teardown root: {}",
+                dir.display()
+            )
+        });
         OpenCores {
             hc,
             dir: dir.to_path_buf(),
@@ -98,7 +102,8 @@ impl OpenCores {
             .stderr(std::fs::File::create(&err).map_err(|e| e.to_string())?);
         let child = crate::bounded::start(&mut command).map_err(|e| e.to_string())?;
         // This hc client only, never the core it reached.
-        let status = crate::bounded::finish(child, CALL).map_err(|e| format!("hc {args:?}: {e}"))?;
+        let status =
+            crate::bounded::finish(child, CALL).map_err(|e| format!("hc {args:?}: {e}"))?;
         let text = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
         if !status.success() {
             return Err(format!("hc {args:?}: {status}: {}", text(&err)));

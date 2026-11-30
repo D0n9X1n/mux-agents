@@ -67,8 +67,9 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
         std::fs::write(dir.join("resume-gone"), "").unwrap();
         let mut child = start(&exe, &dir, id);
         let stderr = child.stderr().unwrap();
-        let status = bounded::finish(child, Duration::from_secs(20))
-            .unwrap_or_else(|e| panic!("{name}: a resume of a gone conversation never exited: {e}"));
+        let status = bounded::finish(child, Duration::from_secs(20)).unwrap_or_else(|e| {
+            panic!("{name}: a resume of a gone conversation never exited: {e}")
+        });
         let mut err = String::new();
         std::io::Read::read_to_string(&mut { stderr }, &mut err).unwrap();
         let recorded = std::fs::read_dir(&dir).unwrap().any(|e| {
@@ -246,14 +247,21 @@ fn a_detached_child_ends_by_itself_with_the_quit_file() {
     std::fs::write(root.join(format!("cmd.{pid}")), "@detach\n").unwrap();
     let reply = root.join(format!("reply.{pid}.1.json"));
     wait_for(&reply);
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
     let detached = v["pid"].as_u64().expect("the detached pid") as u32;
     let host = mux_agent::proc::host();
-    assert!(host.row(detached).is_some(), "the detached child is not running");
+    assert!(
+        host.row(detached).is_some(),
+        "the detached child is not running"
+    );
     std::fs::write(root.join("quit"), "").unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     while host.row(detached).is_some_and(|r| !host.ended(&r)) {
-        assert!(Instant::now() < end, "the detached child {detached} outlived the quit file");
+        assert!(
+            Instant::now() < end,
+            "the detached child {detached} outlived the quit file"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     bounded::finish(child, bounded::LIMIT).expect("the client ends with the quit file");

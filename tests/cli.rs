@@ -399,7 +399,8 @@ fn scoped_launcher_runs_once_with_explicit_context() {
     let log = fs::read_to_string(base.join("clients.log")).unwrap();
     let pid = log.trim();
     let client: Value =
-        serde_json::from_slice(&fs::read(base.join(format!("client.{pid}.json"))).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(base.join(format!("client.{pid}.json"))).unwrap())
+            .unwrap();
     let state_text = state.display().to_string();
     let work_text = work.display().to_string();
     assert_eq!(client["env"]["MUX_AGENTS_STATE"], state_text);
@@ -420,8 +421,12 @@ fn hold_runs_until_its_release_file() {
     let root = teardown::Root::make("mxu-");
     let dir = root.path().to_path_buf();
     let release = dir.join("r.release");
-    let mut child = bounded::start(Command::new(env!("CARGO_BIN_EXE_mux-agent")).arg("hold").arg(&release))
-        .unwrap();
+    let mut child = bounded::start(
+        Command::new(env!("CARGO_BIN_EXE_mux-agent"))
+            .arg("hold")
+            .arg(&release),
+    )
+    .unwrap();
     let running = |c: bounded::Spawned| match c.try_wait() {
         Ok(bounded::Waited::Running(c)) => c,
         other => panic!("hold ended before its release: {:?}", other.is_ok()),
@@ -434,7 +439,11 @@ fn hold_runs_until_its_release_file() {
     child = running(child);
     std::fs::write(&release, "{}").unwrap();
     // Waited on the condition; the bound only catches a hang.
-    assert!(bounded::finish(child, Duration::from_secs(30)).unwrap().success());
+    assert!(
+        bounded::finish(child, Duration::from_secs(30))
+            .unwrap()
+            .success()
+    );
     #[cfg(feature = "test-panic")]
     assert!(
         bounded::output(

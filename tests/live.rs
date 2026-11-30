@@ -10563,7 +10563,9 @@ fn private_core_unix() {
         let expected = core
             .env
             .iter()
-            .filter(|(k, _)| ["HC_SESSION", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"].contains(k))
+            .filter(|(k, _)| {
+                ["HC_SESSION", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"].contains(k)
+            })
             .map(|(k, v)| format!("{k}={}", v.to_string_lossy()))
             .collect::<Vec<_>>();
         let probe = core.command(&["server", "stop", "--json"]);
@@ -10633,7 +10635,10 @@ fn check_private_core_stop_failure(unwinding: bool) {
         let pid = server.pid();
         let mut core = server.core.take().expect("the private core");
         let link = core.link().expect("a started core");
-        let core_pid = CoreLink::status(link.as_ref()).unwrap().expect("the core answers").pid;
+        let core_pid = CoreLink::status(link.as_ref())
+            .unwrap()
+            .expect("the core answers")
+            .pid;
         dir.root().core(std::sync::Arc::new(StopFails(link)));
         let result = catch_unwind(AssertUnwindSafe(|| {
             if unwinding {
@@ -10655,9 +10660,18 @@ fn check_private_core_stop_failure(unwinding: bool) {
         // The real stop, through the one proof; then the folder can go.
         assert!(core.stop(), "{mux:?}: the real core would not stop");
         drop(core);
-        assert!(mux_gone, "{mux:?} unwinding={unwinding}: mux survived a failed core stop");
-        assert!(client_gone, "{mux:?} unwinding={unwinding}: client survived a failed core stop");
-        assert!(kept, "{mux:?}: the folder of a core that would not stop was removed");
+        assert!(
+            mux_gone,
+            "{mux:?} unwinding={unwinding}: mux survived a failed core stop"
+        );
+        assert!(
+            client_gone,
+            "{mux:?} unwinding={unwinding}: client survived a failed core stop"
+        );
+        assert!(
+            kept,
+            "{mux:?}: the folder of a core that would not stop was removed"
+        );
         match verdict {
             Verdict::Kept(why) => assert!(
                 why.join("; ").contains(&format!("pid {core_pid}")),

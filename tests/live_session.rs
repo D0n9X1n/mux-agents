@@ -115,7 +115,8 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
             got
         }));
         std::fs::write(dir.join(format!("quit.{pid}")), "0").unwrap();
-        native::bounded::finish(child, Duration::from_secs(60)).expect("the client ends with its quit file");
+        native::bounded::finish(child, Duration::from_secs(60))
+            .expect("the client ends with its quit file");
         let got = outcome.unwrap();
         // PM call 17: Dead once the pid has left the process table (on Windows a just-exited process may still open
         // by handle); bounded, never assumed at once.

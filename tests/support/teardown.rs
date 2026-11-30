@@ -25,6 +25,8 @@ const GONE: Duration = Duration::from_secs(30);
 /// The bound of one hc call or one raw request.
 const CALL: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(100);
+/// How long a gone core's holders get to leave by themselves before a core is started to adopt them.
+const BRIEF: Duration = Duration::from_secs(2);
 
 /// A fixture folder's name: `<prefix>g<gate>-<hex>` under a gate, else `<prefix><hex>`.
 pub fn root_name(prefix: &str, gate: Option<&str>, hex: &str) -> String {
@@ -137,9 +139,13 @@ pub fn parse_status(line: &[u8], id: u64) -> Result<Status, String> {
 
 /// The pid of a core `hc server start --json` started just now: refused unless its uptime is under 10 s.
 pub fn parse_started(v: &serde_json::Value) -> Result<u32, String> {
-    let uptime = v["uptime_ms"].as_u64().ok_or_else(|| format!("a start without an uptime: {v}"))?;
+    let uptime = v["uptime_ms"]
+        .as_u64()
+        .ok_or_else(|| format!("a start without an uptime: {v}"))?;
     if uptime >= 10_000 {
-        return Err(format!("a core up {uptime} ms was not started now: not this fixture's"));
+        return Err(format!(
+            "a core up {uptime} ms was not started now: not this fixture's"
+        ));
     }
     v["pid"]
         .as_u64()
@@ -208,14 +214,19 @@ impl Inner {
         }
         // A core that is gone (crashed) leaves its holders running, and nothing may signal them: a new core on the
         // same private endpoint adopts them, and is stopped through the one proof.
-        if why.is_empty() && !gone.is_empty() && self.parts.holders.now(&self.spellings()).is_err() {
+        if why.is_empty() && !gone.is_empty() && self.held_after(BRIEF) {
             for core in gone {
                 let adopted = core.start().and_then(|()| match self.stop(core.as_ref())? {
                     Stopped::Proven => Ok(()),
-                    Stopped::NotRunning => Err("the core started to adopt its holders does not answer".into()),
+                    Stopped::NotRunning => {
+                        Err("the core started to adopt its holders does not answer".into())
+                    }
                 });
                 if let Err(e) = adopted {
-                    why.push(format!("adopting the holders at {}: {e}", core.endpoint().display()));
+                    why.push(format!(
+                        "adopting the holders at {}: {e}",
+                        core.endpoint().display()
+                    ));
                 }
             }
         }
@@ -249,7 +260,10 @@ impl Inner {
     // stop, every exit seen. A core that does not answer is no core: the holder read decides.
     fn stop(&self, core: &dyn CoreLink) -> Result<Stopped, String> {
         let at = core.endpoint();
-        let Some(first) = core.status().map_err(|e| format!("the core at {}: {e}", at.display()))? else {
+        let Some(first) = core
+            .status()
+            .map_err(|e| format!("the core at {}: {e}", at.display()))?
+        else {
             return Ok(Stopped::NotRunning);
         };
         let pid = first.pid;
@@ -272,7 +286,9 @@ impl Inner {
             }
         }
         core.stop().map_err(|e| {
-            format!("pid {pid}: hc server stop failed ({e}); the core is kept running, never signalled")
+            format!(
+                "pid {pid}: hc server stop failed ({e}); the core is kept running, never signalled"
+            )
         })?;
         let end = Instant::now() + GONE;
         for (p, w) in &watches {
@@ -284,6 +300,21 @@ impl Inner {
             }
         }
         Ok(Stopped::Proven)
+    }
+
+    // Whether the root is still held after reading again for up to `within`: holders that leave by themselves are
+    // waited out before a core is started to adopt them.
+    fn held_after(&self, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            if self.parts.holders.now(&self.spellings()).is_ok() {
+                return false;
+            }
+            if Instant::now() >= end {
+                return true;
+            }
+            std::thread::sleep(TICK);
+        }
     }
 
     fn spellings(&self) -> Spellings {
@@ -334,7 +365,9 @@ impl Handle {
                 if i.gone {
                     continue;
                 }
-                let held = [&i.path, &i.literal].into_iter().find(|p| dir.starts_with(p));
+                let held = [&i.path, &i.literal]
+                    .into_iter()
+                    .find(|p| dir.starts_with(p));
                 match held {
                     Some(p) => p.components().count(),
                     None => continue,
@@ -366,7 +399,9 @@ impl Handle {
     }
     /// A failure a fixture saw at its own teardown (a server that outlived kill-server): the folder is kept.
     pub fn fault(&self, why: String) {
-        lock(&self.0).checks.push(Box::new(move || Err(why.clone())));
+        lock(&self.0)
+            .checks
+            .push(Box::new(move || Err(why.clone())));
     }
     /// Every endpoint registered on the root: each core's, and each one a fixture added.
     pub fn endpoints(&self) -> Vec<PathBuf> {
@@ -392,16 +427,22 @@ impl Handle {
         let inner = lock(&self.0);
         let named = inner.named()?;
         if let Some(p) = pids.iter().find(|p| !named.contains(p)) {
-            return Err(format!("pid {p} is not named by this fixture's core (it names {named:?})"));
+            return Err(format!(
+                "pid {p} is not named by this fixture's core (it names {named:?})"
+            ));
         }
         let os = &inner.parts.os;
         let mut watches = Vec::new();
         for &p in pids {
-            let before = os.start(p).ok_or_else(|| format!("pid {p}: its start cannot be read"))?;
+            let before = os
+                .start(p)
+                .ok_or_else(|| format!("pid {p}: its start cannot be read"))?;
             let w = os.watch(p, true)?;
             let after = os.start(p);
             if after != Some(before) {
-                return Err(format!("pid {p}: its start changed ({before} then {after:?}): another process"));
+                return Err(format!(
+                    "pid {p}: its start changed ({before} then {after:?}): another process"
+                ));
             }
             watches.push((p, w));
         }
@@ -418,12 +459,16 @@ impl Handle {
                 if sent {
                     continue;
                 }
-                return Err(format!("pid {p}: its exit was queued before the signal; nothing sent"));
+                return Err(format!(
+                    "pid {p}: its exit was queued before the signal; nothing sent"
+                ));
             }
             w.signal().map_err(|e| format!("pid {p}: {e}"))?;
             sent = true;
             if !w.exited(GONE) {
-                return Err(format!("pid {p} did not exit within {GONE:?} of its signal"));
+                return Err(format!(
+                    "pid {p} did not exit within {GONE:?} of its signal"
+                ));
             }
         }
         Ok(())
@@ -447,7 +492,9 @@ impl Root {
         hex: impl FnOnce() -> String,
         parts: Parts,
     ) -> io::Result<Root> {
-        let gate = std::env::var("MUX_AGENTS_GATE_ID").ok().filter(|g| !g.is_empty());
+        let gate = std::env::var("MUX_AGENTS_GATE_ID")
+            .ok()
+            .filter(|g| !g.is_empty());
         let literal = parent.join(root_name(prefix, gate.as_deref(), &hex()));
         make_dir(&literal)?;
         let path = std::fs::canonicalize(&literal)?;
@@ -473,7 +520,12 @@ impl Root {
         self.child_in(prefix, hex, Parts::host())
             .unwrap_or_else(|e| panic!("a new {prefix} fixture folder: {e}"))
     }
-    pub fn child_in(&self, prefix: &str, hex: impl FnOnce() -> String, parts: Parts) -> io::Result<Root> {
+    pub fn child_in(
+        &self,
+        prefix: &str,
+        hex: impl FnOnce() -> String,
+        parts: Parts,
+    ) -> io::Result<Root> {
         let child = Root::make_in(&self.path, prefix, hex, parts)?;
         lock(&self.handle.0).children.push(child.handle.0.clone());
         Ok(child)
@@ -599,7 +651,8 @@ impl Holders for TableHolders {
 
 impl TableHolders {
     fn read(&self, spellings: &Spellings) -> Result<(), String> {
-        let rows = (self.table)().map_err(|e| format!("the process table could not be read: {e}"))?;
+        let rows =
+            (self.table)().map_err(|e| format!("the process table could not be read: {e}"))?;
         let roots: Vec<String> = spellings
             .roots
             .iter()
@@ -617,12 +670,16 @@ impl TableHolders {
         for r in &rows {
             let words = r.argv.iter().flatten().chain(r.path.iter());
             let names = |w: &&String| {
-                roots.iter().any(|root| names_root(w, root)) || stems.iter().any(|st| names_endpoint(w, st))
+                roots.iter().any(|root| names_root(w, root))
+                    || stems.iter().any(|st| names_endpoint(w, st))
             };
             if let Some(word) = words.into_iter().find(names) {
                 held.push(format!("pid {} names it: {word}", r.pid));
             } else if r.argv.is_none() && is_core(r) {
-                held.push(format!("pid {}: an hc whose command line cannot be read", r.pid));
+                held.push(format!(
+                    "pid {}: an hc whose command line cannot be read",
+                    r.pid
+                ));
             }
         }
         for e in &spellings.endpoints {
@@ -632,7 +689,11 @@ impl TableHolders {
                 Reach::Unknown => held.push(format!("{} cannot be shown refused", e.display())),
             }
         }
-        if held.is_empty() { Ok(()) } else { Err(held.join("; ")) }
+        if held.is_empty() {
+            Ok(())
+        } else {
+            Err(held.join("; "))
+        }
     }
 }
 
@@ -640,7 +701,11 @@ impl TableHolders {
 fn is_core(r: &mux_agent::proc::Row) -> bool {
     let names = r.image.iter().chain(r.path.iter());
     names.into_iter().any(|n| {
-        let file = n.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        let file = n
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let file = file.strip_suffix(".exe").unwrap_or(&file);
         mux_agent::hc::INSTALL_NAMES.contains(&file)
     })
@@ -698,7 +763,11 @@ impl HcCore {
     /// a private HOME and XDG_RUNTIME_DIR, sets no HC_* but HC_SESSION, and its endpoint is the core's own: inside
     /// the root on Unix; on Windows a pipe named by its own HC_SESSION.
     pub fn new(hc: PathBuf, env: &[(OsString, OsString)], root: &Path) -> HcCore {
-        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.to_string_lossy().into_owned());
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
         if let Some((k, _)) = env.iter().find(|(k, _)| {
             let k = k.to_string_lossy().to_ascii_uppercase();
             k.starts_with("HC_") && k != "HC_SESSION"
@@ -708,7 +777,12 @@ impl HcCore {
         let session = get("HC_SESSION");
         let pairs: Vec<(String, String)> = env
             .iter()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
             .collect();
         let endpoint = mux_agent::goals::keeper_spec::endpoint(
             &mux_agent::ctx::Env::from_pairs(pairs),
@@ -750,8 +824,12 @@ impl HcCore {
     /// `hc <args>` in exactly the private environment, bounded: its stdout, or why it failed.
     pub fn hc(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut c = std::process::Command::new(&self.hc);
-        c.env_clear().envs(self.env.iter().cloned()).args(args).current_dir(&self.cwd);
-        let out = super::bounded::output(&mut c, CALL).map_err(|e| format!("hc {}: {e}", args.join(" ")))?;
+        c.env_clear()
+            .envs(self.env.iter().cloned())
+            .args(args)
+            .current_dir(&self.cwd);
+        let out = super::bounded::output(&mut c, CALL)
+            .map_err(|e| format!("hc {}: {e}", args.join(" ")))?;
         if !out.status.success() {
             return Err(format!(
                 "hc {}: {} {}",
@@ -773,8 +851,11 @@ impl HcCore {
         };
         let id = request_id();
         let line = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {}});
-        conn.send(&line, deadline).map_err(|e| format!("{method}: {e:?}"))?;
-        let reply = conn.next_line(deadline).map_err(|e| format!("{method}: {e:?}"))?;
+        conn.send(&line, deadline)
+            .map_err(|e| format!("{method}: {e:?}"))?;
+        let reply = conn
+            .next_line(deadline)
+            .map_err(|e| format!("{method}: {e:?}"))?;
         // The id travels with the reply, so it is checked by the parser of each method.
         let mut tagged = id.to_le_bytes().to_vec();
         tagged.extend(reply);
@@ -797,7 +878,9 @@ fn untag(tagged: &[u8]) -> (u64, &[u8]) {
 /// The pids a `terminal.list` reply to request `id` names: each terminal's pid and its foreground's.
 pub fn parse_terminal_pids(line: &[u8], id: u64) -> Result<Vec<u32>, String> {
     let result = mux_agent::goals::rpc::response(line, id).map_err(|e| format!("{e:?}"))?;
-    let list = result["terminals"].as_array().ok_or("a list without terminals")?;
+    let list = result["terminals"]
+        .as_array()
+        .ok_or("a list without terminals")?;
     let pid = |v: &serde_json::Value| v.as_u64().and_then(|p| u32::try_from(p).ok());
     Ok(list
         .iter()
@@ -824,7 +907,8 @@ impl CoreLink for HcCore {
     }
     fn start(&self) -> Result<(), String> {
         let out = self.hc(&["server", "start", "--json"])?;
-        let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| format!("hc server start: {e}"))?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&out).map_err(|e| format!("hc server start: {e}"))?;
         parse_started(&v).map(|_| ())
     }
     fn endpoint(&self) -> PathBuf {
@@ -855,7 +939,10 @@ mod os {
     }
 
     pub fn open(pid: u32, kill: bool) -> Result<Exit, String> {
-        let p = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0).ok_or("not a pid")?;
+        let p = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("not a pid")?;
         // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p, 0) };
         if fd < 0 {
@@ -875,10 +962,15 @@ mod os {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let ms = end.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+                let ms = end
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32;
                 // SAFETY: one live pollfd.
                 let n = unsafe { libc::poll(&mut item, 1, ms) };
-                if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                if n >= 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
                     return mux_agent::parse::poll_shows_exit(n, item.revents);
                 }
             }
@@ -900,7 +992,14 @@ mod os {
                     0,
                 )
             };
-            if r == 0 { Ok(()) } else { Err(format!("pidfd_send_signal: {}", std::io::Error::last_os_error())) }
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "pidfd_send_signal: {}",
+                    std::io::Error::last_os_error()
+                ))
+            }
         }
     }
 }
@@ -921,7 +1020,10 @@ mod os {
     }
 
     pub fn open(pid: u32, kill: bool) -> Result<Exit, String> {
-        let p = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0).ok_or("not a pid")?;
+        let p = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("not a pid")?;
         // SAFETY: kqueue takes nothing and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
@@ -936,7 +1038,16 @@ mod os {
         ev.flags = libc::EV_ADD | libc::EV_ENABLE;
         ev.fflags = libc::NOTE_EXIT;
         // SAFETY: one change, no events out.
-        let r = unsafe { libc::kevent(kq.as_raw_fd(), &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        let r = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
         if r < 0 {
             let e = std::io::Error::last_os_error();
             return Err(if e.raw_os_error() == Some(libc::ESRCH) {
@@ -968,7 +1079,9 @@ mod os {
                 // SAFETY: an all-zero kevent is a valid out value.
                 let mut out: libc::kevent = unsafe { std::mem::zeroed() };
                 // SAFETY: no changes, one event out, a valid timeout.
-                let n = unsafe { libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, &ts) };
+                let n = unsafe {
+                    libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, &ts)
+                };
                 if n > 0 && out.fflags & libc::NOTE_EXIT != 0 {
                     self.seen.store(true, Ordering::SeqCst);
                     return true;
@@ -976,7 +1089,9 @@ mod os {
                 if n == 0 || Instant::now() >= end {
                     return false;
                 }
-                if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                if n < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
                     return false;
                 }
             }
@@ -1043,7 +1158,10 @@ mod os {
             if unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) } != 0 {
                 Ok(())
             } else {
-                Err(format!("TerminateProcess: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "TerminateProcess: {}",
+                    std::io::Error::last_os_error()
+                ))
             }
         }
     }

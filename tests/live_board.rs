@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use mux_agent::spawn::{self, Got};
 use private_core::PrivateCore;
-use teardown::Root;
 use serde_json::Value;
+use teardown::Root;
 
 type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
 
@@ -464,7 +464,10 @@ mod pty {
         let dir = root.path().to_path_buf();
         let endpoint = dir.join("c.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
-        let (accepted, closed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (accepted, closed) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let core = {
             let (accepted, closed) = (accepted.clone(), closed.clone());
@@ -497,7 +500,11 @@ mod pty {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
         // The fake answers its version check: a broken fake fails here, not as a board that never drew.
-        let version = bounded::output(std::process::Command::new(&hc).arg("--version"), bounded::LIMIT).unwrap();
+        let version = bounded::output(
+            std::process::Command::new(&hc).arg("--version"),
+            bounded::LIMIT,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&version.stdout).trim(),
             "hc 0.1.22",
@@ -517,7 +524,10 @@ mod pty {
         board.wait("the board", |f| f.contains("alpha"));
         let end = Instant::now() + Duration::from_secs(30);
         while !accepted.load(Ordering::SeqCst) {
-            assert!(Instant::now() < end, "the feed never reached the core's endpoint");
+            assert!(
+                Instant::now() < end,
+                "the feed never reached the core's endpoint"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         let table = mux_agent::proc::host().table().unwrap();
@@ -525,7 +535,9 @@ mod pty {
             .iter()
             .find(|r| {
                 r.ppid == board.pid
-                    && r.argv.as_ref().is_some_and(|a| a.iter().any(|x| x == "feed-guard"))
+                    && r.argv
+                        .as_ref()
+                        .is_some_and(|a| a.iter().any(|x| x == "feed-guard"))
             })
             .map(|r| r.pid)
             .expect("the guard under the board");
@@ -551,8 +563,14 @@ mod pty {
         let untouched = teardown::reach(&endpoint) == teardown::Reach::Accepted;
         let _ = stop.send(());
         core.join().unwrap();
-        assert!(gone.is_empty(), "still running after the board was killed: {gone:?}");
-        assert!(closed.load(Ordering::SeqCst), "the feed's connection to the core never closed");
+        assert!(
+            gone.is_empty(),
+            "still running after the board was killed: {gone:?}"
+        );
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the feed's connection to the core never closed"
+        );
         assert!(untouched, "the core's endpoint was touched");
         assert!(board.ended(), "the killed board was not reaped");
         drop(board);

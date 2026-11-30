@@ -111,7 +111,8 @@ impl Core {
             uptime < 10_000 && socket.starts_with(&self.dir) && is_socket(&socket),
             "the core is not proven this fixture's own: {v}"
         );
-        let link = std::sync::Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
+        let link =
+            std::sync::Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
         if self.link.is_none() {
             self.root.handle().core(link.clone());
             self.link = Some(link);

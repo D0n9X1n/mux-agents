@@ -183,7 +183,10 @@ fn a_crashed_cores_holder_is_ended_through_hc_at_release() {
         .filter(names)
         .map(|r| (r.pid, r.argv))
         .collect();
-    assert!(left.is_empty(), "processes naming the fixture remain: {left:?}");
+    assert!(
+        left.is_empty(),
+        "processes naming the fixture remain: {left:?}"
+    );
 }
 
 // `still_listed` decides by identity, (pid, start) as read before the kill: the same pid and start is still listed, and

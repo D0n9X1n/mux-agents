@@ -48,7 +48,10 @@ pub fn finish(mut child: Spawned, limit: Duration) -> io::Result<ExitStatus> {
             Ok(Waited::Running(c)) if Instant::now() < end => c,
             Ok(Waited::Running(c)) => {
                 let _ = c.end();
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("ran past {limit:?}")));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("ran past {limit:?}"),
+                ));
             }
             Err((c, e)) => {
                 let _ = c.end();
@@ -325,7 +328,9 @@ impl Slot {
     // The exit once reaped (kept, so a later look sees it again); None while the child runs.
     fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         let Some(child) = self.child.take() else {
-            return self.status.ok_or_else(|| io::Error::other("the child was ended and its exit not read"))
+            return self
+                .status
+                .ok_or_else(|| io::Error::other("the child was ended and its exit not read"))
                 .map(Some);
         };
         match child.try_wait() {

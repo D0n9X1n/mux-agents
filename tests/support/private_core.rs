@@ -54,7 +54,10 @@ impl PrivateCore {
     /// A core in `dir`, which must be inside a live teardown root (a panic otherwise).
     pub fn new(bin: PathBuf, dir: &Path, path: &OsStr) -> Self {
         let root = teardown::Handle::of(dir).unwrap_or_else(|| {
-            panic!("a private core runs only inside a teardown root: {}", dir.display())
+            panic!(
+                "a private core runs only inside a teardown root: {}",
+                dir.display()
+            )
         });
         // Short: a holder's socket, `<dir>/run/herdr-core/<session>.holder.<id>.sock`, must fit a Unix socket path.
         let session = format!("mt-{}", mux_agent::util::hex_id().unwrap());
@@ -119,7 +122,10 @@ impl PrivateCore {
         }
     }
     fn os_env(&self) -> Vec<(OsString, OsString)> {
-        self.env.iter().map(|(k, v)| (OsString::from(k), v.clone())).collect()
+        self.env
+            .iter()
+            .map(|(k, v)| (OsString::from(k), v.clone()))
+            .collect()
     }
     pub fn apply(&self, c: &mut Command) {
         c.env_clear().envs(self.env.iter().cloned());
@@ -174,7 +180,10 @@ impl PrivateCore {
     /// those members' terminals gone: a Lost member. Each client is gone from the process table before the core starts
     /// again: a killed client still listed, its argv naming its conversation, is what `up` would name as its holder.
     pub fn kill_hard_with(&mut self, terminals: &[(u32, Option<i64>)]) {
-        let link = self.link.clone().expect("kill_hard of a core this fixture never started");
+        let link = self
+            .link
+            .clone()
+            .expect("kill_hard of a core this fixture never started");
         let core = teardown::CoreLink::status(link.as_ref())
             .expect("core status")
             .expect("a running core")
@@ -182,7 +191,9 @@ impl PrivateCore {
         let pids: Vec<u32> = std::iter::once(core)
             .chain(kill_order(terminals).into_iter().map(|(pid, _)| pid))
             .collect();
-        self.root.crash(&pids).unwrap_or_else(|e| panic!("crash of {pids:?}: {e}"));
+        self.root
+            .crash(&pids)
+            .unwrap_or_else(|e| panic!("crash of {pids:?}: {e}"));
         let clients: Vec<(u32, Option<i64>)> = terminals
             .chunks(2)
             .map(|pair| pair[0])

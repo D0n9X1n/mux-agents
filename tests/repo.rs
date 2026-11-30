@@ -4931,7 +4931,9 @@ fn fixture_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
             }
             let end = literal_end(b, quote).expect("a string starts at its quote");
             let body = &code[quote + 1..end.saturating_sub(1)];
-            let Some(letters) = body.strip_prefix("mx") else { continue };
+            let Some(letters) = body.strip_prefix("mx") else {
+                continue;
+            };
             let len = letters.bytes().take_while(u8::is_ascii_lowercase).count();
             if letters[len..] != *"-" {
                 continue;
@@ -5055,13 +5057,19 @@ fn the_leftover_drift_check_sees_a_missing_prefix_or_root() {
         "let c = parent.child(\"mxz-\");",
     ] {
         let found = drift(src, &prefixes, &roots);
-        assert!(found.len() == 1 && found[0].contains("mxz-"), "{src}: {found:?}");
+        assert!(
+            found.len() == 1 && found[0].contains("mxz-"),
+            "{src}: {found:?}"
+        );
     }
     let made = "let r = teardown::Root::make(\"mxb-\");";
     assert_eq!(drift(made, &prefixes, &roots), Vec::<String>::new());
     let (_, tmp_only_roots) = lists(&[], &["/tmp"]);
     let found = drift(made, &prefixes, &tmp_only_roots);
-    assert!(found.len() == 1 && found[0].contains("the root temp_dir"), "{found:?}");
+    assert!(
+        found.len() == 1 && found[0].contains("the root temp_dir"),
+        "{found:?}"
+    );
     let clean = "// format!(\"mxz-{}\")\nlet s = \"mxz-1\";\nlet d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
     assert_eq!(drift(clean, &prefixes, &roots), Vec::<String>::new());
 }

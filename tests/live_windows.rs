@@ -455,7 +455,10 @@ impl Drop for Live {
             ));
         }
         if !core_stopped {
-            let message = format!("private core stop failed; fixture kept at {}", self.dir.display());
+            let message = format!(
+                "private core stop failed; fixture kept at {}",
+                self.dir.display()
+            );
             if std::thread::panicking() {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "{message}");
@@ -985,7 +988,8 @@ fn private_core_windows() {
     }
     // The core is found by its own session's pipe alone: no pane is given an HC_SOCKET.
     assert!(
-        !env.lines().any(|l| l.to_ascii_uppercase().starts_with("HC_SOCKET=")),
+        !env.lines()
+            .any(|l| l.to_ascii_uppercase().starts_with("HC_SOCKET=")),
         "a pane has HC_SOCKET"
     );
     let link = live.core.link().expect("a started core");

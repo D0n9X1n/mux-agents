@@ -47,13 +47,24 @@ fn compiles(dir: &Path, body: &str) -> (bool, String) {
     std::fs::write(&sample, text).unwrap();
     let out = bounded::output(
         std::process::Command::new("rustc")
-            .args(["--edition", "2024", "--crate-type", "lib", "--emit", "metadata", "-o"])
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "metadata",
+                "-o",
+            ])
             .arg(dir.join("sample.rmeta"))
             .arg(&sample),
         bounded::LIMIT,
     )
     .expect("rustc runs");
-    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 // A reaped child can never be killed: a wait consumes the `Spawned`, so a kill after it does not compile, while a kill
@@ -70,7 +81,10 @@ fn spawned_cannot_kill_after_a_wait() {
         dir.path(),
         "pub fn after(mut s: Spawned) { let _ = s.wait(); let _ = s.kill_unreaped(); }",
     );
-    assert!(!ok && said.contains("E0382"), "a kill after a wait compiled: {said}");
+    assert!(
+        !ok && said.contains("E0382"),
+        "a kill after a wait compiled: {said}"
+    );
 }
 
 use std::collections::{HashMap, VecDeque};
@@ -195,7 +209,10 @@ impl Watch for FakeWatch {
 
 impl ProcOs for FakeOs {
     fn watch(&self, pid: u32, kill: bool) -> Result<Box<dyn Watch>, String> {
-        say(&self.log, format!("watch {pid}{}", if kill { " kill" } else { "" }));
+        say(
+            &self.log,
+            format!("watch {pid}{}", if kill { " kill" } else { "" }),
+        );
         Ok(Box::new(FakeWatch {
             log: self.log.clone(),
             pid,
@@ -325,7 +342,10 @@ fn a_stop_failure_keeps_the_folder_and_names_the_pid_and_the_folder() {
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(child)))
         .expect_err("a kept folder must fail the test");
     let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(path.is_dir(), "the folder of a core that would not stop was removed");
+    assert!(
+        path.is_dir(),
+        "the folder of a core that would not stop was removed"
+    );
     assert!(
         message.contains("pid 7") && message.contains(&path.display().to_string()),
         "{message}"
@@ -371,7 +391,11 @@ fn a_handle_on_a_pid_the_core_no_longer_names_keeps_the_folder() {
         .core(FakeCore::new(&w.log, vec![status(7), status(8), status(8)]));
     let why = kept(&root.release());
     assert!(why.contains("pid 7"), "{why}");
-    assert!(!said(&w.log).contains(&"stop".to_string()), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).contains(&"stop".to_string()),
+        "{:?}",
+        said(&w.log)
+    );
     assert_eq!(root.release(), Verdict::Gone);
 }
 
@@ -482,7 +506,10 @@ fn reader(rows: io::Result<Vec<mux_agent::proc::Row>>, reach: Reach) -> TableHol
 // A table that cannot be read is no proof that nothing holds the folder.
 #[test]
 fn a_failed_holder_read_keeps_the_folder() {
-    let r = reader(Err(io::Error::other("proc_listallpids failed")), Reach::Refused);
+    let r = reader(
+        Err(io::Error::other("proc_listallpids failed")),
+        Reach::Refused,
+    );
     let why = r.settle(&spellings()).expect_err("a failed read passed");
     assert!(why.contains("proc_listallpids failed"), "{why}");
 }
@@ -499,11 +526,18 @@ fn the_holder_read_counts_what_names_the_root_or_cannot_be_read() {
         row(6, "sh", Some(&["sh", &deeper])),
         row(7, "herdr-core", Some(&["herdr-core", "server"])),
     ];
-    assert_eq!(reader(Ok(clean.clone()), Reach::Refused).settle(&sp), Ok(()));
+    assert_eq!(
+        reader(Ok(clean.clone()), Reach::Refused).settle(&sp),
+        Ok(())
+    );
     let socket = p("/t/mxt-1/run/h.holder.1.sock");
     let home = format!("HOME={}", p("/t/mxt-1/home"));
     let mut by_argv = clean.clone();
-    by_argv.push(row(9, "herdr-core", Some(&["herdr-core", "hold", "--socket", &socket])));
+    by_argv.push(row(
+        9,
+        "herdr-core",
+        Some(&["herdr-core", "hold", "--socket", &socket]),
+    ));
     let mut by_value = clean.clone();
     by_value.push(row(9, "env", Some(&["env", &home])));
     let mut by_path = clean.clone();
@@ -521,7 +555,9 @@ fn the_holder_read_counts_what_names_the_root_or_cannot_be_read() {
         ("an unreadable herdr-core", unreadable),
         ("an unreadable HC.EXE", unreadable_hc),
     ] {
-        let why = reader(Ok(rows), Reach::Refused).settle(&sp).expect_err(what);
+        let why = reader(Ok(rows), Reach::Refused)
+            .settle(&sp)
+            .expect_err(what);
         assert!(why.contains("pid 9"), "{what}: {why}");
     }
     for reach in [Reach::Accepted, Reach::Unknown] {
@@ -546,9 +582,22 @@ fn crash_opens_each_handle_and_checks_its_start_before_the_signal() {
     assert_eq!(
         said(&w.log),
         [
-            "status", "list", "start 7", "watch 7 kill", "start 7", "start 11", "watch 11 kill",
-            "start 11", "status", "list", "exited 7", "signal 7", "exited 7", "exited 11",
-            "signal 11", "exited 11"
+            "status",
+            "list",
+            "start 7",
+            "watch 7 kill",
+            "start 7",
+            "start 11",
+            "watch 11 kill",
+            "start 11",
+            "status",
+            "list",
+            "exited 7",
+            "signal 7",
+            "exited 7",
+            "exited 11",
+            "signal 11",
+            "exited 11"
         ]
     );
     w.exits.store(true, Ordering::SeqCst);
@@ -561,7 +610,10 @@ fn crash_refuses_a_pid_the_core_does_not_name() {
     w.exits.store(false, Ordering::SeqCst);
     let root = w.root();
     root.handle().core(FakeCore::new(&w.log, vec![status(7)]));
-    let why = root.handle().crash(&[7, 12]).expect_err("a pid no reply names");
+    let why = root
+        .handle()
+        .crash(&[7, 12])
+        .expect_err("a pid no reply names");
     assert!(why.contains("pid 12"), "{why}");
     let acted = said(&w.log)
         .into_iter()
@@ -575,12 +627,19 @@ fn crash_refuses_a_pid_the_core_does_not_name() {
 fn crash_refuses_a_pid_whose_start_changed() {
     let w = World::new();
     w.exits.store(false, Ordering::SeqCst);
-    w.starts.lock().unwrap().insert(7, VecDeque::from([100, 200]));
+    w.starts
+        .lock()
+        .unwrap()
+        .insert(7, VecDeque::from([100, 200]));
     let root = w.root();
     root.handle().core(FakeCore::new(&w.log, vec![status(7)]));
     let why = root.handle().crash(&[7]).expect_err("a changed start");
     assert!(why.contains("start changed"), "{why}");
-    assert!(!said(&w.log).iter().any(|l| l.starts_with("signal")), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).iter().any(|l| l.starts_with("signal")),
+        "{:?}",
+        said(&w.log)
+    );
     w.exits.store(true, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
 }
@@ -590,9 +649,16 @@ fn crash_refuses_a_pid_whose_exit_is_queued() {
     let w = World::new();
     let root = w.root();
     root.handle().core(FakeCore::new(&w.log, vec![status(7)]));
-    let why = root.handle().crash(&[7]).expect_err("an exit already queued");
+    let why = root
+        .handle()
+        .crash(&[7])
+        .expect_err("an exit already queued");
     assert!(why.contains("exit"), "{why}");
-    assert!(!said(&w.log).iter().any(|l| l.starts_with("signal")), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).iter().any(|l| l.starts_with("signal")),
+        "{:?}",
+        said(&w.log)
+    );
     assert_eq!(root.release(), Verdict::Gone);
 }
 
@@ -616,8 +682,13 @@ fn a_real_watch_that_saw_the_exit_refuses_the_signal() {
         .expect("a handle on a running child");
     assert!(!watch.exited(Duration::ZERO), "an exit seen while it runs");
     drop(child.stdin());
-    assert!(watch.exited(Duration::from_secs(60)), "the child never exited");
-    let why = watch.signal().expect_err("signalled a process whose exit was seen");
+    assert!(
+        watch.exited(Duration::from_secs(60)),
+        "the child never exited"
+    );
+    let why = watch
+        .signal()
+        .expect_err("signalled a process whose exit was seen");
     assert!(why.contains("exit"), "{why}");
     child.wait().unwrap();
 }
@@ -630,10 +701,16 @@ fn a_stop_mid_test_runs_the_one_proof_and_keeps_the_folder() {
     let core = FakeCore::new(&w.log, vec![status(7)]);
     root.handle().core(core.clone());
     assert_eq!(root.handle().stop_core(core.as_ref()), Ok(()));
-    assert_eq!(said(&w.log), ["status", "watch 7", "status", "stop", "exited 7"]);
+    assert_eq!(
+        said(&w.log),
+        ["status", "watch 7", "status", "stop", "exited 7"]
+    );
     assert!(root.path().is_dir());
     core.stop_fails.store(true, Ordering::SeqCst);
-    let why = root.handle().stop_core(core.as_ref()).expect_err("a failed stop");
+    let why = root
+        .handle()
+        .stop_core(core.as_ref())
+        .expect_err("a failed stop");
     assert!(why.contains("pid 7"), "{why}");
     core.stop_fails.store(false, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
@@ -657,14 +734,20 @@ fn a_gone_core_whose_holders_remain_is_started_and_stopped_through_hc() {
     let from = seen.iter().position(|l| l == "start").expect("no start");
     assert_eq!(
         seen[from..],
-        ["start", "status", "watch 8", "status", "stop", "exited 8", "holders"],
+        [
+            "start", "status", "watch 8", "status", "stop", "exited 8", "holders"
+        ],
         "{seen:?}"
     );
     let w = World::new();
     let root = w.root();
     root.handle().core(FakeCore::new(&w.log, vec![gone]));
     assert_eq!(root.release(), Verdict::Gone);
-    assert!(!said(&w.log).contains(&"start".to_string()), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).contains(&"start".to_string()),
+        "{:?}",
+        said(&w.log)
+    );
 }
 
 // A start counts only for a core it started just now: hc reports an uptime under 10 s. A core that was already running
@@ -693,11 +776,24 @@ fn a_holder_naming_the_endpoint_holds_the_root() {
     };
     let ours = r"\\.\pipe\mt-0a1b.holder.77.sock";
     let theirs = r"\\.\pipe\mt-0a1bc.holder.77.sock";
-    let clean = vec![row(5, "herdr-core.exe", Some(&["herdr-core.exe", "hold", "--socket", theirs]))];
-    assert_eq!(reader(Ok(clean.clone()), Reach::Refused).settle(&sp), Ok(()));
+    let clean = vec![row(
+        5,
+        "herdr-core.exe",
+        Some(&["herdr-core.exe", "hold", "--socket", theirs]),
+    )];
+    assert_eq!(
+        reader(Ok(clean.clone()), Reach::Refused).settle(&sp),
+        Ok(())
+    );
     let mut held = clean;
-    held.push(row(9, "herdr-core.exe", Some(&["herdr-core.exe", "hold", "--socket", ours])));
-    let why = reader(Ok(held), Reach::Refused).settle(&sp).expect_err("a holder of the pipe");
+    held.push(row(
+        9,
+        "herdr-core.exe",
+        Some(&["herdr-core.exe", "hold", "--socket", ours]),
+    ));
+    let why = reader(Ok(held), Reach::Refused)
+        .settle(&sp)
+        .expect_err("a holder of the pipe");
     assert!(why.contains("pid 9"), "{why}");
 }
 
@@ -712,11 +808,17 @@ fn a_folder_finds_the_deepest_live_root_that_holds_it() {
     std::fs::create_dir(&inner).unwrap();
     let found = teardown::Handle::of(&inner).expect("the child root");
     assert_eq!(found.path(), child.path());
-    assert_eq!(teardown::Handle::of(&parent.join("x")).unwrap().path(), parent.path());
+    assert_eq!(
+        teardown::Handle::of(&parent.join("x")).unwrap().path(),
+        parent.path()
+    );
     let elsewhere = parent.path().with_file_name("mxt-not-a-root");
     assert!(teardown::Handle::of(&elsewhere).is_none());
     assert_eq!(child.release(), Verdict::Gone);
-    assert_eq!(teardown::Handle::of(&parent.join("x")).unwrap().path(), parent.path());
+    assert_eq!(
+        teardown::Handle::of(&parent.join("x")).unwrap().path(),
+        parent.path()
+    );
     drop(child);
     assert_eq!(parent.release(), Verdict::Gone);
     assert!(teardown::Handle::of(&parent.join("x")).is_none());
@@ -734,7 +836,11 @@ fn crash_sends_nothing_to_a_pid_that_exits_with_an_earlier_one() {
     // Pid 11 exits as soon as pid 7 is signalled.
     w.cascade.store(true, Ordering::SeqCst);
     assert_eq!(root.handle().crash(&[7, 11]), Ok(()));
-    assert!(!said(&w.log).contains(&"signal 11".to_string()), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).contains(&"signal 11".to_string()),
+        "{:?}",
+        said(&w.log)
+    );
     assert_eq!(root.release(), Verdict::Gone);
 }
 
@@ -769,7 +875,12 @@ fn a_second_link_for_an_endpoint_replaces_the_first() {
     root.handle().core(second.clone());
     let why = kept(&root.release());
     assert!(why.contains("pid 7"), "{why}");
-    assert_eq!(said(&w.log).iter().filter(|l| *l == "stop").count(), 1, "{:?}", said(&w.log));
+    assert_eq!(
+        said(&w.log).iter().filter(|l| *l == "stop").count(),
+        1,
+        "{:?}",
+        said(&w.log)
+    );
     second.stop_fails.store(false, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
 }
@@ -783,5 +894,9 @@ fn holders_that_leave_by_themselves_start_no_core() {
     w.held.store(true, Ordering::SeqCst);
     w.fade.store(true, Ordering::SeqCst);
     assert_eq!(root.release(), Verdict::Gone);
-    assert!(!said(&w.log).contains(&"start".to_string()), "{:?}", said(&w.log));
+    assert!(
+        !said(&w.log).contains(&"start".to_string()),
+        "{:?}",
+        said(&w.log)
+    );
 }
