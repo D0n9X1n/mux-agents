@@ -25,7 +25,8 @@ pub fn standby_main(args: &[String], clock: &dyn crate::ctx::Clock) -> Option<u8
 }
 
 /// `new-session` of `name` for its core in `folder` (its own argument, never part of a command string; a canonical
-/// absolute folder), its first pane the inert `standby` launch, in one sequence with the mark (`@swarm-session
+/// absolute folder), with `MUX_AGENTS_STATE` the opener's state root (so `mark` in its panes reads the spec `open`
+/// wrote, whatever root the server's own environment names), its first pane the inert `standby` launch, in one sequence with the mark (`@swarm-session
 /// <core>`), `destroy-unattached off`, the first window's `remain-on-exit off` and the pane's token (`@swarm-nonce`);
 /// `-P -F '#{pane_id}'` prints the first pane's id alone. None when the name, the core, the folder or the token is not
 /// one.
@@ -33,6 +34,7 @@ pub fn create_first(
     name: &str,
     core: &str,
     folder: &str,
+    state_root: &str,
     standby: &Launch,
     nonce: &str,
 ) -> Option<Vec<OsString>> {
@@ -40,11 +42,13 @@ pub fn create_first(
         || !crate::session::is_core_name(core)
         || !crate::session::quote::is_nonce(nonce)
         || !crate::session::is_folder(std::path::Path::new(folder))
+        || !crate::session::is_folder(std::path::Path::new(state_root))
     {
         return None;
     }
     let target = format!("={name}:");
     let env = format!("HC_SESSION={core}");
+    let state = format!("MUX_AGENTS_STATE={state_root}");
     let args = [
         "new-session",
         "-d",
@@ -57,6 +61,8 @@ pub fn create_first(
         folder,
         "-e",
         &env,
+        "-e",
+        &state,
         standby.line(),
         ";",
         "set-option",
@@ -462,7 +468,7 @@ mod tests {
             strs(&mark("eng")),
             ["show-options", "-q", "-v", "-t", "=eng:", "@swarm-session"]
         );
-        let c = create_first("eng", "sw-0123abcd", "/w", &inert(), NONCE).unwrap();
+        let c = create_first("eng", "sw-0123abcd", "/w", "/s", &inert(), NONCE).unwrap();
         assert!(
             strs(&c)
                 .windows(5)
@@ -481,10 +487,10 @@ mod tests {
     // `remain-on-exit off` and the pane's token are set in one sequence, which reports the pane id alone.
     #[test]
     fn the_first_pane_is_an_inert_standby_with_its_token_in_one_sequence() {
-        let c = create_first("eng", "sw-0123abcd", "/w/web app", &inert(), NONCE).unwrap();
+        let c = create_first("eng", "sw-0123abcd", "/w/web app", "/s", &inert(), NONCE).unwrap();
         let c = strs(&c);
         assert_eq!(
-            &c[..13],
+            &c[..15],
             [
                 "new-session",
                 "-d",
@@ -497,6 +503,8 @@ mod tests {
                 "/w/web app",
                 "-e",
                 "HC_SESSION=sw-0123abcd",
+                "-e",
+                "MUX_AGENTS_STATE=/s",
                 inert().line(),
                 ";"
             ]
@@ -512,10 +520,11 @@ mod tests {
                 "{want:?} in {c:?}"
             );
         }
-        assert!(create_first("eng", "sw-0123abcd", "/w", &inert(), "swn-x").is_none());
-        assert!(create_first("Eng", "sw-0123abcd", "/w", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-1", "/w", &inert(), NONCE).is_none());
-        assert!(create_first("eng", "sw-0123abcd", "w/x", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "/w", "/s", &inert(), "swn-x").is_none());
+        assert!(create_first("Eng", "sw-0123abcd", "/w", "/s", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-1", "/w", "/s", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "w/x", "/s", &inert(), NONCE).is_none());
+        assert!(create_first("eng", "sw-0123abcd", "/w", "s", &inert(), NONCE).is_none());
     }
 
     // The pane id `-P` printed is only a target: `%` and digits on its one line, or nothing.
