@@ -26,9 +26,10 @@
 //!   the files of its own n, the last line's output winning.
 //! - A command line is mux-agent's arguments split on tabs; `{pid}`, `{sid}` and `{dir}` in them are replaced by
 //!   this client's pid, session id and `$MUX_IT_DIR`. It runs with stdin closed, in the client's cwd and env.
-//! - The command line `@detach` (Unix) runs no mux-agent: it starts `/bin/sleep 600` as this client's child in a session
-//!   of its own with SIGHUP ignored, so a pane's hangup never reaches it, and answers `{"pid": <its pid>}`. It is a
-//!   descendant that outlives its pane; whoever starts one kills it.
+//! - The command line `@detach` (Unix) runs no mux-agent: it starts a waiter as this client's child in a session of
+//!   its own with SIGHUP ignored, so a pane's hangup never reaches it, and answers `{"pid": <its pid>}`. It is a
+//!   descendant that outlives its pane and client. Nothing signals it: it ends by itself once `$MUX_IT_DIR/quit`
+//!   appears (checked every 200 ms), and after `DETACH_CAP` at the latest.
 //! - The command line `@say\t<text>` runs no mux-agent: it prints `<text>` and a newline on the client's own stdout (its
 //!   terminal, which hc keeps) and answers `{"ok": true}`. The client prints nothing else, at start or after.
 //! - The command line `@sleep\t<ms>` runs no mux-agent: it sleeps `<ms>` and answers `{"slept": <ms>}`. A line
@@ -312,7 +313,7 @@ impl Runner {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             (json!({"slept": ms}).to_string().into_bytes(), Vec::new(), 0)
         } else if args == ["@detach"] {
-            match detach() {
+            match detach(&self.dir) {
                 Ok(pid) => (json!({"pid": pid}).to_string().into_bytes(), Vec::new(), 0),
                 Err(e) => (Vec::new(), format!("fake-client: {e}\n").into_bytes(), -1),
             }
@@ -333,14 +334,25 @@ impl Runner {
     }
 }
 
-/// `/bin/sleep 600` as this client's child, in its own session (no controlling terminal, so no hangup from the pane)
-/// with SIGHUP ignored besides; its pid. Never waited for: it outlives this client.
+/// How long a detached waiter lives at most when no `quit` file ever appears.
+const DETACH_CAP: Duration = Duration::from_secs(120);
+
+/// A waiter as this client's child, in its own session (no controlling terminal, so no hangup from the pane) with
+/// SIGHUP ignored besides; its pid. It ends by itself with `<dir>/quit`, or at `DETACH_CAP`. Never waited for: it
+/// outlives this client.
 #[cfg(unix)]
-fn detach() -> std::io::Result<u32> {
+fn detach(dir: &Path) -> std::io::Result<u32> {
     use std::os::unix::process::CommandExt;
-    let mut command = Command::new("/bin/sleep");
+    let rounds = (DETACH_CAP.as_millis() / 200).to_string();
+    let mut command = Command::new("/bin/sh");
     command
-        .arg("600")
+        .args([
+            "-c",
+            r#"i=0; while [ ! -e "$1/quit" ] && [ "$i" -lt "$2" ]; do sleep 0.2; i=$((i+1)); done"#,
+            "detached",
+        ])
+        .arg(dir)
+        .arg(rounds)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -354,12 +366,12 @@ fn detach() -> std::io::Result<u32> {
             Ok(())
         });
     }
-    // Its own `sleep 600` is its end; the watchdog bounds it to the same while this client runs.
-    Ok(bounded::spawn(&mut command, Duration::from_secs(600))?.id())
+    // It ends by itself; the watchdog bounds it to a little more while this client runs.
+    Ok(bounded::spawn(&mut command, DETACH_CAP + Duration::from_secs(10))?.id())
 }
 
 #[cfg(not(unix))]
-fn detach() -> std::io::Result<u32> {
+fn detach(_: &Path) -> std::io::Result<u32> {
     Err(std::io::Error::other("@detach is Unix only"))
 }
 
