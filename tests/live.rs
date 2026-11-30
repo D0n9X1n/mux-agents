@@ -379,8 +379,9 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
         ] {
             server.call(&["set-environment", "-g", k, v]);
         }
-        let create = open::create("eng", "sw-0123abcd", "sh");
-        server.call(&create.iter().map(String::as_str).collect::<Vec<_>>());
+        let first = mux_agent::session::panes::Launch::new(&["sh"], false).unwrap();
+        let create = open::create("eng", "sw-0123abcd", &first);
+        server.call_os(&create);
         assert_eq!(
             server
                 .call(&["show-options", "-v", "-t", "=eng:", "@swarm-session"])
@@ -398,13 +399,13 @@ fn open_makes_a_marked_session_and_leaves_only_its_core() {
                 }
                 None => list.push("-g"),
             }
-            let names = open::hc_names(&server.call(&list));
-            let scrub = open::scrub(&names, session);
+            let vars = open::hc_vars(server.call(&list).as_bytes(), false);
+            let scrub = open::scrub(&vars, session.map(|s| (s, "sw-0123abcd")), false);
             if !scrub.is_empty() {
-                server.call(&scrub.iter().map(String::as_str).collect::<Vec<_>>());
+                server.call_os(&scrub);
             }
         }
-        let global = open::hc_names(&server.call(&["show-environment", "-g"]));
+        let global = open::hc_vars(server.call(&["show-environment", "-g"]).as_bytes(), false);
         assert!(global.is_empty(), "{mux:?}: global HC_* left: {global:?}");
         let env = dir.join("window-env");
         server.call(&[
@@ -438,20 +439,19 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
         let Some(server) = Server::start(mux, &dir) else {
             continue;
         };
+        // The production builders: exact-name lookup and the mark read.
         let look = |name: &str| {
+            let has: Vec<String> = open::has_session(name)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
             let exists = server
-                .try_call(&["has-session", "-t", &format!("={name}")])
+                .try_call(&has.iter().map(String::as_str).collect::<Vec<_>>())
                 .status
                 .success();
             let marked = exists.then(|| {
-                server
-                    .call(&[
-                        "show-options",
-                        "-qv",
-                        "-t",
-                        &format!("={name}:"),
-                        "@swarm-session",
-                    ])
+                String::from_utf8(server.call_os(&open::mark_of(name)))
+                    .unwrap()
                     .trim()
                     .to_string()
             });
@@ -464,8 +464,9 @@ fn open_finds_only_its_own_marked_session_by_exact_name() {
         server.call(&["new-session", "-d", "-s", "eng", "sh"]);
         assert!(matches!(look("eng"), Found::Refused(_)), "{mux:?}");
         server.call(&["kill-session", "-t", "=eng"]);
-        let create = open::create("eng", "sw-0123abcd", "sh");
-        server.call(&create.iter().map(String::as_str).collect::<Vec<_>>());
+        let first = mux_agent::session::panes::Launch::new(&["sh"], false).unwrap();
+        let create = open::create("eng", "sw-0123abcd", &first);
+        server.call_os(&create);
         assert_eq!(look("eng"), Found::Ours, "{mux:?}");
         ran += 1;
     }

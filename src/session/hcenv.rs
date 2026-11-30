@@ -39,8 +39,13 @@ pub fn env_for(
 }
 
 /// Why the core that answered is not the session's: `server status` output (None when it failed) against the
-/// registered id.
-pub fn check_core(session: &Session, status: Option<&str>) -> Result<(), String> {
+/// registered id. `default` answering with a named session's core id is that session's core reached through an
+/// exported `HC_SOCKET`, never the user's own: refused too.
+pub fn check_core(
+    session: &Session,
+    status: Option<&str>,
+    registered: &[Session],
+) -> Result<(), String> {
     let id = status
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok())
         .and_then(|v| v["core"]["id"].as_str().map(String::from));
@@ -55,6 +60,13 @@ pub fn check_core(session: &Session, status: Option<&str>) -> Result<(), String>
             short(&id),
             short(&session.core_id)
         )),
+        Some(id) if session.core.is_none() => match aliases(&id, registered) {
+            Some(named) => Err(format!(
+                "default reaches session {}'s core, not the user's own",
+                named.name
+            )),
+            None => Ok(()),
+        },
         Some(_) => Ok(()),
     }
 }
@@ -194,18 +206,48 @@ mod tests {
     fn the_core_must_be_the_registered_one() {
         let s = named();
         assert_eq!(
-            check_core(&s, Some(r#"{"core":{"id":"aaaa1111bbbb2222"},"pid":1}"#)),
+            check_core(
+                &s,
+                Some(r#"{"core":{"id":"aaaa1111bbbb2222"},"pid":1}"#),
+                &[]
+            ),
             Ok(())
         );
-        let other = check_core(&s, Some(r#"{"core":{"id":"ffff0000"}}"#)).unwrap_err();
+        let other = check_core(&s, Some(r#"{"core":{"id":"ffff0000"}}"#), &[]).unwrap_err();
         assert!(other.contains("another core"), "{other}");
         assert!(
-            check_core(&s, None)
+            check_core(&s, None, &[])
                 .unwrap_err()
                 .contains("does not answer")
         );
-        assert!(check_core(&s, Some("{}")).is_err());
-        assert!(check_core(&s, Some("not json")).is_err());
+        assert!(check_core(&s, Some("{}"), &[]).is_err());
+        assert!(check_core(&s, Some("not json"), &[]).is_err());
+    }
+
+    // The default/alias check is the core check's: `default` answering with a named session's core id is refused
+    // there, whatever the caller does with the result.
+    #[test]
+    fn default_reaching_a_named_core_is_refused_by_the_core_check() {
+        let d = Session {
+            name: "default".into(),
+            core_id: "aaaa1111bbbb2222".into(),
+            ..Session::default()
+        };
+        let registered = [named()];
+        let st = Some(r#"{"core":{"id":"aaaa1111bbbb2222"}}"#);
+        let why = check_core(&d, st, &registered).unwrap_err();
+        assert!(why.contains("eng"), "{why}");
+        // A named session answering with its own id is not an alias of itself.
+        assert_eq!(check_core(&named(), st, &registered), Ok(()));
+        // Default on a core no named session has: fine.
+        let mine = Session {
+            core_id: "cccc".into(),
+            ..d.clone()
+        };
+        assert_eq!(
+            check_core(&mine, Some(r#"{"core":{"id":"cccc"}}"#), &registered),
+            Ok(())
+        );
     }
 
     #[test]

@@ -343,6 +343,21 @@ impl Server {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// `call` with arguments that need not be UTF-8; the raw output.
+    pub fn call_os(&self, args: &[std::ffi::OsString]) -> Vec<u8> {
+        let mut command = Command::new(&self.bin);
+        if let Some(core) = &self.core {
+            core.apply(&mut command);
+        }
+        let out = crate::support::bounded::output(
+            command.arg("-S").arg(&self.socket).arg("-N").args(args),
+            crate::support::bounded::LIMIT,
+        )
+        .unwrap();
+        assert!(out.status.success(), "{:?} {args:?}: {out:?}", self.mux);
+        out.stdout
+    }
+
     /// One client call to this server, run with the same cleared environment the server started with: a pane
     /// a client call creates must not take the test process's PATH, which lacks `<dir>/bin` and its fake clients.
     pub fn try_call(&self, args: &[&str]) -> Output {
