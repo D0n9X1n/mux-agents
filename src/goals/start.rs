@@ -13,15 +13,31 @@ pub const ROLE: (&str, &str) = ("mux.role", "goal-keeper");
 /// The verb the keeper's terminal runs: `mux-agent goal-keeper <canonical core id>`.
 pub const VERB: &str = "goal-keeper";
 
-/// The `terminal.run` request that starts the keeper of `core_id`, running `exe`.
-pub fn run_request(id: u64, exe: &str, core_id: &str, cwd: &str) -> Value {
+/// The keeper's terminal name: `goal-keeper-` and the first 20 letters and digits of the core id, so it fits hc's
+/// 32-character name (measured schema, hc 0.1.22: 1 to 32 of `a-z 0-9 - _ .`) whatever the id's length.
+pub fn name(core_id: &str) -> String {
+    let id: String = lock_key(core_id)["goal-keeper-".len()..]
+        .chars()
+        .take(20)
+        .collect();
+    format!("goal-keeper-{id}")
+}
+
+/// The `terminal.run` request that starts the keeper of `core_id`, running `exe` in `cwd` with `env` over the core's
+/// own environment (the starter's state root, so the keeper reads the record the starter wrote).
+pub fn run_request(id: u64, exe: &str, core_id: &str, cwd: &str, env: &[(&str, &str)]) -> Value {
+    let env: serde_json::Map<String, Value> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), Value::from(*v)))
+        .collect();
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "terminal.run",
         "params": {
             "argv": [exe, VERB, core_id],
-            "name": lock_key(core_id),
+            "name": name(core_id),
+            "env": env,
             "labels": {ROLE.0: ROLE.1},
             "cwd": cwd,
             "no_parent": true,
@@ -95,15 +111,11 @@ mod tests {
 
     #[test]
     fn the_keeper_starts_hidden_unique_and_outlives_its_starter() {
-        let r = run_request(3, "/x/mux-agent", CORE, "/home/u");
+        let r = run_request(3, "/x/mux-agent", CORE, "/home/u", &[]);
         assert_eq!(r["method"], "terminal.run");
         let p = &r["params"];
         assert_eq!(p["argv"], json!(["/x/mux-agent", "goal-keeper", CORE]));
-        assert_eq!(
-            p["name"],
-            lock_key(CORE),
-            "unique by name, the same as its lock"
-        );
+        assert_eq!(p["name"], name(CORE), "unique by name, one per core");
         assert_eq!(p["labels"], json!({"mux.role": "goal-keeper"}));
         assert!(
             p["labels"].get("herdr.space").is_none(),
@@ -117,6 +129,27 @@ mod tests {
             "a keeper that ends is not replaced by a shell"
         );
         assert!(p.get("line").is_none(), "argv, never a shell line");
+    }
+
+    // hc takes a terminal name of 1 to 32 of `a-z 0-9 - _ .` (measured schema, hc 0.1.22), and a real core id is 32
+    // hex digits: the keeper's name fits whatever the id, and its core's environment reaches it (the state root).
+    #[test]
+    fn the_keepers_name_fits_hc_and_its_state_root_goes_with_it() {
+        let core = "7cbcd7a7178d628b61e3480eb2397328";
+        let r = run_request(3, "/x/mux-agent", core, "/s", &[("MUX_AGENTS_STATE", "/s")]);
+        let name = r["params"]["name"].as_str().unwrap();
+        assert!(
+            (1..=32).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)),
+            "{name}"
+        );
+        assert_eq!(r["params"]["env"], json!({"MUX_AGENTS_STATE": "/s"}));
+        assert_eq!(
+            r["params"]["argv"],
+            json!(["/x/mux-agent", "goal-keeper", core])
+        );
     }
 
     #[test]
