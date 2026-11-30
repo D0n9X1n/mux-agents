@@ -341,6 +341,74 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
     assert!(ran > 0, "no multiplexer was installed");
 }
 
+// Spec B decision 1: `open`'s multiplexer side. The session is made and marked in one sequence with its core; then
+// every HC_* is scrubbed from the global environment (a server copies the starting client's, M0 #8) and from the
+// session's, except the session's own HC_SESSION. A window opened in it afterwards sees only that core.
+#[cfg(unix)]
+#[test]
+fn open_makes_a_marked_session_and_leaves_only_its_core() {
+    use mux_agent::session::open;
+    let mut ran = 0;
+    for mux in Mux::ALL {
+        let dir = Dir::new();
+        let Some(server) = Server::start(mux, &dir) else {
+            continue;
+        };
+        // What a client's environment leaves in a server: another core's variables, globally.
+        for (k, v) in [
+            ("HC_SOCKET", "/elsewhere/h.sock"),
+            ("HC_SESSION", "other"),
+            ("HC_TERMINAL_ID", "t9"),
+        ] {
+            server.call(&["set-environment", "-g", k, v]);
+        }
+        let create = open::create("eng", "sw-0123abcd", "sh");
+        server.call(&create.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            server
+                .call(&["show-options", "-v", "-t", "=eng:", "@swarm-session"])
+                .trim(),
+            "1",
+            "{mux:?}"
+        );
+        for session in [None, Some("eng")] {
+            let mut list = vec!["show-environment"];
+            let target;
+            match session {
+                Some(s) => {
+                    target = format!("={s}:");
+                    list.extend(["-t", target.as_str()]);
+                }
+                None => list.push("-g"),
+            }
+            let names = open::hc_names(&server.call(&list));
+            let scrub = open::scrub(&names, session);
+            if !scrub.is_empty() {
+                server.call(&scrub.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+        }
+        let global = open::hc_names(&server.call(&["show-environment", "-g"]));
+        assert!(global.is_empty(), "{mux:?}: global HC_* left: {global:?}");
+        let env = dir.join("window-env");
+        server.call(&[
+            "new-window",
+            "-d",
+            "-t",
+            "=eng:",
+            &format!("env > '{}'; sleep 30", env.display()),
+        ]);
+        let seen = server.wait("the window's environment", || {
+            std::fs::read_to_string(&env)
+                .ok()
+                .filter(|t| t.contains("PATH="))
+        });
+        let hc: Vec<&str> = seen.lines().filter(|l| l.starts_with("HC_")).collect();
+        assert_eq!(hc, ["HC_SESSION=sw-0123abcd"], "{mux:?}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no multiplexer was installed");
+}
+
 // outcome-2 call 14 (build checklist 4): a child past its bound is killed and refused `TimedOut` well before its own
 // end; a watched child past its bound is killed by its watchdog.
 #[cfg(unix)]
