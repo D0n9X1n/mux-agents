@@ -299,11 +299,11 @@ mod pty {
         ] {
             let fake = Root::make("mxl-");
             let (hc, log) = fake_hc(&fake, start);
-            let started = std::panic::catch_unwind(|| {
-                let mut core = DefaultCore::new(hc.clone());
-                core.start();
-            });
+            let mut core = DefaultCore::new(hc.clone());
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.start()));
             assert!(started.is_err(), "{start}: proven");
+            // Dropped outside the unwind: a root kept by its release fails the test here, not as a note.
+            drop(core);
             let calls = std::fs::read_to_string(&log).unwrap();
             assert!(
                 !calls.contains("server stop"),
@@ -482,6 +482,8 @@ mod pty {
         };
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
+        // The board runs every hc call from HOME: it must exist.
+        std::fs::create_dir(dir.join("home")).unwrap();
         let snapshot = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"alpha","cwd":"/tmp/demo/alpha","state":"live","status":{"app":"claude","state":"working"},"status_ms":0,"turn":0,"labels":{}}]}"#;
         let hc = bin.join("hc");
         std::fs::write(
@@ -494,6 +496,13 @@ mod pty {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The fake answers its version check: a broken fake fails here, not as a board that never drew.
+        let version = bounded::output(std::process::Command::new(&hc).arg("--version"), bounded::LIMIT).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            "hc 0.1.22",
+            "the fake hc: {version:?}"
+        );
         let p = |s: &str| dir.join(s).to_string_lossy().into_owned();
         let env: OsEnv = [
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
