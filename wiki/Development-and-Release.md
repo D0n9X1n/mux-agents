@@ -17,7 +17,7 @@ mux-agents is one Rust crate, `mux-agent`, with two binaries: `mux-agent` (`src/
 | `scripts/release/` | `package.sh` builds, checks and checksums the binaries; `gate.sh` decides whether a tag may be released and whether `dist` may move |
 | `scripts/wiki/` | `publish.sh`, the publisher the Publish wiki workflow runs |
 | `scripts/shell/` | `mux-agents.sh` (bash and zsh) and `mux-agents.ps1` (PowerShell): the `cc` and `gg` shortcuts |
-| `scripts/dev/` | `tmux32.sh` builds tmux 3.2a, `hc.sh` installs the private-test herdr-core in CI, `bench-list.sh` times `list` |
+| `scripts/dev/` | `tmux32.sh` builds tmux 3.2a, `hc.sh` installs the private-test herdr-core in CI, `bench-list.sh` times `list`, `leftovers.sh` lists the test fixture folders a run left behind (`start`, then `check <marker>`; `self-test` runs in CI) |
 | `skills/mux-agents/SKILL.md` | The skill the plugin ships |
 | `hooks.json` | The Copilot CLI hooks: six commands, each a `report` through the shim |
 | `hooks/`, `types/` | The Claude Code `Agents` pane and its state contract |

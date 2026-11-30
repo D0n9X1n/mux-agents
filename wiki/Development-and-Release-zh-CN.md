@@ -17,7 +17,7 @@ mux-agents 是一个 Rust crate `mux-agent`，有两个二进制：`mux-agent`�
 | `scripts/release/` | `package.sh` 构建、校验并为二进制生成校验和；`gate.sh` 决定一个标签能否发布、`dist` 能否移动 |
 | `scripts/wiki/` | `publish.sh`，Publish wiki 工作流运行的发布器 |
 | `scripts/shell/` | `mux-agents.sh`（bash 和 zsh）与 `mux-agents.ps1`（PowerShell）：`cc` 和 `gg` 快捷命令 |
-| `scripts/dev/` | `tmux32.sh` 构建 tmux 3.2a，`hc.sh` 在 CI 中安装私有测试用的 herdr-core，`bench-list.sh` 为 `list` 计时 |
+| `scripts/dev/` | `tmux32.sh` 构建 tmux 3.2a，`hc.sh` 在 CI 中安装私有测试用的 herdr-core，`bench-list.sh` 为 `list` 计时，`leftovers.sh` 列出一次运行留下的测试夹具文件夹（先 `start`，再 `check <marker>`；`self-test` 在 CI 中运行） |
 | `skills/mux-agents/SKILL.md` | 插件附带的技能 |
 | `hooks.json` | Copilot CLI 钩子：六条命令，每条都经 shim 运行一次 `report` |
 | `hooks/`, `types/` | Claude Code 的 `Agents` 面板及其状态契约 |

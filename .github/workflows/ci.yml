@@ -269,6 +269,8 @@ jobs:
         run: sh tests/release.sh
       - name: Wiki publisher tests
         run: sh tests/wiki.sh
+      - name: Leftover check self-test
+        run: sh scripts/dev/leftovers.sh self-test
       # The real one-line upgrade: marketplace update, then plugin update, moves an installed mux-agents to a new
       # version; the marketplace is served from a local repository, so every git fetch stays on the runner.
       - name: Install Claude Code 2.1.310
