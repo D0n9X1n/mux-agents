@@ -152,6 +152,13 @@ fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static st
     if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
         return Err(NOT_PRIVATE);
     }
+    // An extended ACL (macOS: any ACE; Linux: a named user or group, a mask or a default) can let another user write
+    // a file whose mode bits say it is private: any extended entry refuses, and an ACL that cannot be read refuses.
+    // Read by the path the handle was opened from, after the open refused a final link.
+    match crate::state::acl::read(path) {
+        Ok(acl) if !acl.extended => {}
+        _ => return Err(NOT_PRIVATE),
+    }
     let max = crate::state::fs::STATE_MAX;
     let mut bytes = Vec::new();
     if file.take(max + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > max {
@@ -615,6 +622,20 @@ mod open_tests {
         }
         // The same file, private again: run.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // macOS: a 0600 spec whose ACL lets another user write it is not private either: refused.
+        #[cfg(target_os = "macos")]
+        {
+            crate::state::private_unix::tests::chmod_a(&path, "everyone allow write");
+            let (code, why) = run(&r.0).unwrap();
+            assert_eq!(code, 2, "an ACL: {why}");
+            assert!(why.contains("not a private file"), "an ACL: {why}");
+            let status = std::process::Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "chmod -N");
+        }
         let path_s = path.to_str().unwrap().to_string();
         let mut ran = false;
         let here = Some(Place {
