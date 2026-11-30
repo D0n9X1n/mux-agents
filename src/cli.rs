@@ -1186,6 +1186,22 @@ mod tests {
         }
     }
 
+    // A background session that inherited an hc terminal's address it is not in (a stale HC_TERMINAL_ID, no TMUX or
+    // RMUX): the hc proof fails, and the placing verbs name the background session, not `herdr`.
+    #[test]
+    fn a_stale_hc_terminal_in_a_background_session_refuses_background() {
+        for verb in ["sidebar", "spawn", "placement", "focus"] {
+            let mut w = background_world(false);
+            w.ctx.env = crate::ctx::Env::from_pairs([("HC_TERMINAL_ID", "t7")]);
+            let (code, out) = call(&w, &valid_call(verb));
+            assert!(
+                code == 1 && out.contains(r#""check":"background""#),
+                "{verb}: {out}"
+            );
+            assert!(w.fakes.mux_calls().is_empty(), "{verb}");
+        }
+    }
+
     // The SessionStart hook's `sidebar -Auto -Quiet` in a background session: nothing printed, exit 0, nothing placed.
     #[test]
     fn the_session_start_bar_is_silent_in_a_background_session() {
