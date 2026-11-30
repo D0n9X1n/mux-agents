@@ -3059,6 +3059,49 @@ exec claude --dangerously-skip-permissions
         );
     }
 
+    // A Claude Code background session runs under `claude --bg-pty-host`, never below a pane, and its environment has no
+    // pane variables: mux-agent run by it refuses `background`, read from the real process table, and places nothing.
+    // The step that refusal names, `sidebar` run by the person from a shell pane of the window where they view the
+    // session, opens the bar in that window.
+    fn background_session_refuses_and_its_viewer_window_opens_the_bar(mux: Mux) {
+        let Some(mut live) = Live::human(mux) else {
+            return;
+        };
+        let root = live.server.pane().to_string();
+        live.call(&["resize-window", "-t", &root, "-x", "240", "-y", "60"]);
+        // The session's pty host, in a pane of its own only so the server bounds it; started without the pane's
+        // variables and in the exact form Claude Code's daemon starts it.
+        let host = live.split(&root, &["-h"]);
+        live.server.send_keys_to(
+            &host,
+            "exec env -u TMUX -u TMUX_PANE -u RMUX claude --bg-pty-host /nonexistent/pty.sock 100 48 -- claude",
+        );
+        let pid = live.server.wait_client()["pid"].as_u64().unwrap();
+        let (code, refused) = live.server.command(pid, &["sidebar"]);
+        assert_eq!(
+            (code, &refused["check"]),
+            (1, &json!("background")),
+            "{mux:?} {refused}"
+        );
+        assert!(
+            s(&refused["message"]).ends_with(
+                "run /mux-agents:sidebar from a Claude session started in a tmux or rmux pane"
+            ),
+            "{mux:?} {refused}"
+        );
+        assert!(live.bars().is_empty(), "{mux:?}: a bar opened");
+        let (code, open) = live.run_in(&root, &["sidebar"]);
+        assert_eq!((code, &open["opened"]), (0, &json!(true)), "{mux:?} {open}");
+        let bar = s(&open["pane"]).to_string();
+        assert_eq!(
+            live.field(&bar, "#{window_id}"),
+            live.field(&root, "#{window_id}"),
+            "{mux:?}: the bar is not in the viewer's window"
+        );
+        live.close_bar();
+        support::write_atomic(&live.dir.join(format!("quit.{pid}")), "0");
+    }
+
     // S1: from the lower-left pane of a 3-pane window (neither rightmost nor full height), sidebar opens the bar at
     // the window's right edge, full height, `bar_width` columns, and the active pane is unchanged. With its watch
     // ended (so no tick can repair anything), a spawn by `placement h` and by `placement v` from that pane puts the
@@ -7872,6 +7915,7 @@ hc {}:
                     tagged_pane_cannot_spawn_and_gone_pane_vs_dead_socket,
                     sidebar_opens_at_bar_width_and_closes,
                     bar_opens_at_right_edge_from_any_pane,
+                    background_session_refuses_and_its_viewer_window_opens_the_bar,
                     split_agents_keep_main_half_then_tab,
                     split_v_agents_share_the_row_and_skip_a_sliver,
                     bar_repaired_after_a_split_right_of_it,

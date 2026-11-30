@@ -85,10 +85,12 @@ export function reportSession($: EngineInterface, sessionId: unknown, source: un
   }).catch(() => {})
 }
 
-// Inside tmux or rmux, and not a cloud session: where a side bar can open. An hc terminal outside them has none.
+// Inside tmux or rmux, and not a cloud session: where a side bar can open. An hc terminal outside them has none, nor
+// has a background session: it runs under Claude Code's daemon, never in a pane, and a TMUX it holds is the daemon's.
 async function barHere($: EngineInterface): Promise<boolean> {
   try {
     if ((await $.env.get('CLAUDE_CODE_REMOTE')) === 'true') return false
+    if (await $.env.get('CLAUDE_JOB_DIR')) return false
     return Boolean((await $.env.get('TMUX')) || (await $.env.get('RMUX')))
   } catch {
     return false

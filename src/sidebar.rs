@@ -4306,6 +4306,8 @@ pub fn sidebar(ctx: &Ctx, request: &Request) -> Res<Map<String, Value>> {
     }
     // A chat's `clear` or `compact` is the same session going on: the person already had the bar or closed it.
     if auto && matches!(auto_source(request).as_deref(), Some("clear" | "compact")) {
+        // A background chat is named before its source is skipped; the hook's -Quiet keeps that silent.
+        crate::caller::background_first(ctx, "sidebar")?;
         return Ok(skipped("source"));
     }
     let caller = resolve(ctx)?;
