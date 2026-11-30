@@ -187,7 +187,8 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
         tag,
         server_start,
         chain,
-    } = pane_proof(ctx).map_err(|(refusal, walked)| {
+    } = pane_proof(ctx).map_err(|failed| {
+        let (refusal, walked) = *failed;
         if bg::proven(ctx, walked) {
             bg::refusal(ctx)
         } else {
@@ -273,8 +274,8 @@ struct Proof {
 
 /// Refuses 1 `endpoint` for an unusable endpoint, pane or probe and 1 `caller` when the caller is not below its pane;
 /// a walk that ran and failed gives back the rows it read and how it ended, so nothing reads them again.
-fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<(Vec<Row>, End)>)> {
-    let unwalked = |refusal| (refusal, None);
+fn pane_proof(ctx: &Ctx) -> Result<Proof, Unproven> {
+    let unwalked = |refusal| Box::new((refusal, None));
     let not_inside = || endpoint_refusal(&crate::mux::not_inside(crate::mux::env_kind(&ctx.env)));
     let endpoint = crate::mux::endpoint(&ctx.env, crate::state::root::HOST)
         .ok_or_else(not_inside)
@@ -314,7 +315,7 @@ fn pane_proof(ctx: &Ctx) -> Result<Proof, (Refusal, Option<(Vec<Row>, End)>)> {
     let (chain, end) = climb(ctx, Some(probe.pane_pid));
     if end != End::Pane {
         let refusal = caller_refusal(1, &format!("caller is not below its {name} pane"));
-        return Err((refusal, Some((chain, end))));
+        return Err(Box::new((refusal, Some((chain, end)))));
     }
     Ok(Proof {
         pane: pane.to_string(),
@@ -341,6 +342,9 @@ fn walk(ctx: &Ctx, pane_pid: u32) -> Res<Vec<Row>> {
         &format!("caller is not below its {name} pane"),
     ))
 }
+
+/// A failed pane proof: its refusal, and the rows a walk that ran read with how it ended (none when no walk ran).
+type Unproven = Box<(Refusal, Option<(Vec<Row>, End)>)>;
 
 /// How a climb ended: at the pane, at the top of the process tree (a row with no parent, every row up to it read and
 /// ordered), or lost (a row missing, unreadable or started after its child, or the cap reached).
