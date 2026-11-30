@@ -95,6 +95,10 @@ pub struct Spellings {
 pub trait Holders: Send + Sync {
     /// Ok once nothing holds the root; else what holds it, or why that cannot be told.
     fn settle(&self, spellings: &Spellings) -> Result<(), String>;
+    /// One read now, without waiting for the holders to go.
+    fn now(&self, spellings: &Spellings) -> Result<(), String> {
+        self.settle(spellings)
+    }
 }
 
 /// The OS seams a root decides with: real ones (`Parts::host`), or fakes in the authority's own tests.
@@ -147,6 +151,12 @@ struct Inner {
     broken: Option<String>,
 }
 
+/// How a core's proof ended: it ran, was stopped and every pid it named exited; or nothing answered on its endpoint.
+enum Stopped {
+    Proven,
+    NotRunning,
+}
+
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -170,9 +180,25 @@ impl Inner {
                 ));
             }
         }
+        let mut gone = Vec::new();
         for core in &self.cores {
-            if let Err(e) = self.stop(core.as_ref()) {
-                why.push(e);
+            match self.stop(core.as_ref()) {
+                Ok(Stopped::Proven) => {}
+                Ok(Stopped::NotRunning) => gone.push(core.clone()),
+                Err(e) => why.push(e),
+            }
+        }
+        // A core that is gone (crashed) leaves its holders running, and nothing may signal them: a new core on the
+        // same private endpoint adopts them, and is stopped through the one proof.
+        if why.is_empty() && !gone.is_empty() && self.parts.holders.now(&self.spellings()).is_err() {
+            for core in gone {
+                let adopted = core.start().and_then(|()| match self.stop(core.as_ref())? {
+                    Stopped::Proven => Ok(()),
+                    Stopped::NotRunning => Err("the core started to adopt its holders does not answer".into()),
+                });
+                if let Err(e) = adopted {
+                    why.push(format!("adopting the holders at {}: {e}", core.endpoint().display()));
+                }
             }
         }
         for check in &self.checks {
@@ -203,10 +229,10 @@ impl Inner {
 
     // The one proof for one core: checked status, exit handles on its pid and its holders, the same pid again, the
     // stop, every exit seen. A core that does not answer is no core: the holder read decides.
-    fn stop(&self, core: &dyn CoreLink) -> Result<(), String> {
+    fn stop(&self, core: &dyn CoreLink) -> Result<Stopped, String> {
         let at = core.endpoint();
         let Some(first) = core.status().map_err(|e| format!("the core at {}: {e}", at.display()))? else {
-            return Ok(());
+            return Ok(Stopped::NotRunning);
         };
         let pid = first.pid;
         let mut watches = Vec::new();
@@ -220,7 +246,7 @@ impl Inner {
         }
         match core.status() {
             Ok(Some(s)) if s.pid == pid => {}
-            Ok(None) if watches[0].1.exited(Duration::ZERO) => return Ok(()),
+            Ok(None) if watches[0].1.exited(Duration::ZERO) => return Ok(Stopped::Proven),
             other => {
                 return Err(format!(
                     "pid {pid}: the core no longer answers as itself ({other:?}), so its handle proves nothing"
@@ -239,7 +265,7 @@ impl Inner {
                 ));
             }
         }
-        Ok(())
+        Ok(Stopped::Proven)
     }
 
     fn spellings(&self) -> Spellings {
@@ -301,7 +327,7 @@ impl Handle {
     }
     /// The one proof for `link` now, the folder kept: a stop in the middle of a test.
     pub fn stop_core(&self, link: &dyn CoreLink) -> Result<(), String> {
-        lock(&self.0).stop(link)
+        lock(&self.0).stop(link).map(|_| ())
     }
     /// Fault injection, tests only: SIGKILL (TerminateProcess) of each of `pids`, every one named by a registered core's
     /// own checked status or terminal list. Each is opened by handle and its start checked before any signal, the
@@ -483,6 +509,9 @@ pub struct TableHolders {
 }
 
 impl Holders for TableHolders {
+    fn now(&self, spellings: &Spellings) -> Result<(), String> {
+        self.read(spellings)
+    }
     fn settle(&self, spellings: &Spellings) -> Result<(), String> {
         let end = Instant::now() + self.within;
         loop {
