@@ -187,9 +187,12 @@ fn unadmitted(ctx: &Ctx, tree: bool) -> Res<Caller> {
         tag,
         server_start,
         chain,
-    } = pane_proof(ctx).map_err(|(refusal, walked)| match bg::proven(ctx, walked) {
-        true => bg::refusal(ctx),
-        false => refusal,
+    } = pane_proof(ctx).map_err(|(refusal, walked)| {
+        if bg::proven(ctx, walked) {
+            bg::refusal(ctx)
+        } else {
+            refusal
+        }
     })?;
     let server_key = crate::util::sha256_hex(format!(
         "{}|{}|{server_start}",
