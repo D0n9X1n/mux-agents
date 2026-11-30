@@ -680,6 +680,22 @@ impl HcCore {
         }
     }
 
+    /// `hc <args>` in exactly the private environment, bounded: its stdout, or why it failed.
+    pub fn hc(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut c = std::process::Command::new(&self.hc);
+        c.env_clear().envs(self.env.iter().cloned()).args(args).current_dir(&self.cwd);
+        let out = super::bounded::output(&mut c, CALL).map_err(|e| format!("hc {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hc {}: {} {}",
+                args.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    }
+
     fn call(&self, method: &str) -> Result<Option<Vec<u8>>, String> {
         use mux_agent::goals::rpc::{Failed, connect};
         let deadline = Instant::now() + CALL;
@@ -737,32 +753,12 @@ impl CoreLink for HcCore {
         parse_terminal_pids(line, id)
     }
     fn stop(&self) -> Result<(), String> {
-        let mut c = std::process::Command::new(&self.hc);
-        c.env_clear()
-            .envs(self.env.iter().cloned())
-            .args(["server", "stop", "--json"])
-            .current_dir(&self.cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = super::bounded::Spawned::start(&mut c).map_err(|e| e.to_string())?;
-        let end = Instant::now() + CALL;
-        loop {
-            child = match child.try_wait() {
-                Ok(super::bounded::Waited::Exited(s)) if s.success() => return Ok(()),
-                Ok(super::bounded::Waited::Exited(s)) => return Err(format!("hc server stop: {s}")),
-                Ok(super::bounded::Waited::Running(c)) => c,
-                Err((c, e)) => {
-                    let _ = c.end();
-                    return Err(e.to_string());
-                }
-            };
-            if Instant::now() >= end {
-                let _ = child.end();
-                return Err(format!("hc server stop ran past {CALL:?}"));
-            }
-            std::thread::sleep(TICK);
-        }
+        self.hc(&["server", "stop", "--json"]).map(|_| ())
+    }
+    fn start(&self) -> Result<(), String> {
+        let out = self.hc(&["server", "start", "--json"])?;
+        let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| format!("hc server start: {e}"))?;
+        parse_started(&v).map(|_| ())
     }
     fn endpoint(&self) -> PathBuf {
         self.endpoint.clone()
