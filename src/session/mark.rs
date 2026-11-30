@@ -122,6 +122,12 @@ pub fn program_env(
 
 const NOT_PRIVATE: &str = "the spec file is not a private file";
 
+/// How the Windows spec read opens its file: FILE_FLAG_OPEN_REPARSE_POINT, so a link or junction at the name is opened
+/// as itself, never followed; and FILE_FLAG_BACKUP_SEMANTICS, without which a junction or any folder does not open at
+/// all. So whatever is at the name opens as itself, and the handle's attributes refuse what is not a regular file.
+#[cfg(any(windows, test))]
+const SPEC_OPEN_FLAGS: u32 = 0x0020_0000 | 0x0200_0000;
+
 /// The Windows spec read's decision on what the open handle says: `attributes` (from the handle, which was opened
 /// without following a reparse point) must be neither a reparse point nor a folder, and the file's owner and DACL
 /// private to `user` (the state folder's rule: the user, SYSTEM and Administrators only; a null DACL refuses).
@@ -196,7 +202,6 @@ fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static st
     use std::io::Read;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const REPARSE_POINT: u32 = 0x400;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     match std::fs::symlink_metadata(state_root.join("specs")) {
         Ok(m) if m.is_dir() && m.file_attributes() & REPARSE_POINT == 0 => {}
         Ok(_) => return Err("the specs folder is a link or not a folder"),
@@ -204,7 +209,7 @@ fn read_spec(state_root: &Path, path: &Path) -> Result<Option<Spec>, &'static st
     }
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(SPEC_OPEN_FLAGS)
         .open(path)
     {
         Ok(file) => file,
@@ -531,10 +536,17 @@ mod tests {
 
     #[test]
     fn main_runs_the_checked_program_or_says_why_not() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("mxm-{}", crate::util::hex_id().unwrap()));
+        // The real path on Unix (macOS's temp folder is behind a link); on Windows the temp folder as it is, as the
+        // passing Windows spec tests make theirs (canonicalize would add `\\?\`).
+        let base = std::env::temp_dir();
+        #[cfg(unix)]
+        let base = base.canonicalize().unwrap();
+        let root = base.join(format!("mxm-{}", crate::util::hex_id().unwrap()));
+        // Made as the state root is: on Windows private to the user, SYSTEM and Administrators, so the spec written in
+        // it inherits a private DACL (a folder under the temp folder may grant others more).
+        #[cfg(windows)]
+        crate::state::private_windows::private_dirs(&[&root.join("specs")]).unwrap();
+        #[cfg(not(windows))]
         std::fs::create_dir_all(root.join("specs")).unwrap();
         let n = format!("swn-{}", "d".repeat(32));
         let path = root.join("specs").join(format!("{n}.json"));
@@ -551,7 +563,7 @@ mod tests {
             ran = Some(s.argv.clone());
             std::io::Error::other("no such program")
         });
-        assert_eq!(ran.as_deref(), Some(&spec(&n).argv[..]));
+        assert_eq!(ran.as_deref(), Some(&spec(&n).argv[..]), "{out:?}");
         assert_eq!(out.map(|(c, _)| c), Some(127));
         let refused = main_with(&args(&["mark", &n, p]), &root, at("%9"), |_| unreachable!());
         assert_eq!(refused.map(|(c, _)| c), Some(2));
@@ -708,6 +720,19 @@ mod windows_private_tests {
             flags: 0,
             sid: Some(sid.into()),
         }
+    }
+
+    // A link or junction at the spec's name is opened as itself (FILE_FLAG_OPEN_REPARSE_POINT), and a junction or any
+    // folder opens at all only with FILE_FLAG_BACKUP_SEMANTICS: without it the open fails and the refusal would be
+    // "not readable", never the attribute check's "not a private file".
+    #[test]
+    fn the_windows_spec_open_takes_a_reparse_point_or_folder_as_itself() {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        assert_eq!(
+            SPEC_OPEN_FLAGS,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        );
     }
 
     #[test]
