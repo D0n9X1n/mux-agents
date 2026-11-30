@@ -48,7 +48,7 @@ Every pane the board starts runs one command string, `"<mux-agent>" "mark" "<tok
 
 The board refreshes, kills or retries a pane only through `if-shell -F` with a guard that holds two things:
 
-- the pane's whole `#{pane_start_command}` is exactly what the multiplexer reports for the board's launch string (tmux 3.8, tmux 3.2a and rmux wrap it in `"` and write each `"` in it as `\"`; measured), and
+- the pane's whole `#{pane_start_command}` is exactly what the multiplexer reports for the board's launch string (tmux 3.8, tmux 3.2a and rmux wrap it in `"`, and write each `\` in it as `\\` and each `"` as `\"`; measured, on Windows rmux too), and
 - the pane's `@swarm-nonce` is its token.
 
-There is no pattern match and no fallback. A foreign program whose argument holds ` mark <token> `, or a pane you respawned with another program, is never touched. The one retry, 300 ms after a refresh, runs only when the guard holds and the pane has no process (`#{pane_dead}`): a program that took the pane during the delay keeps running. A window or a session is never a target. On Windows rmux, and in any Windows build whatever its caller says, every guarded command is refused, by name ("guarded pane commands are not measured on Windows rmux yet"), until its report is measured there.
+There is no pattern match and no fallback. A foreign program whose argument holds ` mark <token> `, or a pane you respawned with another program, is never touched. The one retry, 300 ms after a refresh, runs only when the guard holds and the pane has no process (`#{pane_dead}`): a program that took the pane during the delay keeps running. A window or a session is never a target. Windows rmux is measured too: the guard holds on the board's own pane there, is refused for another token and after a foreign respawn, and a launch path with spaces and `\` arrives whole.

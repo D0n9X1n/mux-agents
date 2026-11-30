@@ -5,11 +5,9 @@
 
 use crate::session::quote;
 
-/// Why a guarded command was not built. Windows comes first and by name: until the guard is measured on Windows
-/// rmux, no guarded command is built there at all.
+/// Why a guarded command was not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    NotMeasuredOnWindows,
     NotAPane,
     NotAToken,
 }
@@ -17,7 +15,6 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Refused::NotMeasuredOnWindows => quote::NOT_MEASURED_ON_WINDOWS,
             Refused::NotAPane => "the target is not a pane id",
             Refused::NotAToken => "the pane token is not one",
         })
@@ -44,19 +41,17 @@ impl Launch {
 }
 
 /// `respawn-pane -k` of `pane` with `next`, only while `pane` is the board's pane launched as `launched` with `nonce`.
-/// Refused on Windows rmux (not measured yet), for a target that is not a pane, or a token that is not one.
+/// Refused for a target that is not a pane, or a token that is not one.
 pub fn refresh(
     pane: &str,
     launched: &Launch,
     nonce: &str,
     next: &Launch,
-    windows: bool,
 ) -> Result<Vec<String>, Refused> {
     guarded(
         pane,
         launched,
         nonce,
-        windows,
         "",
         &format!("respawn-pane -k -t {pane} '{}'", next.line()),
     )
@@ -69,37 +64,19 @@ pub const RETRY_MS: u64 = 300;
 /// shows the board's own launch string and token and has no process (`#{pane_dead}`, which tmux and rmux both set;
 /// their `#{pane_pid}` differs). A pane running anything, the board's program included, is left alone. When it may
 /// run is `Retry`'s to say.
-pub fn retry(
-    pane: &str,
-    launched: &Launch,
-    nonce: &str,
-    windows: bool,
-) -> Result<Vec<String>, Refused> {
+pub fn retry(pane: &str, launched: &Launch, nonce: &str) -> Result<Vec<String>, Refused> {
     guarded(
         pane,
         launched,
         nonce,
-        windows,
         "#{pane_dead}",
         &format!("respawn-pane -k -t {pane} '{}'", launched.line()),
     )
 }
 
 /// `kill-pane` of `pane`, only while it is the board's pane launched as `launched` with `nonce`.
-pub fn kill(
-    pane: &str,
-    launched: &Launch,
-    nonce: &str,
-    windows: bool,
-) -> Result<Vec<String>, Refused> {
-    guarded(
-        pane,
-        launched,
-        nonce,
-        windows,
-        "",
-        &format!("kill-pane -t {pane}"),
-    )
+pub fn kill(pane: &str, launched: &Launch, nonce: &str) -> Result<Vec<String>, Refused> {
+    guarded(pane, launched, nonce, "", &format!("kill-pane -t {pane}"))
 }
 
 // One `if-shell -F` on a pane: the guard (and `extra` too, when given), then `action`. A launch string holds no `'`
@@ -108,14 +85,9 @@ fn guarded(
     pane: &str,
     launched: &Launch,
     nonce: &str,
-    windows: bool,
     extra: &str,
     action: &str,
 ) -> Result<Vec<String>, Refused> {
-    // A Windows build refuses whatever the caller says; elsewhere `windows` names a Windows rmux.
-    if quote::guard_measured(windows || cfg!(windows)).is_err() {
-        return Err(Refused::NotMeasuredOnWindows);
-    }
     if !pane_id(pane) {
         return Err(Refused::NotAPane);
     }
@@ -204,11 +176,10 @@ mod launch_tests {
     }
 
     // A comma in a path is escaped in the guard, never refused: the board's pane under such a path is still its own.
-    #[cfg(not(windows))]
     #[test]
     fn a_comma_in_a_path_still_guards() {
         let l = Launch::new(&["/opt/tools,local/agent", "mark", &n()], false).unwrap();
-        let args = kill("%3", &l, &n(), false).unwrap();
+        let args = kill("%3", &l, &n()).unwrap();
         assert!(args[4].contains("tools#,local"), "{}", args[4]);
     }
 
@@ -225,58 +196,29 @@ mod launch_tests {
         assert!(r.due(9_000 + RETRY_MS), "a new refresh allows one again");
     }
 
-    // Every guarded command is refused on Windows rmux until measured, by name: the builders themselves refuse, and
-    // the refusal says why, so a caller cannot mistake it for a pane that is not the board's.
+    // Windows rmux is measured (its report doubles each `\\`): every guarded command is built there as anywhere, and
+    // its guard holds the report of a launch string with Windows paths.
     #[test]
-    fn every_guarded_command_is_refused_on_windows_by_name() {
-        let l = Launch::new(&["/x/agent", "mark", &n()], false).unwrap();
-        assert_eq!(
-            refresh("%3", &l, &n(), &l, true),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        assert_eq!(
-            retry("%3", &l, &n(), true),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        assert_eq!(
-            kill("%3", &l, &n(), true),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        assert_eq!(
-            Refused::NotMeasuredOnWindows.to_string(),
-            "guarded pane commands are not measured on Windows rmux yet"
-        );
-        // Windows is named first, whatever else is wrong.
-        assert_eq!(
-            kill("t:0", &l, "bad", true),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        #[cfg(not(windows))]
-        assert!(refresh("%3", &l, &n(), &l, false).is_ok());
-    }
-
-    // A Windows build refuses every guarded command whatever its caller says: the refusal never rests on a flag.
-    #[cfg(windows)]
-    #[test]
-    fn a_windows_build_refuses_even_when_told_it_is_not_windows() {
-        let l = Launch::new(&["/x/agent", "mark", &n()], false).unwrap();
-        assert_eq!(
-            kill("%3", &l, &n(), false),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        assert_eq!(
-            refresh("%3", &l, &n(), &l, false),
-            Err(Refused::NotMeasuredOnWindows)
-        );
-        assert_eq!(
-            retry("%3", &l, &n(), false),
-            Err(Refused::NotMeasuredOnWindows)
-        );
+    fn every_guarded_command_is_built_for_windows_rmux() {
+        let l = Launch::new(&["D:\\a\\l p\\x.exe", "mark", &n()], true).unwrap();
+        let guard = quote::guard(l.line(), &n()).unwrap();
+        assert!(guard.contains("D:\\\\a\\\\l p\\\\x.exe"), "{guard}");
+        for built in [
+            refresh("%3", &l, &n(), &l),
+            retry("%3", &l, &n()),
+            kill("%3", &l, &n()),
+        ] {
+            let args = built.unwrap();
+            assert_eq!(args[..4], ["if-shell", "-F", "-t", "%3"]);
+            assert!(args[4].contains(&guard), "{}", args[4]);
+        }
+        assert_eq!(kill("t:0", &l, &n()), Err(Refused::NotAPane));
+        assert_eq!(kill("%3", &l, "bad"), Err(Refused::NotAToken));
     }
 }
 
-// The commands as built where the guard is measured: never on a Windows build, which refuses them all.
-#[cfg(all(test, not(windows)))]
+// The commands as built, on every build.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -295,7 +237,7 @@ mod tests {
         let next = launch(&["/x/agent", "mark", &n, "/s/specs/b.json"]);
         let guard = quote::guard(launched.line(), &n).unwrap();
         assert_eq!(
-            refresh("%3", &launched, &n, &next, false).unwrap(),
+            refresh("%3", &launched, &n, &next).unwrap(),
             [
                 "if-shell",
                 "-F",
@@ -306,7 +248,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            kill("%3", &launched, &n, false).unwrap(),
+            kill("%3", &launched, &n).unwrap(),
             [
                 "if-shell",
                 "-F",
@@ -317,7 +259,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            refresh("%3", &launched, "swn-bad", &next, false),
+            refresh("%3", &launched, "swn-bad", &next),
             Err(Refused::NotAToken)
         );
     }
@@ -328,7 +270,7 @@ mod tests {
         let launched = launch(&["/x/agent", "mark", &n]);
         let guard = quote::guard(launched.line(), &n).unwrap();
         assert_eq!(
-            retry("%5", &launched, &n, false).unwrap(),
+            retry("%5", &launched, &n).unwrap(),
             [
                 "if-shell",
                 "-F",
@@ -338,11 +280,8 @@ mod tests {
                 &format!("respawn-pane -k -t %5 '{}'", launched.line())
             ]
         );
-        assert_eq!(retry("t:0", &launched, &n, false), Err(Refused::NotAPane));
-        assert_eq!(
-            retry("%5", &launched, "swn-x", false),
-            Err(Refused::NotAToken)
-        );
+        assert_eq!(retry("t:0", &launched, &n), Err(Refused::NotAPane));
+        assert_eq!(retry("%5", &launched, "swn-x"), Err(Refused::NotAToken));
     }
 
     #[test]
@@ -353,7 +292,7 @@ mod tests {
         }
         let n = nonce();
         assert_eq!(
-            kill("t:0", &launch(&["/x/agent", "mark", &n]), &n, false),
+            kill("t:0", &launch(&["/x/agent", "mark", &n]), &n),
             Err(Refused::NotAPane)
         );
     }

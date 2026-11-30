@@ -38,24 +38,15 @@ pub fn command<S: AsRef<str>>(values: &[S], windows: bool) -> Result<String, Str
     Ok(out)
 }
 
-/// What tmux 3.8 and rmux 0.10 report as `#{pane_start_command}` for a pane started with the command string `launched`
-/// (measured): the string in double quotes, each `"` in it as `\"`. Only allowlisted values are quoted into a launch
-/// string, so `"` and the spaces between values are all it holds that needs it.
+/// What tmux 3.8, tmux 3.2a and rmux 0.10 report as `#{pane_start_command}` for a pane started with the command
+/// string `launched` (measured, Windows rmux included): the string in double quotes, each `\\` in it as `\\\\` and each
+/// `"` as `\\"`. Only allowlisted values are quoted into a launch string, so `"`, the spaces between values and, on
+/// Windows, `\\` are all it holds that needs it.
 pub fn expected_report(launched: &str) -> String {
-    format!("\"{}\"", launched.replace('"', "\\\""))
-}
-
-/// Whether the guarded pane commands may run on this multiplexer. Windows rmux is refused until its own measurement
-/// of the reported start command passes in CI (spec B decision 3, as the PM updated it): its paths hold `\`, whose
-/// escaping in the report is not measured yet.
-pub const NOT_MEASURED_ON_WINDOWS: &str =
-    "guarded pane commands are not measured on Windows rmux yet";
-
-pub fn guard_measured(windows: bool) -> Result<(), &'static str> {
-    if windows {
-        return Err(NOT_MEASURED_ON_WINDOWS);
-    }
-    Ok(())
+    format!(
+        "\"{}\"",
+        launched.replace('\\', "\\\\").replace('"', "\\\"")
+    )
 }
 
 /// A literal inside a format conditional: `#` as `##`, `,` as `#,` and `}` as `#}` (the multiplexer's own escapes).
@@ -158,10 +149,25 @@ mod tests {
         assert!(guard(&comma, &n).unwrap().contains("/x/a#,b"));
     }
 
+    // Windows rmux 0.10 (measured in SonicSwarm CI): the report writes each `\\` in the launch string as `\\\\` and
+    // each `"` as `\\"`. On Unix the allowlist refuses `\\`, so the rule is the one tmux and rmux report there too.
     #[test]
-    fn windows_rmux_is_refused_until_measured() {
-        assert_eq!(guard_measured(false), Ok(()));
-        assert!(guard_measured(true).is_err());
+    fn the_report_doubles_a_backslash_as_windows_rmux_does() {
+        let launched = command(&["D:\\a\\l p\\x.exe", "mark"], true).unwrap();
+        assert_eq!(
+            expected_report(&launched),
+            "\"\\\"D:\\\\a\\\\l p\\\\x.exe\\\" \\\"mark\\\"\""
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_report_is_the_measured_string() {
+        let launched = command(&["D:\\a\\l p\\x.exe", "mark"], true).unwrap();
+        assert_eq!(
+            expected_report(&launched),
+            "\"\\\"D:\\\\a\\\\l p\\\\x.exe\\\" \\\"mark\\\"\""
+        );
     }
 
     #[test]

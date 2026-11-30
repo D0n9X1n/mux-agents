@@ -216,12 +216,12 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         // The user respawned `theirs` with a program of their own: the token stays.
         server.call(&["respawn-pane", "-k", "-t", &theirs, "/bin/sh -c 'sleep 60'"]);
         let refresh = |pane: &str| {
-            let args = panes::refresh(pane, &launched, &nonce, &next, false).unwrap();
+            let args = panes::refresh(pane, &launched, &nonce, &next).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
         let kill = |pane: &str| {
-            let args = panes::kill(pane, &launched, &nonce, false).unwrap();
+            let args = panes::kill(pane, &launched, &nonce).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
@@ -255,7 +255,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
             alive(&ours),
             "{mux:?}: the old guard still matched after the refresh"
         );
-        let args = panes::kill(&ours, &next, &nonce, false).unwrap();
+        let args = panes::kill(&ours, &next, &nonce).unwrap();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         server.call(&args);
         server.wait("the kill", || (!alive(&ours)).then_some(()));
@@ -311,7 +311,7 @@ fn the_retry_respawns_only_the_boards_own_dead_pane() {
                 == "1"
         };
         let retry = |pane: &str, launch: &panes::Launch| {
-            let args = panes::retry(pane, launch, &nonce, false).unwrap();
+            let args = panes::retry(pane, launch, &nonce).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
@@ -499,7 +499,7 @@ impl<'a> RetryCase<'a> {
     fn refresh_fails(&self) {
         use mux_agent::session::panes;
         self.run(
-            panes::refresh(&self.pane, &self.before, &self.nonce, &self.launched, false).unwrap(),
+            panes::refresh(&self.pane, &self.before, &self.nonce, &self.launched).unwrap(),
         );
         self.server
             .wait("the failed start", || self.dead().then_some(()));
@@ -517,7 +517,7 @@ impl<'a> RetryCase<'a> {
     /// The guarded retry. The multiplexer runs `if-shell -F` before it answers, so the pane is read after it acted.
     fn retry(&self) {
         use mux_agent::session::panes;
-        self.run(panes::retry(&self.pane, &self.launched, &self.nonce, false).unwrap());
+        self.run(panes::retry(&self.pane, &self.launched, &self.nonce).unwrap());
         assert!(
             !self.dead(),
             "{:?}: the replacement died",
@@ -593,8 +593,8 @@ fn the_pane_guard_refuses_a_respawned_pane_under_a_window_token() {
         };
         let before = start();
         for args in [
-            panes::refresh(&pane, &launched, &nonce, &next, false).unwrap(),
-            panes::kill(&pane, &launched, &nonce, false).unwrap(),
+            panes::refresh(&pane, &launched, &nonce, &next).unwrap(),
+            panes::kill(&pane, &launched, &nonce).unwrap(),
         ] {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
