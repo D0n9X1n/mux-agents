@@ -682,3 +682,24 @@ fn a_holder_naming_the_endpoint_holds_the_root() {
     let why = reader(Ok(held), Reach::Refused).settle(&sp).expect_err("a holder of the pipe");
     assert!(why.contains("pid 9"), "{why}");
 }
+
+// A fixture inside a root finds that root by its folder: the deepest live root that holds it. A folder outside every
+// live root, or one whose root was released, has none, so a core can never register on a folder no root owns.
+#[test]
+fn a_folder_finds_the_deepest_live_root_that_holds_it() {
+    let w = World::new();
+    let parent = w.root();
+    let child = w.child(&parent);
+    let inner = child.join("core");
+    std::fs::create_dir(&inner).unwrap();
+    let found = teardown::Handle::of(&inner).expect("the child root");
+    assert_eq!(found.path(), child.path());
+    assert_eq!(teardown::Handle::of(&parent.join("x")).unwrap().path(), parent.path());
+    let elsewhere = parent.path().with_file_name("mxt-not-a-root");
+    assert!(teardown::Handle::of(&elsewhere).is_none());
+    assert_eq!(child.release(), Verdict::Gone);
+    assert_eq!(teardown::Handle::of(&parent.join("x")).unwrap().path(), parent.path());
+    drop(child);
+    assert_eq!(parent.release(), Verdict::Gone);
+    assert!(teardown::Handle::of(&parent.join("x")).is_none());
+}

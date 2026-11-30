@@ -316,6 +316,11 @@ impl Inner {
 pub struct Handle(Arc<Mutex<Inner>>);
 
 impl Handle {
+    /// The deepest live root whose folder holds `dir`.
+    pub fn of(dir: &Path) -> Option<Handle> {
+        let _ = dir;
+        None
+    }
     pub fn path(&self) -> PathBuf {
         lock(&self.0).path.clone()
     }
