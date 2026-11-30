@@ -307,14 +307,19 @@ mod pty {
     }
 
     // Ends `pid` only through a handle bound to the process that started at `start` (a Linux pidfd): a pid number
-    // alone is never signalled, since it can name another process by the time the signal goes. True when it is gone.
-    // Never panics: it runs in Drop, maybe while a test unwinds.
+    // alone is never signalled, since it can name another process by the time the signal goes. True only when it is
+    // known gone: ended here, or absent from a process table that was read. An open or a table read that fails is
+    // not proof. Never panics: it runs in Drop, maybe while a test unwinds.
     fn checked_kill(pid: u32, start: i64) -> bool {
         let host = mux_agent::proc::host();
-        let Some(opened) = host.open(pid).filter(|o| o.start == start) else {
-            return true;
-        };
-        opened.handle().is_some() && host.kill(opened)
+        match host.open(pid) {
+            Some(opened) if opened.start == start => opened.handle().is_some() && host.kill(opened),
+            // Another process has the pid now: ours is gone.
+            Some(_) => true,
+            None => host
+                .table()
+                .is_ok_and(|t| !t.iter().any(|r| r.pid == pid && r.start == Some(start))),
+        }
     }
 
     // A note on stderr that never panics (a failed write is dropped).
@@ -421,13 +426,15 @@ mod pty {
             // Never a panic here: a stop that fails or times out falls to the checked kill.
             let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
             // Only a core that would not stop is killed, and only the very process this fixture started.
-            if !stopped
-                && let Some((pid, Some(start))) = self.pid
-                && !checked_kill(pid, start)
-            {
+            // A core that would not stop and is not known ended (no handle, or never identified): said, its folder
+            // kept as the evidence, and never signalled by number.
+            let ended =
+                stopped || matches!(self.pid, Some((pid, Some(start))) if checked_kill(pid, start));
+            if !ended {
                 // Not ended (no handle on this OS): said, and its folder kept as the evidence.
                 note(&format!(
-                    "the private core {pid} would not stop; kept {}",
+                    "the private core {:?} would not stop; kept {}",
+                    self.pid,
                     self.dir.display()
                 ));
                 return;
@@ -515,7 +522,7 @@ mod pty {
         let core = fake.join("core.py");
         std::fs::write(
             &core,
-            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\nend = time.time() + 60\nwhile time.time() < end and not os.path.exists(sys.argv[2] + '.release'):\n    time.sleep(0.05)\n",
+            "import os, socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\nwith open(sys.argv[2] + '.tmp', 'w') as f:\n    f.write(str(os.getpid()))\nos.rename(sys.argv[2] + '.tmp', sys.argv[2])\nend = time.time() + 60\nwhile time.time() < end and not os.path.exists(sys.argv[2] + '.release'):\n    time.sleep(0.05)\nopen(sys.argv[2] + '.ack', 'w').close()\n",
         )
         .unwrap();
         std::fs::write(
@@ -573,8 +580,18 @@ mod pty {
                 kept.exists(),
                 "the evidence folder of a core that would not stop is gone"
             );
-            // Released by the test that made it, which knows it as its own.
+            // Released by the test that made it, which knows it as its own; it says it saw the release, so it lived
+            // through the teardown (a process killed then would never write it).
             std::fs::write(fake.join("holder.pid.release"), "").unwrap();
+            let ack = fake.join("holder.pid.ack");
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ack.exists() {
+                assert!(
+                    Instant::now() < until,
+                    "the fake core did not live through the teardown"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let gone = private_core::wait_gone_in(
                 || mux_agent::proc::host().table().expect("process table"),
                 &[(holder, Some(start))],

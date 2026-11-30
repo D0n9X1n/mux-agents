@@ -1806,7 +1806,10 @@ mod tests {
         use windows_sys::Win32::System::Console::{
             CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
         };
+        // Counts the Ctrl-C events this driver saw (and swallows them).
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         unsafe extern "system" fn swallow(_: u32) -> windows_sys::core::BOOL {
+            SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             1
         }
         if !probing() {
@@ -1828,8 +1831,18 @@ mod tests {
         }
         // SAFETY: group 0 is every process on this (the driver's own) console.
         let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } != 0;
-        // The event reaches the child or not within this; only then is the child let go.
-        std::thread::sleep(Duration::from_millis(500));
+        // The child is let go only once the event has reached this driver too: the console delivers one event to every
+        // process attached to it, and a child that was going to end on it ends without waiting for its release. The
+        // child is also given a margin to end in after the driver saw it.
+        let until = Instant::now() + Duration::from_secs(10);
+        while SEEN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < until,
+                "the Ctrl-C never reached the driver"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(1000));
         let mut release = ready.clone().into_os_string();
         release.push(".release");
         std::fs::write(&release, b"").unwrap();
