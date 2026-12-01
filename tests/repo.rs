@@ -6352,25 +6352,103 @@ fn the_release_lock_root_reads_no_variable() {
 /// test run's lock never appears there.
 const REAL_LOCK_ROOT_READER: (&str, &str) = ("tests/private_env.rs", "real_lock_root");
 
-/// In Rust `src` (file `file`): each function that calls `getpwuid` (either form) or `home_dir(`, or names
-/// `mux-agents/locks`, as `file: fn <name>: <what>`, except `REAL_LOCK_ROOT_READER`. Comments are not code.
+/// The one test that may call `REAL_LOCK_ROOT_READER`, and only to read: it checks that a test lock never appears there.
+const REAL_LOCK_ROOT_USER: (&str, &str) = (
+    "tests/private_env.rs",
+    "a_test_run_locks_nothing_under_the_real_lock_root",
+);
+
+/// What writes or removes a file or folder: none may take the real lock root.
+const FS_WRITES: [&str; 12] = [
+    "remove_file",
+    "remove_dir",
+    "create_dir",
+    "File::create",
+    "OpenOptions",
+    "rename",
+    "set_permissions",
+    "hard_link",
+    "symlink",
+    "fs::write",
+    "fs::copy",
+    "DirBuilder",
+];
+
+/// In Rust `src` (file `file`), as `file: fn <name>: <what>`: each function but `REAL_LOCK_ROOT_READER` that calls
+/// `getpwuid` (either form) or `home_dir(`, or names the real lock root (`mux-agents/locks`, or the literals
+/// `"mux-agents"` and `"locks"` both, as separate joins build it); each call of the reader outside
+/// `REAL_LOCK_ROOT_USER`; and each statement of that user that names the reader's path (or a `let` bound to it) and
+/// writes (`FS_WRITES`). Comments are not code.
 fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
     let code = mask(src);
     let kept = blanked(src, false);
+    let reader = REAL_LOCK_ROOT_READER.1;
+    let call = format!("{reader}(");
+    let word = |text: &str, token: &str| {
+        text.match_indices(token).any(|(k, _)| {
+            let b = text.as_bytes();
+            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
+        })
+    };
     let mut found = Vec::new();
     for (name, open, close) in fn_bodies(&code) {
         if (file, name.as_str()) == REAL_LOCK_ROOT_READER {
             continue;
         }
-        if code[open..close].contains("getpwuid") {
+        let (body, text) = (&code[open..close], &kept[open..close]);
+        if body.contains("getpwuid") {
             found.push(format!("{file}: fn {name}: calls getpwuid"));
         }
-        // A fixture's own `<dir>/home/.local/state/mux-agents` is private; the locks below a home are the real root's.
-        if kept[open..close].contains("mux-agents/locks") {
+        if text.contains("mux-agents/locks")
+            || (text.contains("\"mux-agents\"") && text.contains("\"locks\""))
+        {
             found.push(format!("{file}: fn {name}: names the real lock root"));
         }
-        if code[open..close].contains("home_dir(") {
+        if body.contains("home_dir(") {
             found.push(format!("{file}: fn {name}: asks the account's home"));
+        }
+        if !body.contains(&call) {
+            continue;
+        }
+        if (file, name.as_str()) != REAL_LOCK_ROOT_USER {
+            found.push(format!(
+                "{file}: fn {name}: calls {reader} outside its one read-only test"
+            ));
+            continue;
+        }
+        // The names bound to the reader's path, and the call itself.
+        let mut tainted = vec![call.clone()];
+        for statement in body.split([';', '{', '}']) {
+            let statement = statement.trim();
+            if let Some(rest) = statement.strip_prefix("let ")
+                && statement.contains(&call)
+            {
+                let rest = rest.trim_start();
+                let bound: String = rest
+                    .strip_prefix("mut ")
+                    .unwrap_or(rest)
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !bound.is_empty() {
+                    tainted.push(bound);
+                }
+            }
+        }
+        for statement in body.split(';') {
+            let names_root = tainted.iter().any(|t| {
+                if t.ends_with('(') {
+                    statement.contains(t.as_str())
+                } else {
+                    word(statement, t)
+                }
+            });
+            if names_root && FS_WRITES.iter().any(|w| statement.contains(w)) {
+                found.push(format!(
+                    "{file}: fn {name}: writes through the real lock root: {}",
+                    statement.split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
+            }
         }
     }
     found
