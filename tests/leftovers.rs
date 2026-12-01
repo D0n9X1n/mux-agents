@@ -67,7 +67,11 @@ exit 1
                 d = d.display()
             ),
         );
-        std::fs::write(root.join("proc/net/unix"), "Num RefCount Protocol Flags Type St Inode Path\n").unwrap();
+        std::fs::write(
+            root.join("proc/net/unix"),
+            "Num RefCount Protocol Flags Type St Inode Path\n",
+        )
+        .unwrap();
         Host { root, bin }
     }
 
@@ -80,7 +84,10 @@ exit 1
         let (mut comm, mut command) = (String::new(), String::new());
         for (pid, exe, args) in rows {
             comm.push_str(&format!("  {pid} {exe}\n"));
-            command.push_str(&format!("  {pid} {exe}{}{args}\n", if args.is_empty() { "" } else { " " }));
+            command.push_str(&format!(
+                "  {pid} {exe}{}{args}\n",
+                if args.is_empty() { "" } else { " " }
+            ));
         }
         std::fs::write(self.data("comm.txt"), comm).unwrap();
         std::fs::write(self.data("command.txt"), command).unwrap();
@@ -88,7 +95,11 @@ exit 1
 
     /// The environment `ps -E` shows for `pid` on macOS: its command line, then the variables.
     fn mac_env(&self, pid: u32, command: &str, vars: &str) {
-        std::fs::write(self.data(&format!("env.{pid}")), format!("{command} {vars}\n")).unwrap();
+        std::fs::write(
+            self.data(&format!("env.{pid}")),
+            format!("{command} {vars}\n"),
+        )
+        .unwrap();
     }
 
     /// A Linux process: its environment, and a socket descriptor of inode `inode` bound at `path` (if any).
@@ -107,7 +118,12 @@ exit 1
     }
 
     /// `sh leftovers.sh <args>` on this host, under gate `gate` (none: the variable unset): (exit, stdout, stderr).
-    fn run(&self, args: &[&str], gate: Option<&str>, extra: &[(&str, &Path)]) -> (i32, String, String) {
+    fn run(
+        &self,
+        args: &[&str],
+        gate: Option<&str>,
+        extra: &[(&str, &Path)],
+    ) -> (i32, String, String) {
         let mut c = Command::new("sh");
         c.arg(SCRIPT)
             .args(args)
@@ -140,7 +156,11 @@ exit 1
 fn another_gates_argv_does_not_hide_this_gates_home() {
     let h = Host::new("Darwin");
     let cmd = "/opt/hc/herdr-core hold --socket /tmp/mxl-g222-aaaa/h.sock";
-    h.table(&[(41, "/opt/hc/herdr-core", "hold --socket /tmp/mxl-g222-aaaa/h.sock")]);
+    h.table(&[(
+        41,
+        "/opt/hc/herdr-core",
+        "hold --socket /tmp/mxl-g222-aaaa/h.sock",
+    )]);
     h.mac_env(41, cmd, "HOME=/tmp/mxl-g111-bbbb/home PATH=/bin");
     let (code, out, err) = h.procs(Some("111"));
     assert_eq!(code, 1, "{out}{err}");
@@ -182,14 +202,25 @@ fn a_failed_macos_read_of_a_running_core_fails() {
 fn linux_reads_proc_and_fails_on_a_failed_read() {
     let h = Host::new("Linux");
     h.table(&[(41, "herdr-core", "server")]);
-    h.linux_proc(41, &["HOME=/home/x"], Some((777, "/tmp/mxit-g111-cccc/run/herdr-core/s.sock")));
+    h.linux_proc(
+        41,
+        &["HOME=/home/x"],
+        Some((777, "/tmp/mxit-g111-cccc/run/herdr-core/s.sock")),
+    );
     let (code, out, err) = h.procs(Some("111"));
     assert_eq!(code, 1, "{out}{err}");
-    assert!(out.contains("SOCKET 41") && out.contains("mxit-g111-cccc"), "{out}");
+    assert!(
+        out.contains("SOCKET 41") && out.contains("mxit-g111-cccc"),
+        "{out}"
+    );
     std::fs::remove_file(h.root.join("proc/net/unix")).unwrap();
     let (code, out, err) = h.procs(Some("111"));
     assert_eq!(code, 2, "no /proc/net/unix: {out}{err}");
-    std::fs::write(h.root.join("proc/net/unix"), "Num RefCount Protocol Flags Type St Inode Path\n").unwrap();
+    std::fs::write(
+        h.root.join("proc/net/unix"),
+        "Num RefCount Protocol Flags Type St Inode Path\n",
+    )
+    .unwrap();
     std::fs::remove_file(h.root.join("proc/41/environ")).unwrap();
     let (code, out, err) = h.procs(Some("111"));
     assert_eq!(code, 2, "no environ for a running pid: {out}{err}");
@@ -199,7 +230,11 @@ fn linux_reads_proc_and_fails_on_a_failed_read() {
 // exit 1 naming it, and one leftover beside an unreadable core is exit 2 still naming it.
 #[test]
 fn the_result_does_not_depend_on_the_order_of_the_table() {
-    let ours = (41, "/opt/hc/herdr-core", "hold --socket /tmp/mxit-g111-dddd/h.sock");
+    let ours = (
+        41,
+        "/opt/hc/herdr-core",
+        "hold --socket /tmp/mxit-g111-dddd/h.sock",
+    );
     let stranger = (42, "/opt/hc/hc", "ls");
     for rows in [[ours, stranger], [stranger, ours]] {
         let h = Host::new("Darwin");
@@ -213,7 +248,10 @@ fn the_result_does_not_depend_on_the_order_of_the_table() {
         std::fs::remove_file(h.data("env.42")).unwrap();
         let (code, out, err) = h.procs(Some("111"));
         assert_eq!(code, 2, "{rows:?}: {out}{err}");
-        assert!(out.contains("ARGV 41") && out.contains("UNREADABLE 42"), "{out}");
+        assert!(
+            out.contains("ARGV 41") && out.contains("UNREADABLE 42"),
+            "{out}"
+        );
     }
 }
 
@@ -222,8 +260,9 @@ fn the_result_does_not_depend_on_the_order_of_the_table() {
 fn a_core_under_a_path_with_blanks_is_seen() {
     let h = Host::new("Darwin");
     let exe = "/opt/core tools/herdr-core";
-    h.table(&[(41, exe, "hold --socket /tmp/mxit-g111-eeee/h.sock")]);
-    h.mac_env(41, &format!("{exe} hold --socket /tmp/mxit-g111-eeee/h.sock"), "HOME=/Users/x");
+    let args = "hold --socket /tmp/mxit-g111-eeee/h.sock";
+    h.table(&[(41, exe, args)]);
+    h.mac_env(41, &[exe, args].join(" "), "HOME=/Users/x");
     let (code, out, err) = h.procs(Some("111"));
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("ARGV 41"), "{out}");
@@ -259,10 +298,22 @@ fn a_vanished_entry_is_no_failed_scan_but_a_present_one_is() {
     std::fs::create_dir(&there).unwrap();
     let runner: &[(&str, &Path)] = &[("RUNNER_TEMP", &place)];
     for (line, want) in [
-        (format!("find: {}: No such file or directory", gone.display()), 0),
-        (format!("find: '{}': No such file or directory", gone.display()), 0),
-        (format!("find: '{}': No such file or directory", there.display()), 2),
-        (format!("find: {}: No such file or directory", place.display()), 2),
+        (
+            format!("find: {}: No such file or directory", gone.display()),
+            0,
+        ),
+        (
+            format!("find: '{}': No such file or directory", gone.display()),
+            0,
+        ),
+        (
+            format!("find: '{}': No such file or directory", there.display()),
+            2,
+        ),
+        (
+            format!("find: {}: No such file or directory", place.display()),
+            2,
+        ),
         (format!("find: '{}': Permission denied", gone.display()), 2),
     ] {
         fake_find(&h, &place, &line);
@@ -288,7 +339,11 @@ fn an_inaccessible_root_fails_and_an_absent_one_is_skipped() {
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
     let readable = std::fs::read_dir(&shut).is_ok();
     let m = marker(&h);
-    let (code, out, err) = h.run(&["check", &m], Some("424242"), &[("RUNNER_TEMP", &shut.join("inside"))]);
+    let (code, out, err) = h.run(
+        &["check", &m],
+        Some("424242"),
+        &[("RUNNER_TEMP", &shut.join("inside"))],
+    );
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
     if readable {
         eprintln!("as root every folder reads: the inaccessible-root case is not run");
@@ -322,7 +377,10 @@ fn temp_files_come_from_mktemp_and_nothing_is_signalled() {
         }
     }
     for word in ["kill ", "pkill", "killall", "kill -"] {
-        assert!(!code.iter().any(|l| l.contains(word)), "the script signals: {word}");
+        assert!(
+            !code.iter().any(|l| l.contains(word)),
+            "the script signals: {word}"
+        );
     }
 }
 
@@ -343,5 +401,52 @@ fn the_self_test_passes_with_and_without_an_inherited_gate() {
             "gate {gate:?}: {text}{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+// A gate's check reports its own folders only: another gate's folder, or an untagged one, is not its leftover. A run with
+// no gate id sees every fixture folder, tagged or not, as before; a gate id that is no pid is refused.
+#[test]
+fn a_gate_sees_only_its_own_folders_and_no_gate_sees_all() {
+    let h = Host::new("Darwin");
+    let place = h.root.join("place");
+    std::fs::create_dir(&place).unwrap();
+    let runner: &[(&str, &Path)] = &[("RUNNER_TEMP", &place)];
+    let pid = std::process::id();
+    let (ours, theirs) = (format!("8{pid}"), format!("9{pid}"));
+    let plant = |prefix: &str, gate: Option<&str>| {
+        let hex = mux_agent::util::hex_id().unwrap();
+        let dir = place.join(mux_agent::util::fixture_name_for(prefix, gate, &hex));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    // Folders planted after a marker are newer than it: the clock moves past its time first.
+    let tagged = marker(&h);
+    let bare = marker(&h);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let own = plant("mxit-", Some(&ours));
+    let other = plant("mxit-", Some(&theirs));
+    let plain = plant("mxc-", None);
+    let (code, out, err) = h.run(&["check", &tagged], Some(&ours), runner);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains(&own.display().to_string()), "{out}");
+    assert!(
+        !out.contains(&other.display().to_string()),
+        "another gate's folder: {out}"
+    );
+    assert!(
+        !out.contains(&plain.display().to_string()),
+        "an untagged folder: {out}"
+    );
+    let (code, out, err) = h.run(&["check", &bare], None, runner);
+    assert_eq!(code, 1, "{out}{err}");
+    for p in [&own, &other, &plain] {
+        assert!(out.contains(&p.display().to_string()), "no gate: {out}");
+    }
+    let m = marker(&h);
+    let (code, out, err) = h.run(&["check", &m], Some("x1"), runner);
+    assert_eq!(code, 2, "a gate id that is no pid: {out}{err}");
+    for p in [own, other, plain] {
+        std::fs::remove_dir(p).unwrap();
     }
 }

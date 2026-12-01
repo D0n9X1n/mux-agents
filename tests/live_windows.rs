@@ -1886,16 +1886,27 @@ fn team_bar_draws_the_tree_and_opens_any_row() {
 }
 
 impl Live {
-    /// mux-agent typed into `pane` after `cd /d <dir>`; its JSON reply.
+    /// mux-agent typed into `pane` after `cd /d <dir>`; its JSON reply. When no reply comes, or one that is not JSON,
+    /// it panics naming its step (`args`), the exact line it typed, and `no_reply`'s account of the pane.
     fn run_at(&self, pane: &str, dir: &Path, args: &[&str]) -> Value {
         std::fs::create_dir_all(dir).unwrap();
         let (done, out) = (self.dir.join("at.done"), self.dir.join("at.json"));
         let _ = std::fs::remove_file(&done);
-        self.line(pane, &self.at_line(dir, args));
-        self.wait("reply in pane", || done.exists().then_some(()));
+        let typed = self.at_line(dir, args);
+        self.line(pane, &typed);
+        let step = || {
+            format!(
+                "step {args:?} in {pane}, typed:\n{typed}\n{}",
+                self.no_reply(pane)
+            )
+        };
+        self.wait_or(
+            &format!("reply in pane to {args:?}"),
+            || done.exists().then_some(()),
+            step,
+        );
         let text = std::fs::read_to_string(out).unwrap();
-        serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("{e}: {text:?}\n{}", self.no_reply(pane)))
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}\n{}", step()))
     }
 
     /// why `run_at` read no reply. The exit code and MUX_AGENTS_CRASH of the pane's shell (`echo` keeps
@@ -1921,9 +1932,14 @@ impl Live {
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(200));
+        // The shell writes the probe only once it reads the line: a shell still running a program never does.
+        let shell = std::fs::read_to_string(&probe).unwrap_or_else(|e| {
+            format!(
+                "no exit code was written: the shell did not run the probe line within 10 s ({e})"
+            )
+        });
         format!(
-            "shell: {:?} {sent}\nscreen of {pane}:\n{}\npanes:\n{}",
-            std::fs::read_to_string(&probe),
+            "shell: {shell} {sent}\nscreen of {pane}:\n{}\npanes:\n{}",
             tried(&["capture-pane", "-p", "-J", "-t", pane]),
             tried(&[
                 "list-panes",
@@ -1977,6 +1993,45 @@ impl Live {
         self.prompt(&pane);
         pane
     }
+}
+
+// `run_at` timing out names its step (the caller's args), the exact line it typed, the pane's screen and that the
+// shell wrote no exit code: a pane whose program prints nothing more and reads no input (`ping > nul`, after one fixed
+// marker line) never runs the typed line, so no reply comes, and its screen still shows the marker.
+#[test]
+fn run_at_names_its_step_its_command_and_the_screen_when_it_times_out() {
+    let Some(live) = Live::start() else {
+        return;
+    };
+    let pane = live.pane_in(&live.root);
+    // One fixed line, then a program that prints nothing and reads no input: the screen never scrolls past the
+    // marker, and the shell runs no typed line before the ping ends (200 s).
+    let marker = "run-at-marker";
+    live.line(
+        &pane,
+        &format!("echo {marker}& ping -n 200 127.0.0.1 > nul"),
+    );
+    let shown = |text: &str| text.lines().any(|l| l.trim() == marker);
+    live.wait("the marker, then the ping", || {
+        shown(&live.screen(&pane)).then_some(())
+    });
+    let dir = live.dir.join("at");
+    let args = ["list", "-All"];
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        live.run_at(&pane, &dir, &args)
+    }));
+    let payload = failed.expect_err("a reply came from a pane running ping");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains(r#"["list", "-All"]"#), "{message}");
+    assert!(message.contains(&live.at_line(&dir, &args)), "{message}");
+    assert!(shown(&message), "{message}");
+    assert!(
+        message.contains("shell: no exit code was written"),
+        "{message}"
+    );
 }
 
 /// Phase 7a on rmux for Windows: as `live.rs`'s scenario of the same name. No client attaches here, so client

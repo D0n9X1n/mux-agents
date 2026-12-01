@@ -17,7 +17,7 @@ mux-agents is one Rust crate, `mux-agent`, with two binaries: `mux-agent` (`src/
 | `scripts/release/` | `package.sh` builds, checks and checksums the binaries; `gate.sh` decides whether a tag may be released and whether `dist` may move |
 | `scripts/wiki/` | `publish.sh`, the publisher the Publish wiki workflow runs |
 | `scripts/shell/` | `mux-agents.sh` (bash and zsh) and `mux-agents.ps1` (PowerShell): the `cc` and `gg` shortcuts |
-| `scripts/dev/` | `tmux32.sh` builds tmux 3.2a, `hc.sh` installs the private-test herdr-core in CI, `bench-list.sh` times `list`, `leftovers.sh` lists the test fixture folders a run left behind (`start`, then `check <marker>`; `self-test` runs in CI) |
+| `scripts/dev/` | `tmux32.sh` builds tmux 3.2a, `hc.sh` installs the private-test herdr-core in CI, `bench-list.sh` times `list`, `leftovers.sh` lists the test fixture folders a run left behind (`start`, then `check <marker>`; `self-test` runs in CI); under `MUX_AGENTS_GATE_ID` it sees only that gate's folders |
 | `skills/mux-agents/SKILL.md` | The skill the plugin ships |
 | `hooks.json` | The Copilot CLI hooks: six commands, each a `report` through the shim |
 | `hooks/`, `types/` | The Claude Code `Agents` pane and its state contract |
@@ -147,7 +147,7 @@ The live tests drive real multiplexers and a real herdr-core, never the person's
 
 ```mermaid
 flowchart TD
-    test["live test"] --> dir["Dir::new: /tmp/mxit-pid-n with bin, home, work, tmp"]
+    test["live test"] --> dir["Dir::new: a new /tmp/mxit-hex with bin, home, work, tmp"]
     dir --> fake["bin/claude and bin/copilot: copies of fake-client"]
     dir --> core["PrivateCore: HC_SESSION, HC_SOCKET, private HOME and XDG"]
     core --> server["Server::start: mux -S dir/s new-session, cleared environment"]
@@ -159,12 +159,18 @@ flowchart TD
 
 ### A private multiplexer per test
 
-- `Dir::new()` makes a short temp dir, `/tmp/mxit-<pid>-<n>` with mode `0700`, holding `bin/`, `home/`, `home/.claude/sessions/`, `work/` and `tmp/`. Dropping it removes everything unless the core stop failed.
+- `Dir::new()` makes a new short temp dir, `/tmp/mxit-<hex>` with mode `0700` (refused if the name exists, never adopted), holding `bin/`, `home/`, `home/.claude/sessions/`, `work/` and `tmp/`. Dropping it removes everything unless the core stop failed.
 - `Server::start(mux, &dir)` runs `<mux> -S <dir>/s -f /dev/null new-session -d -x 200 -y 50 -c <dir>/work sh` from a cleared environment, and every later call is `<mux> -S <socket> -N …`. No `TMUX`, `RMUX`, `MUX_AGENTS_STATE` or client variable of the caller's own session reaches a pane.
 - `Mux::ALL` is `tmux` on `PATH`, `$MUX_AGENTS_TMUX32` (tmux 3.2a) and `rmux` on `PATH`. A multiplexer that is not installed is skipped with a message, unless `MUX_AGENTS_LIVE_REQUIRE` names it.
 - Dropping the server snapshots its descendants, writes `<dir>/quit`, kills the server, waits for it and each descendant (SIGKILL after 5 s), removes the socket, then removes the lock files whose keys name this server. A pid is trusted only while it has the start read at `start`, so a reused pid is never signalled.
 - On Windows, `tests/live_windows.rs` starts a private rmux server per test (`rmux -L <name>`) whose root pane is `cmd.exe`, with `claude.exe` on `PATH` as the fake client, and drives the side bar's clicks and keys as a terminal would.
 
+
+### Fixture folder names
+
+- Every test fixture folder is named by one maker, `mux_agent::util::fixture_name(prefix)`: `<prefix><12 hex>`, or `<prefix>g<id>-<12 hex>` while `MUX_AGENTS_GATE_ID` holds a gate's pid (all digits). A repo pin fails on a folder named past it (`every_fixture_folder_is_named_by_the_one_tagged_maker`).
+- `leftovers.sh check` under that variable matches only `<prefix>g<id>-*`, so a folder another run makes at the same time is never this gate's leftover. Without it, every fixture folder counts.
+- An entry another run removes while `find` scans is no failed scan: each error line must name, in BSD's or GNU's words, a path under the scanned place that no longer exists. Any other error, an unreadable place included, still gives exit 2.
 ### A private herdr-core per fixture
 
 - `PrivateCore` clears the environment, keeps only listed account and runtime variables, and points `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` and `TMPDIR` into the fixture dir.

@@ -354,8 +354,10 @@ self-test)
             esac
         done
     done
-    # Two gates' folders at once: each gate's check reports its own folder and never the other's.
+    # Two gates' folders at once: each gate's check reports its own folder and never the other's; a run with no gate id
+    # reports both.
     m=$(sh "$self" start)
+    bare=$(sh "$self" start)
     sleep 1
     fresh "/tmp/mxl-g$gid-twogates.XXXXXX"
     ours=$f
@@ -363,10 +365,12 @@ self-test)
     theirs=$f
     out=$(MUX_AGENTS_GATE_ID=$gid sh "$self" check "$m")
     rc=$?
-    rmdir "$ours" "$theirs"
     [ "$rc" = 1 ] || { echo "self-test: gate $gid's own folder gave exit $rc: $out"; exit 1; }
     case "$out" in *"$ours"*) ;; *) echo "self-test: gate $gid's folder $ours was not reported: $out"; exit 1 ;; esac
     case "$out" in *"$theirs"*) echo "self-test: gate $gid reported gate $other's $theirs: $out"; exit 1 ;; esac
+    out=$(sh "$self" check "$bare")
+    rmdir "$ours" "$theirs"
+    case "$out" in *"$ours"*"$theirs"* | *"$theirs"*"$ours"*) ;; *) echo "self-test: no gate id missed a gate's folder: $out"; exit 1 ;; esac
     m=$(sh "$self" start)
     out=$(MUX_AGENTS_GATE_ID=x1 sh "$self" check "$m" 2>&1)
     rc=$?

@@ -131,3 +131,15 @@ for (const env of [{}, { HC_TERMINAL_ID: 't1' }, { TMUX: 'x', CLAUDE_CODE_REMOTE
     expect(seen.argv.filter(a => a.includes('sidebar'))).toEqual([])
   })
 }
+
+// A Claude Code background session runs under its daemon, never in a pane, even when a TMUX leaked into its environment
+// from the daemon's own: its SessionStart runs no side bar (the binary would refuse `background`), so the hook stays
+// silent there. The session itself is still reported.
+for (const env of [{ TMUX: 'x', CLAUDE_JOB_DIR: '/jobs/95a04bfa' }, { RMUX: 'x', CLAUDE_JOB_DIR: '/jobs/95a04bfa' }]) {
+  test(`in a background session (${Object.keys(env)[0]} leaked) a SessionStart opens no side bar`, async ($, on) => {
+    const { seen, clock } = world(on, env)
+    await ($ as any).classic.SessionStart({ source: 'startup', session_id: SID })
+    await clock.settle()
+    expect(seen.argv).toEqual([['sh', `${seen.root}/scripts/mux-agent`, 'report', '-Session', SID, '-Source', 'startup', '-Quiet']])
+  })
+}

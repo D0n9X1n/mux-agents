@@ -29,11 +29,9 @@ const TICK: Duration = Duration::from_millis(100);
 const BRIEF: Duration = Duration::from_secs(2);
 
 /// A fixture folder's name: `<prefix>g<gate>-<hex>` under a gate, else `<prefix><hex>`.
+/// The one maker's name (`mux_agent::util::fixture_name_for`): tagged only by a gate id that is all digits.
 pub fn root_name(prefix: &str, gate: Option<&str>, hex: &str) -> String {
-    match gate {
-        Some(gate) => format!("{prefix}g{gate}-{hex}"),
-        None => format!("{prefix}{hex}"),
-    }
+    mux_agent::util::fixture_name_for(prefix, gate, hex)
 }
 
 /// Where fixture folders are made: `/tmp` on Unix (short, for socket paths), the temp folder on Windows.

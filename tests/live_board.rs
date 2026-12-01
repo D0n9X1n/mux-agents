@@ -148,7 +148,7 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
         "{kinds:?}"
     );
     assert!(feed.contained(), "a feed process outside its job");
-    let guard = feed.pid();
+    let feed_guard = feed.pid();
     let at = Instant::now();
     feed.cancel();
     assert!(at.elapsed() <= Duration::from_secs(2), "{:?}", at.elapsed());
@@ -163,8 +163,8 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
     );
     let table = mux_agent::proc::host().table().unwrap();
     assert!(
-        !table.iter().any(|r| r.pid == guard),
-        "the guard {guard} survived"
+        !table.iter().any(|r| r.pid == feed_guard),
+        "the guard {feed_guard} survived"
     );
     assert!(core.stop());
 }

@@ -1847,7 +1847,7 @@ mod tests {
             SetConsoleCtrlHandler(None, 0);
             SetConsoleCtrlHandler(Some(swallow), 1);
         }
-        let ready = std::env::temp_dir().join(format!("mxc-{}", crate::util::hex_id().unwrap()));
+        let ready = std::env::temp_dir().join(crate::util::fixture_name("mxc-"));
         let ready_arg = ready.to_string_lossy().into_owned();
         let call = std::thread::spawn(move || {
             let args = probe_args("probe_hold", &[&ready_arg]);

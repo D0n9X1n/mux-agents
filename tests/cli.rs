@@ -4,13 +4,16 @@ use std::process::Command;
 
 #[path = "support/bounded.rs"]
 mod bounded;
+#[path = "support/pty_host.rs"]
+mod pty_host;
 #[path = "support/teardown.rs"]
 mod teardown;
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Never inside the caller's own multiplexer: no endpoint, so no call can reach a real server. Never in a herdr terminal
-// either: run from one, every verb would refuse `herdr` before the check a test names.
+// either: run from one, every verb would refuse `herdr` before the check a test names. Nor in a Claude Code background
+// job: its CLAUDE_JOB_DIR would turn every `endpoint` into `background`.
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     command.args(args);
@@ -22,6 +25,7 @@ fn command(args: &[&str]) -> Command {
         "SANDBOX_RUNTIME",
         "MUX_AGENTS_STATE",
         "HC_TERMINAL_ID",
+        "CLAUDE_JOB_DIR",
     ] {
         command.env_remove(name);
     }
@@ -30,6 +34,12 @@ fn command(args: &[&str]) -> Command {
 
 fn mux_agent(args: &[&str]) -> (i32, String, String) {
     output(command(args))
+}
+
+// What `verb` outside any pane replies from this process: `expected`, or, when this process itself runs under a real
+// pty host, the binary's exact `background` refusal. The actual reply is compared with it, never replaced.
+fn outside(expected: (i32, String, String), verb: &str) -> (i32, String, String) {
+    pty_host::outside_reply(expected, verb, false, NL)
 }
 
 fn output(mut command: Command) -> (i32, String, String) {
@@ -89,15 +99,19 @@ fn no_args_usage_exit_2() {
 // unit tests in src/cli.rs; these check the bytes and exit code the entry produces.
 #[test]
 fn verb_and_flags_match_without_case() {
+    let text = (
+        1,
+        format!("code: 1\ncheck: endpoint\nmessage: not inside a tmux or rmux pane{NL}"),
+        String::new(),
+    );
     assert_eq!(
         mux_agent(&["LIST", "-all", "-TEXT"]),
-        (
-            1,
-            format!("code: 1\ncheck: endpoint\nmessage: not inside a tmux or rmux pane{NL}"),
-            String::new()
-        )
+        pty_host::outside_reply(text, "list", true, NL)
     );
-    assert_eq!(mux_agent(&["List", "-ALL"]), endpoint("list"));
+    assert_eq!(
+        mux_agent(&["List", "-ALL"]),
+        outside(endpoint("list"), "list")
+    );
     // No task: the verb's own usage refusal, so the verb is named.
     let spawn_usage = format!(
         r#"{{"ok":false,"verb":"spawn","code":2,"check":"usage","message":"{SPAWN}"}}{NL}"#
@@ -109,7 +123,7 @@ fn verb_and_flags_match_without_case() {
     // A value flag takes the next token whatever it looks like, so this -Text is the task.
     assert_eq!(
         mux_agent(&["spawn", "-Client", "claude", "-Task", "-Text"]),
-        endpoint("spawn")
+        outside(endpoint("spawn"), "spawn")
     );
 }
 
@@ -186,10 +200,16 @@ fn version_outside_mux() {
 fn positional_bounds() {
     assert_eq!(mux_agent(&["focus"]), verb_usage("focus", FOCUS));
     assert_eq!(mux_agent(&["focus", "a", "b"]), verb_usage("focus", FOCUS));
-    assert_eq!(mux_agent(&["focus", "a"]), endpoint("focus"));
+    assert_eq!(
+        mux_agent(&["focus", "a"]),
+        outside(endpoint("focus"), "focus")
+    );
     assert_eq!(mux_agent(&["list", "x"]), verb_usage("list", LIST));
-    assert_eq!(mux_agent(&["read"]), endpoint("read"));
-    assert_eq!(mux_agent(&["read", "a", "-Lines", "5"]), endpoint("read"));
+    assert_eq!(mux_agent(&["read"]), outside(endpoint("read"), "read"));
+    assert_eq!(
+        mux_agent(&["read", "a", "-Lines", "5"]),
+        outside(endpoint("read"), "read")
+    );
     assert_eq!(mux_agent(&["read", "a", "b"]), verb_usage("read", READ));
     assert_eq!(
         mux_agent(&["watch", ""]),
@@ -199,8 +219,104 @@ fn positional_bounds() {
 
 #[test]
 fn list_outside_mux_refuses_endpoint_1() {
-    assert_eq!(mux_agent(&["list"]), endpoint("list"));
-    assert_eq!(mux_agent(&["list", "-All"]), endpoint("list"));
+    assert_eq!(mux_agent(&["list"]), outside(endpoint("list"), "list"));
+    assert_eq!(
+        mux_agent(&["list", "-All"]),
+        outside(endpoint("list"), "list")
+    );
+}
+
+// The outside-pane fixture holds whatever the session running the tests leaked: a Claude Code background job's
+// CLAUDE_JOB_DIR must not turn its `endpoint` into `background`. This test runs the endpoint test again in a process of
+// its own with the variable set, as a background session would run the suite.
+#[test]
+fn the_outside_pane_fixture_ignores_a_leaked_job_dir() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "list_outside_mux_refuses_endpoint_1",
+            "--test-threads",
+            "1",
+        ])
+        .env("CLAUDE_JOB_DIR", "/jobs/example")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+// The shared pty-host check reads a fake table: a host in Claude Code's exact form above the process counts, wherever it
+// is; none, the short or option-value forms, or a table that ends at an unreadable row do not.
+#[test]
+fn the_pty_host_check_finds_an_exact_host_above_the_process() {
+    // Each row's executable is its command line's first word, which the product's recognizer reads.
+    let row = |pid: u32, ppid: u32, argv: &[&str]| mux_agent::proc::Row {
+        pid,
+        ppid,
+        start: Some(i64::from(pid)),
+        path: Some(argv[0].to_string()),
+        argv: Some(argv.iter().map(|a| a.to_string()).collect()),
+        image: None,
+    };
+    let claude = if cfg!(windows) {
+        "C:/opt/claude.exe"
+    } else {
+        "/opt/claude"
+    };
+    let exact = [
+        claude,
+        "--bg-pty-host",
+        "/s.sock",
+        "100",
+        "48",
+        "--",
+        "/opt/claude",
+    ];
+    let mut other = exact;
+    other[0] = "/bin/other";
+    let table = |host: &[&str]| {
+        vec![
+            row(1, 0, &["launchd"]),
+            row(6, 1, &["/opt/claude", "daemon", "run"]),
+            row(7, 6, host),
+            row(8, 7, &["/opt/claude", "--session-id", "x"]),
+            row(9, 8, &["/bin/zsh", "-c", "cargo test"]),
+            row(10, 9, &["cli-test"]),
+        ]
+    };
+    let below = |rows: Vec<mux_agent::proc::Row>| {
+        pty_host::below_pty_host_in(10, |pid| rows.iter().find(|r| r.pid == pid).cloned())
+    };
+    assert!(below(table(&exact)));
+    for host in [
+        &["/opt/claude", "--bg-pty-host", "/s.sock"][..],
+        &[
+            "/opt/claude",
+            "--append-system-prompt",
+            "--bg-pty-host",
+            "/s",
+            "1",
+            "1",
+            "--",
+            "x",
+        ],
+        &["/bin/other"],
+        // The exact tail on an executable that is no Claude client.
+        &other,
+    ] {
+        assert!(!below(table(host)), "{host:?}");
+    }
+    // A parent that started after its child is a reused pid: the walk ends there, so the host above is not reached.
+    let mut newer = table(&exact);
+    newer.iter_mut().find(|r| r.pid == 7).unwrap().start = Some(50);
+    assert!(!below(newer));
+    // The host is never reached through a row that cannot be read.
+    let mut gap = table(&exact);
+    gap.retain(|r| r.pid != 8);
+    assert!(!below(gap));
 }
 
 // The refusal names the multiplexer the caller's variable names, even when its value is unusable: RMUX before TMUX.
@@ -217,7 +333,11 @@ fn endpoint_refusal_names_the_mux() {
     ] {
         let mut call = command(&["list"]);
         call.envs(vars.iter().copied());
-        assert_eq!(output(call), endpoint_in("list", mux), "{vars:?}");
+        assert_eq!(
+            output(call),
+            outside(endpoint_in("list", mux), "list"),
+            "{vars:?}"
+        );
     }
 }
 

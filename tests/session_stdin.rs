@@ -11,6 +11,9 @@ mod teardown;
 
 use serde_json::{Value, json};
 
+#[path = "support/pty_host.rs"]
+mod pty_host;
+
 const SID: &str = "0f11fc2f-2032-48ef-a920-4af2a8e5af50";
 
 /// hooks.json's `sessionStart` command for `field` (`bash` or `command`), without `-Quiet` so the reply can be read.
@@ -36,6 +39,8 @@ fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, b
         "TMUX_PANE",
         "HC_TERMINAL_ID",
         "SANDBOX_RUNTIME",
+        // A Claude Code background job's marker: the sidebar hook would refuse `background`, not `endpoint`.
+        "CLAUDE_JOB_DIR",
     ] {
         command.env_remove(v);
     }
@@ -228,19 +233,25 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&line);
     let (code, reply, _) = run(sh, "sidebar-compact", compact.as_bytes());
+    // Run from a Claude Code background session, the start refuses `background` before it skips its source.
+    let want = match pty_host::below_pty_host() {
+        true => (Some(1), json!(null), json!("background")),
+        false => (Some(0), json!("source"), json!(null)),
+    };
     assert_eq!(
-        (code, &reply["skipped"]),
-        (Some(0), &json!("source")),
+        (code, reply["skipped"].clone(), reply["check"].clone()),
+        want,
         "{reply}"
     );
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&line);
     let (code, reply, _) = run(sh, "sidebar-startup", &body());
-    assert_eq!(
-        (code, &reply["check"]),
-        (Some(1), &json!("endpoint")),
-        "{reply}"
-    );
+    // Run from a Claude Code background session, the same verb refuses `background`: right there too, compared as is.
+    let want = match pty_host::below_pty_host() {
+        true => json!("background"),
+        false => json!("endpoint"),
+    };
+    assert_eq!((code, &reply["check"]), (Some(1), &want), "{reply}");
     // As Copilot runs it: quiet, and success whatever happens.
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&cmd);
