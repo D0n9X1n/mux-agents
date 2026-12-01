@@ -75,6 +75,7 @@ pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
         .expect("a state root inside its fixture folder");
     std::fs::create_dir_all(folder).unwrap();
     let env = private_env::private_vars(folder);
+    let hc = private_env::PrivateHc(env.clone());
     let home = folder.join("home");
     mux_agent::ctx::Ctx {
         env: mux_agent::ctx::Env::from_os(env),
@@ -86,7 +87,7 @@ pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
         os: mux_agent::proc::host(),
         mux: std::cell::RefCell::new(None),
         member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
-        hc: Box::new(mux_agent::hc::NativeHc),
+        hc: Box::new(hc),
         clock: Box::new(mux_agent::ctx::SystemClock),
         admitted: false,
         tty: false,

@@ -5984,8 +5984,36 @@ fn private_env_findings(
             ));
             continue;
         };
-        let squeezed: String = code[at..*end].split_whitespace().collect();
-        if !squeezed.contains(&format!("private_env(&mut{variable},")) {
+        // The private_env call on this variable, and what the command did before it.
+        let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+        let guard = code[at..*end]
+            .match_indices("private_env(")
+            .map(|(k, _)| at + k)
+            .find(|&k| {
+                squeeze(&code[k..(k + 80 + variable.len()).min(*end)])
+                    .starts_with(&format!("private_env(&mut{variable},"))
+            });
+        let launched_first = guard.is_some_and(|g| {
+            let before = squeeze(&code[at + NEW.len()..g]);
+            let b = before.as_bytes();
+            let word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+            let bounded = |k: usize| k == 0 || !word_byte(b[k - 1]);
+            [".output(", ".spawn(", ".status("].iter().any(|call| {
+                before
+                    .match_indices(&format!("{variable}{call}"))
+                    .any(|(k, _)| bounded(k))
+            }) || ["(&mut", "(", "(&"].iter().any(|open| {
+                [")", ","]
+                    .iter()
+                    .any(|close| before.contains(&format!("{open}{variable}{close}")))
+                    || before.contains(&format!("{open}{variable}."))
+            })
+        });
+        if launched_first {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) is launched before private_env(&mut {variable}, ..)"
+            ));
+        } else if guard.is_none() {
             found.push(format!(
                 "{file}: fn {name}: Command::new({arg}) without private_env(&mut {variable}, ..)"
             ));
@@ -6028,8 +6056,7 @@ fn private_env_findings(
 /// Whether the spawn pin scans `file`: every Rust file under tests/, nested modules included, but this one (its own
 /// samples are planted on purpose).
 fn spawn_scanned(file: &str) -> bool {
-    let _ = file;
-    true
+    file.starts_with("tests/") && file.ends_with(".rs") && file != "tests/repo.rs"
 }
 
 #[test]

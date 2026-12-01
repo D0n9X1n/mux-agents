@@ -17,27 +17,6 @@ pub struct PrivateCore {
     owned: bool,
     started: bool,
 }
-/// hc as the library runs it, but every call with exactly the private env of a fixture folder: the probe's
-/// `hc --version` never inherits this process's HC_*, HOME or XDG_RUNTIME_DIR.
-struct PrivateHc(Vec<(OsString, OsString)>);
-
-impl mux_agent::hc::Hc for PrivateHc {
-    fn find(&self, name: &str, path: &str) -> Option<PathBuf> {
-        let image = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        mux_agent::mux::find_on_path(&image, path)
-    }
-
-    fn captured(
-        &self,
-        path: &Path,
-        args: &[&str],
-        timeout: Duration,
-    ) -> mux_agent::error::Res<mux_agent::spawn::Out> {
-        mux_agent::spawn::captured_env(path, args, timeout, &self.0)
-            .map_err(|_| mux_agent::error::Refusal::internal("hc call failed"))
-    }
-}
-
 impl PrivateCore {
     pub fn installed() -> PathBuf {
         let c = mux_agent::ctx::Ctx {
@@ -50,7 +29,7 @@ impl PrivateCore {
             os: mux_agent::proc::host(),
             mux: std::cell::RefCell::new(None),
             member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
-            hc: Box::new(PrivateHc(private_env::private_vars(
+            hc: Box::new(private_env::PrivateHc(private_env::private_vars(
                 &private_env::fixture_dir("mxit-"),
             ))),
             clock: Box::new(mux_agent::ctx::SystemClock),

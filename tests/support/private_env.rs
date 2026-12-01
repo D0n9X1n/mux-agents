@@ -82,6 +82,27 @@ pub fn private_vars(dir: &Path) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+/// hc as the library runs it, but every call with exactly a private environment (`private_vars`): no hc call made
+/// through a test's context inherits this process's HC_*, HOME or XDG_RUNTIME_DIR, and each starts in the private HOME.
+pub struct PrivateHc(pub Vec<(OsString, OsString)>);
+
+impl mux_agent::hc::Hc for PrivateHc {
+    fn find(&self, name: &str, path: &str) -> Option<PathBuf> {
+        let image = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        mux_agent::mux::find_on_path(&image, path)
+    }
+
+    fn captured(
+        &self,
+        path: &Path,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> mux_agent::error::Res<mux_agent::spawn::Out> {
+        mux_agent::spawn::captured_env(path, args, timeout, &self.0)
+            .map_err(|_| mux_agent::error::Refusal::internal("hc call failed"))
+    }
+}
+
 /// 0700 on Unix whatever the umask (which only narrows what `mkdir` makes): the lock walk refuses a parent others can
 /// write.
 fn private_mode(dir: &Path) {
