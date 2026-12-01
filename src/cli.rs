@@ -335,9 +335,42 @@ fn version(_: &Ctx, _: &Request) -> Res<Map<String, Value>> {
     Ok(version_data())
 }
 
+/// How this binary was built, as bytes it always carries: `MUXAGENT-BUILD:debug=<0|1>;live=<0|1>;test-panic=<0|1>;`.
+/// package.sh reads them from each packaged file (`check_build`) and refuses one that is not a release build.
+pub static BUILD_MARKER: [u8; 43] = build_marker();
+
+const fn build_marker() -> [u8; 43] {
+    let mut b = *b"MUXAGENT-BUILD:debug=0;live=0;test-panic=0;";
+    if cfg!(debug_assertions) {
+        b[21] = b'1';
+    }
+    if cfg!(feature = "live") {
+        b[28] = b'1';
+    }
+    if cfg!(feature = "test-panic") {
+        b[41] = b'1';
+    }
+    b
+}
+
+/// The build the marker records: whether debug assertions are on, and the test features, in name order.
+fn build_info() -> (bool, Vec<&'static str>) {
+    // Read at run time, so the marker stays in the binary whatever the optimizer folds.
+    let b = std::hint::black_box(&BUILD_MARKER);
+    let on = |at: usize| b[at] == b'1';
+    let features = [(on(28), "live"), (on(41), "test-panic")]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+    (on(21), features)
+}
+
 fn version_data() -> Map<String, Value> {
     let mut data = Map::new();
     data.insert("version".into(), env!("CARGO_PKG_VERSION").into());
+    let (debug, features) = build_info();
+    data.insert("debugAssertions".into(), debug.into());
+    data.insert("features".into(), features.into());
     data
 }
 

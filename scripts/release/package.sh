@@ -58,6 +58,16 @@ sum256() {
 }
 
 # assemble <dir>: writes <dir>/SHA256SUMS over every <dir>/*/mux-agent* and removes any per-directory SHA256SUMS.
+# check_build <file>: succeeds when file carries exactly one build marker and it is the release build's: built
+# --release with no debug assertions and no test feature (MUXAGENT-BUILD in src/cli.rs).
+check_build() {
+  markers=$(LC_ALL=C grep -a -o 'MUXAGENT-BUILD:debug=[01];live=[01];test-panic=[01];' "$1" 2>/dev/null | sort -u)
+  if [ "$markers" != 'MUXAGENT-BUILD:debug=0;live=0;test-panic=0;' ]; then
+    echo "package.sh: $1 is not a release build: ${markers:-no build marker}" >&2
+    return 1
+  fi
+}
+
 assemble() {
   [ -d "$1" ] || die "$1 is not a directory"
   (
@@ -116,6 +126,7 @@ main() {
   mkdir -p "$out/$os-$arch" || die "cannot create $out/$os-$arch"
   cp "$built" "$dest" || die "cannot copy $built"
   check_header "$os" "$arch" "$dest" || { rm -f "$dest"; exit 1; }
+  check_build "$dest" || { rm -f "$dest"; exit 1; }
   if [ "$os" = macos ]; then codesign -f -s - "$dest" || die "codesign failed for $dest"; fi
   chmod 0755 "$dest" || die "cannot chmod $dest"
   assemble "$out"
