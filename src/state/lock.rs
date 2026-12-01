@@ -106,8 +106,13 @@ pub fn root_of(_: &Ctx) -> Res<PathBuf> {
 /// one, as `root_of` does; a release build takes `key` itself.
 #[cfg(any(windows, test))]
 pub(crate) fn mutex_key(ctx: &Ctx, key: &str) -> Res<String> {
-    let _ = ctx;
-    Ok(key.to_owned())
+    #[cfg(any(test, feature = "test-panic", feature = "live"))]
+    return root_of(ctx).map(|root| format!("{}|{key}", root.display()));
+    #[cfg(not(any(test, feature = "test-panic", feature = "live")))]
+    {
+        let _ = ctx;
+        Ok(key.to_owned())
+    }
 }
 
 /// Whether a lock kept outside the lock root (the Windows goals record's own lock file, under its state root) may be
@@ -115,8 +120,13 @@ pub(crate) fn mutex_key(ctx: &Ctx, key: &str) -> Res<String> {
 /// release build always may.
 #[cfg(any(windows, test))]
 pub(crate) fn lock_allowed(ctx: &Ctx) -> Res<()> {
-    let _ = ctx;
-    Ok(())
+    #[cfg(any(test, feature = "test-panic", feature = "live"))]
+    return root_of(ctx).map(|_| ());
+    #[cfg(not(any(test, feature = "test-panic", feature = "live")))]
+    {
+        let _ = ctx;
+        Ok(())
+    }
 }
 
 // Whether `path` is an existing folder of `uid` that no one else can write; `false` when nothing is there.
@@ -415,7 +425,8 @@ pub(crate) fn try_with_lock_in<T>(
 /// in `with_lock`): `None` when another holder has it. A refusal of `f`'s own is passed on.
 #[cfg(windows)]
 pub fn try_with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    once(|f| with_lock_timeout(ctx, key, Duration::ZERO, f), f)
+    let key = mutex_key(ctx, key)?;
+    once(|f| with_lock_timeout(ctx, &key, Duration::ZERO, f), f)
 }
 
 // A zero-wait lock call: its `lock` refusal before `f` ran is "busy", anything else is `f`'s own.
@@ -470,7 +481,7 @@ fn open_lock(path: &Path) -> Res<std::fs::File> {
 /// refuses 2 `lock`. Callers take the session lock before the mailbox lock.
 #[cfg(windows)]
 pub fn with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    with_lock_timeout(ctx, key, LOCK_WAIT, f)
+    with_lock_timeout(ctx, &mutex_key(ctx, key)?, LOCK_WAIT, f)
 }
 
 #[cfg(windows)]
@@ -1213,13 +1224,24 @@ mod tests {
         #[test]
         fn windows_try_takes_once_without_waiting() {
             let key = key();
+            // A test build names the mutex under its lock root (never a real run's name): held here by that name.
+            let tmp = crate::testing::TempDir::new();
+            let root = tmp.path().join("locks").to_str().unwrap().to_owned();
+            let named = |root: &str| {
+                let mut ctx = Fakes::default().ctx();
+                ctx.env = crate::ctx::Env::from_pairs([(TEST_LOCKS, root)]);
+                ctx
+            };
+            let held = mutex_key(&named(&root), &key).unwrap();
             let attempt = |key: &str| {
-                let key = key.to_owned();
+                let (key, root) = (key.to_owned(), root.clone());
                 std::thread::spawn(move || {
                     let ran = Arc::new(AtomicBool::new(false));
                     let seen = ran.clone();
                     let at = std::time::Instant::now();
-                    let got = try_with_lock(&Fakes::default().ctx(), &key, || {
+                    let mut ctx = Fakes::default().ctx();
+                    ctx.env = crate::ctx::Env::from_pairs([(TEST_LOCKS, root.as_str())]);
+                    let got = try_with_lock(&ctx, &key, || {
                         seen.store(true, Ordering::SeqCst);
                         Ok(1u8)
                     });
@@ -1230,7 +1252,7 @@ mod tests {
             };
             let ctx = Fakes::default().ctx();
             let (ran, busy, took) =
-                with_lock_timeout(&ctx, &key, LOCK_WAIT, || Ok(attempt(&key))).unwrap();
+                with_lock_timeout(&ctx, &held, LOCK_WAIT, || Ok(attempt(&key))).unwrap();
             assert_eq!((ran, busy), (false, Ok(None)));
             assert!(took < Duration::from_secs(1), "{took:?}");
             let (ran, free, _) = attempt(&key);

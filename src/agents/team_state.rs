@@ -151,10 +151,15 @@ fn goals_lock<T>(ctx: &Ctx, dir: &Path, core_id: &str, f: impl FnOnce() -> Res<T
     {
         let held =
             || crate::state::lock::admission_in(ctx, dir, &key, crate::state::lock::LOCK_WAIT, f);
+        // The crate's own tests record the hold, under their World's private state root.
         #[cfg(test)]
         return crate::testing::locked(&key, held);
+        // A test-feature build takes this file lock only when the run names its lock root, as every other lock.
         #[cfg(not(test))]
-        return held();
+        {
+            crate::state::lock::lock_allowed(ctx)?;
+            held()
+        }
     }
 }
 
