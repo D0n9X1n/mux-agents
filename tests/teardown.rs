@@ -123,6 +123,9 @@ struct FakeCore {
     answers: Mutex<VecDeque<Result<Option<Status>, String>>>,
     terminals: Vec<u32>,
     stop_fails: AtomicBool,
+    // Once a stop succeeded, every status is this: nothing answers (a stopped core), or a core started again.
+    stopped: AtomicBool,
+    after_stop: Mutex<Result<Option<Status>, String>>,
 }
 
 impl FakeCore {
@@ -139,6 +142,8 @@ impl FakeCore {
             answers: Mutex::new(answers.into()),
             terminals,
             stop_fails: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            after_stop: Mutex::new(Ok(None)),
         })
     }
 }
@@ -146,6 +151,9 @@ impl FakeCore {
 impl CoreLink for FakeCore {
     fn status(&self) -> Result<Option<Status>, String> {
         say(&self.log, "status".into());
+        if self.stopped.load(Ordering::SeqCst) {
+            return self.after_stop.lock().unwrap().clone();
+        }
         let mut a = self.answers.lock().unwrap();
         if a.len() > 1 {
             a.pop_front().unwrap()
@@ -162,11 +170,13 @@ impl CoreLink for FakeCore {
         if self.stop_fails.load(Ordering::SeqCst) {
             Err("hc server stop exited 1".into())
         } else {
+            self.stopped.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
     fn start(&self) -> Result<(), String> {
         say(&self.log, "start".into());
+        self.stopped.store(false, Ordering::SeqCst);
         Ok(())
     }
     fn endpoint(&self) -> PathBuf {
@@ -323,7 +333,9 @@ fn the_exit_handle_is_opened_before_the_stop() {
     assert_eq!(root.release(), Verdict::Gone);
     assert_eq!(
         said(&w.log),
-        ["status", "watch 7", "status", "stop", "exited 7", "holders"]
+        [
+            "status", "watch 7", "status", "stop", "exited 7", "holders", "status"
+        ]
     );
     assert!(!root.path().exists());
 }
@@ -706,6 +718,8 @@ fn a_stop_mid_test_runs_the_one_proof_and_keeps_the_folder() {
         ["status", "watch 7", "status", "stop", "exited 7"]
     );
     assert!(root.path().is_dir());
+    // Running again, its next stop fails.
+    core.start().unwrap();
     core.stop_fails.store(true, Ordering::SeqCst);
     let why = root
         .handle()
@@ -735,7 +749,7 @@ fn a_gone_core_whose_holders_remain_is_started_and_stopped_through_hc() {
     assert_eq!(
         seen[from..],
         [
-            "start", "status", "watch 8", "status", "stop", "exited 8", "holders"
+            "start", "status", "watch 8", "status", "stop", "exited 8", "holders", "status"
         ],
         "{seen:?}"
     );
@@ -908,8 +922,9 @@ fn a_core_that_starts_again_after_its_stop_keeps_the_folder_naming_it() {
     let w = World::new();
     let root = w.root();
     // The proof's two reads see pid 7; every read after its stop sees pid 9, a core started again.
-    root.handle()
-        .core(FakeCore::new(&w.log, vec![status(7), status(7), status(9)]));
+    let core = FakeCore::new(&w.log, vec![status(7)]);
+    *core.after_stop.lock().unwrap() = status(9);
+    root.handle().core(core);
     let why = kept(&root.release());
     assert!(why.contains("pid 9") && why.contains("h.sock"), "{why}");
     assert!(root.path().is_dir());

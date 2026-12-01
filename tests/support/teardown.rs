@@ -238,6 +238,24 @@ impl Inner {
         {
             why.push(format!("held: {e}"));
         }
+        // Last, every core's own endpoint once more: a core an hc call started again after its stop (an hc client the
+        // fixture did not end first) answers there, and its process may name nothing the holder read sees.
+        if why.is_empty() {
+            for core in &self.cores {
+                match core.status() {
+                    Ok(None) => {}
+                    Ok(Some(s)) => why.push(format!(
+                        "pid {} answers on {} after its stop: a core started again; never signalled",
+                        s.pid,
+                        core.endpoint().display()
+                    )),
+                    Err(e) => why.push(format!(
+                        "{} cannot be shown free after its stop: {e}",
+                        core.endpoint().display()
+                    )),
+                }
+            }
+        }
         if !why.is_empty() {
             return Verdict::Kept(why);
         }
