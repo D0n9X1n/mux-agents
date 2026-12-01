@@ -717,6 +717,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_detach() {
+        if !probing() {
+            return;
+        }
+        // A descendant with stdio of its own, left running when this probe exits: the core an hc call starts on a
+        // socket that has none. Its pid goes to the given folder.
+        let dir = probe_arg();
+        // Never waited on: it must outlive this probe, which exits at once.
+        #[allow(clippy::zombie_processes)]
+        let child = Std::new(me())
+            .args(probe_args("probe_sleep", &[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let temp = dir.join("pid.tmp");
+        std::fs::write(&temp, child.id().to_string()).unwrap();
+        std::fs::rename(&temp, dir.join("pid")).unwrap();
+    }
+
+    // A call that ends in time leaves what its child started running, on every OS: an hc call that finds no core starts
+    // one, and that core must outlive the call. Only a timeout kills the tree (below).
+    #[test]
+    fn captured_leaves_a_detached_descendant_running() {
+        let dir = TempDir::new();
+        let out = probe(
+            "probe_detach",
+            &[dir.path().to_str().unwrap()],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
+        let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
+            .expect("the probe started its descendant")
+            .trim()
+            .parse()
+            .unwrap();
+        // Ended by the call's job, it would be gone within moments.
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = alive(pid);
+        end(pid);
+        assert!(survived, "descendant {pid} ended with the call");
+    }
+
+    // Ends a probe this test started, by its pid: a 30 s sleeper of this binary that nothing else knows.
+    #[cfg(unix)]
+    fn end(pid: u32) {
+        // SAFETY: a plain signal to the probe this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[cfg(windows)]
+    fn end(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: plain open of the probe this test started; null when it is gone.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            // SAFETY: a live handle, closed once.
+            unsafe {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    #[test]
     fn captured_timeout_kills_the_tree_and_errs() {
         // The descendant proves the whole tree is killed (MuxAgents.ps1:283, Kill($true)), not just the child.
         timeout_kills_tree(false);
