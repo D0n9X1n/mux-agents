@@ -2,7 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -37,6 +37,22 @@ const MAX_STEP: Duration = Duration::from_millis(50);
 /// Kill($true) did (its process group on Unix, its job object on Windows), and the call fails with `TimedOut`.
 pub fn captured(path: &Path, args: &[&str], timeout: Duration) -> io::Result<Out> {
     captured_with(path, args, timeout, None)
+}
+
+/// The folder a child starts in: the home its exact environment `env` names (HOME; USERPROFILE on Windows), else, for
+/// a child that inherits this process's environment (`None`), this process's home. A child given a private HOME never
+/// starts in the caller's.
+fn child_home(env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    match env {
+        Some(env) => env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|(_, v)| PathBuf::from(v))
+            .filter(|p| p.is_absolute()),
+        None => std::env::home_dir(),
+    }
 }
 
 /// `captured` with exactly the environment `env`: nothing inherited.
@@ -96,7 +112,7 @@ fn captured_kill(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(home) = std::env::home_dir() {
+    if let Some(home) = child_home(env) {
         command.current_dir(home);
     }
     own_group(&mut command);
@@ -796,7 +812,7 @@ impl StreamChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(home) = std::env::home_dir() {
+        if let Some(home) = child_home(Some(env)) {
             command.current_dir(home);
         }
         own_group(&mut command);
@@ -1178,7 +1194,7 @@ mod win_stream {
             let application = wide(&path.to_string_lossy());
             let mut line = wide(&command_line(path, args));
             let mut block = env_block(env);
-            let cwd = std::env::home_dir().map(|h| wide(&h.to_string_lossy()));
+            let cwd = super::child_home(Some(env)).map(|h| wide(&h.to_string_lossy()));
             let mut process = PROCESS_INFORMATION::default();
             // SAFETY: every pointer is live for the call; the command line buffer is writable as required.
             check(unsafe {
