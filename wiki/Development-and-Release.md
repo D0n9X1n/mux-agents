@@ -71,6 +71,7 @@ sh tests/shim.sh
 - Clippy runs on all three runners, so code behind `cfg(unix)` and `cfg(windows)` is linted on the OS that compiles it; `-D warnings` makes every warning a failure.
 - `cargo test --features test-panic` runs the unit tests and every integration test not gated on `live`, among them `tests/repo.rs`, `tests/cli.rs` and `tests/panic.rs`; the feature lets a test make dispatch or the lock panic through `MUX_AGENTS_TEST_PANIC`.
 - `crash_point` runs once more without the feature: the library that ships never exits on `MUX_AGENTS_CRASH`, and a `test-panic` build stops only where `MUX_AGENTS_CRASH` names the step.
+- A debug build, or any build with `test-panic` or `live`, refuses every lock with `1 state` unless `MUX_AGENTS_TEST_LOCKS` names a private root: absolute, no link on its path, a folder of this user at `0700` once it exists, and outside `~/.local/state/mux-agents` (on Windows `%LOCALAPPDATA%\mux-agents`). Tests and the gate set it; to use mux-agent, run the release build (`cargo build --release`) or the packaged binary, which keep the per-user lock root.
 - The release panic test proves that in the release profile a panic leaves as the internal refusal, with no payload or backtrace.
 - `sh tests/shim.sh` tests `scripts/mux-agent` and the shell shortcuts under bash and zsh (the job installs zsh on Linux). On Windows it runs as `SHIM_SHELLS=bash bash tests/shim.sh` under Git Bash, and `tests\shim.cmd` must end with the line `0 failed`.
 - On Windows two more steps run: `scripts\mux-agent.cmd list` outside a multiplexer must exit 1 with `"check":"endpoint"`, and each of the six `hooks.json` commands must exit 0 and print nothing.
@@ -262,8 +263,8 @@ flowchart TD
 | Job | What it does |
 |---|---|
 | `validate` | Refuses a tag that does not point at `$GITHUB_SHA`, then runs `sh scripts/release/gate.sh "$TAG" "$sha" "$on_main" "$RUNNER_TEMP/runs.json" "$version" "$cargo_version"` |
-| `build` | One row per target (below), each `sh scripts/release/package.sh --target "$TARGET" --os "$OS" --arch "$ARCH" --out package`, uploading only the binary |
-| `publish` | Runs `sh scripts/release/package.sh --assemble scripts/bin`, refuses unless `SHA256SUMS` has 6 lines, rechecks the remote tag, asks `gate.sh --dist`, commits `dist $TAG` and pushes it with `--force-with-lease`, then runs `gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes` unless the release exists |
+| `build` | One row per target (below), each `sh scripts/release/package.sh --target "$TARGET" --os "$OS" --arch "$ARCH" --out package`, then `check_build` on the packaged binary (its `MUXAGENT-BUILD` marker must read `debug=0;live=0;test-panic=0;`), uploading only the binary |
+| `publish` | Runs `check_build` on every downloaded binary, then `sh scripts/release/package.sh --assemble scripts/bin`, refuses unless `SHA256SUMS` has 6 lines, rechecks the remote tag, asks `gate.sh --dist`, commits `dist $TAG` and pushes it with `--force-with-lease`, then runs `gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes` unless the release exists |
 
 | Runner | Target | Folder |
 |---|---|---|
