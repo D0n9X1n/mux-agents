@@ -180,10 +180,8 @@ impl PrivateCore {
     /// those members' terminals gone: a Lost member. Each client is gone from the process table before the core starts
     /// again: a killed client still listed, its argv naming its conversation, is what `up` would name as its holder.
     pub fn kill_hard_with(&mut self, terminals: &[(u32, Option<i64>)]) {
-        let link = self
-            .link
-            .clone()
-            .expect("kill_hard of a core this fixture never started");
+        // The link this fixture registered at its first start; a core never started has no status, and panics below.
+        let link = self.register();
         let core = teardown::CoreLink::status(link.as_ref())
             .expect("core status")
             .expect("a running core")

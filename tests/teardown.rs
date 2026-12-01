@@ -931,8 +931,16 @@ fn a_core_that_starts_again_after_its_stop_keeps_the_folder_naming_it() {
     // The core that came back is stopped through the same proof, so the failure leaks nothing: a second stop, and the
     // exit of pid 9 seen after it.
     let seen = said(&w.log);
-    let stops: Vec<usize> = seen.iter().enumerate().filter(|(_, l)| *l == "stop").map(|(i, _)| i).collect();
+    let stops: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| *l == "stop")
+        .map(|(i, _)| i)
+        .collect();
     assert_eq!(stops.len(), 2, "{seen:?}");
-    assert!(seen[stops[1]..].contains(&"exited 9".to_string()), "{seen:?}");
+    assert!(
+        seen[stops[1]..].contains(&"exited 9".to_string()),
+        "{seen:?}"
+    );
     std::mem::forget(root);
 }

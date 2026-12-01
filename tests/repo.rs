@@ -5034,25 +5034,45 @@ fn fn_body(file: &str, name: &str) -> String {
 /// before its first start, so a start that fails half way still leaves a core its root's release stops through the one
 /// proof. None: allowed with no registration, for the reason given.
 const CORE_STARTS: [(&str, &str, Option<&str>); 7] = [
-    ("tests/support/private_core.rs", "start", Some("self.register()")),
+    (
+        "tests/support/private_core.rs",
+        "start",
+        Some("self.register()"),
+    ),
     // A restart of a core this fixture registered at its first start.
-    ("tests/support/private_core.rs", "kill_hard_with", Some("self.link.clone()")),
+    (
+        "tests/support/private_core.rs",
+        "kill_hard_with",
+        Some("self.register()"),
+    ),
     (
         "tests/live_board.rs",
         "a_cancelled_feed_leaves_its_core_and_events_come_line_by_line",
         Some("core.register()"),
     ),
     ("tests/live_board.rs", "start", Some(".core(link.clone())")),
-    ("tests/live_goals.rs", "start", Some(".core(link.clone())")),
+    (
+        "tests/live_goals.rs",
+        "start",
+        Some("self.root.handle().core("),
+    ),
     // `open` started the core; this start only reads its uptime (a running core is found, not started), and the
     // core is registered once that proves it fresh, or the root is faulted.
     ("tests/support/open_core.rs", "adopt", None),
     // A budget lookup of the start's arguments, no start.
-    ("tests/live_board.rs", "only_the_start_keeps_the_start_budget", None),
+    (
+        "tests/live_board.rs",
+        "only_the_start_keeps_the_start_budget",
+        None,
+    ),
 ];
 
 /// The words that start an hc core in test code: its start arguments, the board's start call, the core link's start.
-const START_WORDS: [&str; 3] = [r#"&["server", "start""#, "captured_start(", "CoreLink::start("];
+const START_WORDS: [&str; 3] = [
+    r#"&["server", "start""#,
+    "captured_start(",
+    "CoreLink::start(",
+];
 
 /// Every function of `src` (file `file`) that starts a core, as (name, finding): outside `sites`, or before its site's
 /// registration.
@@ -5070,17 +5090,19 @@ fn core_start_findings(
             continue;
         };
         // An inner function's start is its own.
-        if fn_bodies(&code)
-            .iter()
-            .any(|f| f.1 > open && f.2 < close && START_WORDS.iter().any(|w| kept[f.1..f.2].contains(w)))
-        {
+        if fn_bodies(&code).iter().any(|f| {
+            f.1 > open && f.2 < close && START_WORDS.iter().any(|w| kept[f.1..f.2].contains(w))
+        }) {
             continue;
         }
         match sites.iter().find(|s| s.0 == file && s.1 == name) {
-            None => found.push(format!("{file}: fn {name} starts a core outside CORE_STARTS")),
-            Some(&(_, _, Some(registration))) if !body[..first].contains(registration) => found.push(format!(
-                "{file}: fn {name} starts a core before {registration} registers it on its root"
+            None => found.push(format!(
+                "{file}: fn {name} starts a core outside CORE_STARTS"
             )),
+            Some(&(_, _, Some(registration))) if !body[..first].contains(registration) => found
+                .push(format!(
+                    "{file}: fn {name} starts a core before {registration} registers it on its root"
+                )),
             Some(_) => seen.push(name),
         }
     }
@@ -5096,9 +5118,19 @@ fn every_core_a_fixture_starts_is_registered_on_its_root_first() {
     rust_files(&root.join("tests"), &mut files);
     let (mut found, mut seen) = (Vec::new(), Vec::new());
     for path in files {
-        let file = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         // The authority itself, its own fakes, and this file's samples.
-        if ["tests/support/teardown.rs", "tests/teardown.rs", "tests/repo.rs"].contains(&file.as_str()) {
+        if [
+            "tests/support/teardown.rs",
+            "tests/teardown.rs",
+            "tests/repo.rs",
+        ]
+        .contains(&file.as_str())
+        {
             continue;
         }
         let (f, s) = core_start_findings(&file, &repo_file(&file), &CORE_STARTS);

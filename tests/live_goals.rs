@@ -102,6 +102,14 @@ impl Core {
     /// Starts the core and proves it this fixture's own (uptime under 10 s, socket inside its folder); panics
     /// otherwise, and then never stops it.
     fn start(&mut self) -> String {
+        // Registered on the root before the start: whatever core runs on this endpoint is stopped by the root's
+        // release through the one proof, even when the start or its proof below fails.
+        if self.link.is_none() {
+            let link =
+                std::sync::Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
+            self.root.handle().core(link.clone());
+            self.link = Some(link);
+        }
         let out = self.hc(&["server", "start", "--json"]);
         assert_eq!(out.code, 0, "{out:?}");
         let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
@@ -111,12 +119,6 @@ impl Core {
             uptime < 10_000 && socket.starts_with(&self.dir) && is_socket(&socket),
             "the core is not proven this fixture's own: {v}"
         );
-        let link =
-            std::sync::Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
-        if self.link.is_none() {
-            self.root.handle().core(link.clone());
-            self.link = Some(link);
-        }
         let id = v["core"]["id"].as_str().unwrap().to_string();
         self.id = Some(canonical(&id));
         id
