@@ -1316,12 +1316,19 @@ mod admission_tests {
         let mut ctx = Fakes::default().ctx();
         let through = tmp.path().join("link").join("locks");
         ctx.env = Env::from_pairs([(TEST_LOCKS, through.to_str().unwrap())]);
-        let e = with_lock(&ctx, "k", || Ok(())).unwrap_err();
-        assert_eq!(
-            (e.code, e.check, e.message.as_str()),
-            (1, "state", "the state folder path has a link")
-        );
+        // Refused on every Unix, whichever check sees the link first (macOS: the realpath check; Linux: a link's mode
+        // 0777 fails the parent check): 1 `state`, the action never runs and no lock file is made on either side.
+        let ran = std::cell::Cell::new(false);
+        let e = with_lock(&ctx, "k", || {
+            ran.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((e.code, e.check), (1, "state"), "{}", e.message);
+        assert!(!ran.get());
         let real = tmp.path().join("real").join("locks");
+        assert!(!lock_path(&through, "k").exists());
+        assert!(!lock_path(&real, "k").exists());
         ctx.env = Env::from_pairs([(TEST_LOCKS, real.to_str().unwrap())]);
         assert_eq!(with_lock(&ctx, "k", || Ok(4)), Ok(4));
         assert!(lock_path(&real, "k").is_file());
