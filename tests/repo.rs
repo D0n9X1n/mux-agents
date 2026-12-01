@@ -5030,6 +5030,107 @@ fn fn_body(file: &str, name: &str) -> String {
     kept[open..close].to_string()
 }
 
+/// The functions in tests/ that start an hc core, each with the registration on its teardown root that must come
+/// before its first start, so a start that fails half way still leaves a core its root's release stops through the one
+/// proof. None: allowed with no registration, for the reason given.
+const CORE_STARTS: [(&str, &str, Option<&str>); 7] = [
+    ("tests/support/private_core.rs", "start", Some("self.register()")),
+    // A restart of a core this fixture registered at its first start.
+    ("tests/support/private_core.rs", "kill_hard_with", Some("self.link.clone()")),
+    (
+        "tests/live_board.rs",
+        "a_cancelled_feed_leaves_its_core_and_events_come_line_by_line",
+        Some("core.register()"),
+    ),
+    ("tests/live_board.rs", "start", Some(".core(link.clone())")),
+    ("tests/live_goals.rs", "start", Some(".core(link.clone())")),
+    // `open` started the core; this start only reads its uptime (a running core is found, not started), and the
+    // core is registered once that proves it fresh, or the root is faulted.
+    ("tests/support/open_core.rs", "adopt", None),
+    // A budget lookup of the start's arguments, no start.
+    ("tests/live_board.rs", "only_the_start_keeps_the_start_budget", None),
+];
+
+/// The words that start an hc core in test code: its start arguments, the board's start call, the core link's start.
+const START_WORDS: [&str; 3] = [r#"&["server", "start""#, "captured_start(", "CoreLink::start("];
+
+/// Every function of `src` (file `file`) that starts a core, as (name, finding): outside `sites`, or before its site's
+/// registration.
+fn core_start_findings(
+    file: &str,
+    src: &str,
+    sites: &[(&str, &str, Option<&str>)],
+) -> (Vec<String>, Vec<String>) {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    for (name, open, close) in fn_bodies(&code) {
+        let body = &kept[open..close];
+        let Some(first) = START_WORDS.iter().filter_map(|w| body.find(w)).min() else {
+            continue;
+        };
+        // An inner function's start is its own.
+        if fn_bodies(&code)
+            .iter()
+            .any(|f| f.1 > open && f.2 < close && START_WORDS.iter().any(|w| kept[f.1..f.2].contains(w)))
+        {
+            continue;
+        }
+        match sites.iter().find(|s| s.0 == file && s.1 == name) {
+            None => found.push(format!("{file}: fn {name} starts a core outside CORE_STARTS")),
+            Some(&(_, _, Some(registration))) if !body[..first].contains(registration) => found.push(format!(
+                "{file}: fn {name} starts a core before {registration} registers it on its root"
+            )),
+            Some(_) => seen.push(name),
+        }
+    }
+    (found, seen)
+}
+
+// Every fixture that starts a core registers it on its teardown root first, so its release stops whatever core runs on
+// that endpoint through the one proof, and proves the core and its holders out of the process table.
+#[test]
+fn every_core_a_fixture_starts_is_registered_on_its_root_first() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    for path in files {
+        let file = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        // The authority itself, its own fakes, and this file's samples.
+        if ["tests/support/teardown.rs", "tests/teardown.rs", "tests/repo.rs"].contains(&file.as_str()) {
+            continue;
+        }
+        let (f, s) = core_start_findings(&file, &repo_file(&file), &CORE_STARTS);
+        found.extend(f);
+        seen.extend(s.into_iter().map(|n| (file.clone(), n)));
+    }
+    assert_eq!(found, Vec::<String>::new());
+    for (file, name, _) in CORE_STARTS {
+        assert!(
+            seen.iter().any(|(f, n)| f == file && n == name),
+            "{file}: fn {name}: the named core start is gone"
+        );
+    }
+}
+
+#[test]
+fn the_core_start_pin_sees_a_start_outside_its_sites_or_before_its_registration() {
+    let sites = [("f.rs", "start", Some(".core(link.clone())"))];
+    let findings = |src: &str| core_start_findings("f.rs", src, &sites).0;
+    for bad in [
+        "fn other() {\n    let out = hc(&[\"server\", \"start\", \"--json\"]);\n}\n",
+        "fn start() {\n    hc(&[\"server\", \"start\"]);\n    root.core(link.clone());\n}\n",
+        "fn other() {\n    spawn::captured_start(&hc, &args, t, &env);\n}\n",
+        "fn other() {\n    teardown::CoreLink::start(link.as_ref());\n}\n",
+    ] {
+        assert_eq!(findings(bad).len(), 1, "{bad:?}");
+    }
+    let good = "fn start() {\n    root.core(link.clone());\n    hc(&[\"server\", \"start\"]);\n}\n\
+        fn budget() {\n    let b = args == [\"server\", \"start\"];\n}\n";
+    assert_eq!(findings(good), Vec::<String>::new());
+}
+
 // A fixture ends its multiplexer and every pane process before it stops its core: a pane still running after the stop
 // (a side bar tick, a launcher, a client's report) runs hc, every hc verb may start a core, and that core is started
 // through launchd, outside the server's process tree, so nothing after the stop would end it.
