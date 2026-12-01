@@ -67,19 +67,15 @@ impl Deadline {
 }
 
 pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .unwrap();
-    // The fixture folder is the state root's parent: its lock root is the one `private_env` gives that folder's
-    // children (the inherited gate root, else `<folder>/locks`), so a sweep here and a child's report share it.
+    // The fixture folder is the state root's parent: the context takes exactly the private env `private_env` gives
+    // that folder's children (the one rule of tests/support/private-env.sh, its private HOME and XDG_RUNTIME_DIR, and
+    // its lock root), so a sweep here and a child's report share one lock root and nothing of the runner's own.
     let folder = state
         .parent()
         .expect("a state root inside its fixture folder");
-    let locks = private_env::test_locks(folder);
-    let lock = mux_agent::state::lock::TEST_LOCKS;
-    let env = std::env::vars_os()
-        .filter(|(k, _)| !k.to_string_lossy().eq_ignore_ascii_case(lock))
-        .chain([(lock.into(), locks.into_os_string())]);
+    std::fs::create_dir_all(folder).unwrap();
+    let env = private_env::private_vars(folder);
+    let home = folder.join("home");
     mux_agent::ctx::Ctx {
         env: mux_agent::ctx::Env::from_os(env),
         pid: std::process::id(),
