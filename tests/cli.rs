@@ -6,8 +6,12 @@ mod private_env;
 use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
+#[path = "support/bounded.rs"]
+mod bounded;
 #[path = "support/pty_host.rs"]
 mod pty_host;
+#[path = "support/teardown.rs"]
+mod teardown;
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -438,26 +442,17 @@ fn report_quiet_prints_no_byte() {
 #[test]
 fn scoped_launcher_runs_once_with_explicit_context() {
     use serde_json::{Value, json};
-    use std::{fs, path::PathBuf};
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let t = Temp(
-        fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("mux-scope-{}", mux_agent::util::hex_id().unwrap())),
-    );
+    use std::fs;
+    let root = teardown::Root::make("mxu-");
+    let base = root.path().to_path_buf();
     // A server key is 16 lowercase hex (`gens::plain_key`); a generation spec under any other folder names no member.
     const KEY: &str = "0123456789abcdef";
     for sub in ["bin", "work", &format!("state/{KEY}/agents/aaaaaaaaaaaa")] {
-        fs::create_dir_all(t.0.join(sub)).unwrap();
+        fs::create_dir_all(base.join(sub)).unwrap();
     }
-    let bin = t.0.join("bin");
-    let work = t.0.join("work");
-    let state = t.0.join("state");
+    let bin = base.join("bin");
+    let work = base.join("work");
+    let state = base.join("state");
     let folder = state.join(KEY).join("agents").join("aaaaaaaaaaaa");
     // a3c call 45: only a generation's spec launches (launch-1 G7). Generation 0 pending, as Task 3's `gen_setup_of`
     // places it: a lifecycle record naming it, and gens/0's spec, launch and commit agreeing on id, hc name and session.
@@ -496,7 +491,7 @@ fn scoped_launcher_runs_once_with_explicit_context() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
-    fs::write(t.0.join("quit"), "").unwrap();
+    fs::write(base.join("quit"), "").unwrap();
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_mux-agent"))
             .args([
@@ -510,7 +505,7 @@ fn scoped_launcher_runs_once_with_explicit_context() {
             .current_dir(&work)
             .env("MUX_AGENTS_STATE", "relative-hostile-root")
             .env("PATH", "")
-            .env("MUX_IT_DIR", &t.0)
+            .env("MUX_IT_DIR", &base)
             .env("MUX_IT_EXIT", "0")
             .env_remove("MUX_AGENTS_TEST_PANIC")
             .env_remove("TMUX")
@@ -522,10 +517,11 @@ fn scoped_launcher_runs_once_with_explicit_context() {
     let first = run();
     assert!(first.status.success(), "scoped launch failed: {first:?}");
     assert!(folder.join("gens/0.claim").is_file());
-    let log = fs::read_to_string(t.0.join("clients.log")).unwrap();
+    let log = fs::read_to_string(base.join("clients.log")).unwrap();
     let pid = log.trim();
     let client: Value =
-        serde_json::from_slice(&fs::read(t.0.join(format!("client.{pid}.json"))).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(base.join(format!("client.{pid}.json"))).unwrap())
+            .unwrap();
     let state_text = state.display().to_string();
     let work_text = work.display().to_string();
     assert_eq!(client["env"]["MUX_AGENTS_STATE"], state_text);
@@ -535,52 +531,52 @@ fn scoped_launcher_runs_once_with_explicit_context() {
     );
     assert_eq!(client["env"]["CLAUDE_CODE_SESSION_ID"], Value::Null);
     assert!(run().status.success());
-    assert_eq!(fs::read_to_string(t.0.join("clients.log")).unwrap(), log);
+    assert_eq!(fs::read_to_string(base.join("clients.log")).unwrap(), log);
     assert!(!folder.join("notice.json").exists());
     assert!(!gen0.join("notice.json").exists());
 }
 
 #[test]
 fn hold_runs_until_its_release_file() {
-    use std::{
-        thread::sleep,
-        time::{Duration, Instant},
-    };
-    let dir = std::env::temp_dir().join(format!("mux-hold-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    use std::{thread::sleep, time::Duration};
+    let root = teardown::Root::make("mxu-");
+    let dir = root.path().to_path_buf();
     let release = dir.join("r.release");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mux-agent"))
-        .arg("hold")
-        .arg(&release)
-        .spawn()
-        .unwrap();
+    let mut hold = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut hold, &dir);
+    let mut child = bounded::start(hold.arg("hold").arg(&release)).unwrap();
+    let running = |c: bounded::Spawned| match c.try_wait() {
+        Ok(bounded::Waited::Running(c)) => c,
+        other => panic!("hold ended before its release: {:?}", other.is_ok()),
+    };
     sleep(Duration::from_millis(600));
-    assert!(child.try_wait().unwrap().is_none());
+    child = running(child);
     // An empty or torn release is not a whole file: hold keeps waiting (state-0 S6).
     std::fs::write(&release, "").unwrap();
     sleep(Duration::from_millis(600));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "an empty release ended the wait"
-    );
+    child = running(child);
     std::fs::write(&release, "{}").unwrap();
-    let at = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        assert!(at.elapsed() < Duration::from_secs(1));
-        sleep(Duration::from_millis(20));
-    }
-    assert!(child.wait().unwrap().success());
-    #[cfg(feature = "test-panic")]
+    // Waited on the condition; the bound only catches a hang.
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_mux-agent"))
-            .arg("hold")
-            .arg(dir.join("never"))
-            .env("MUX_AGENTS_HOLD_MS", "300")
-            .status()
+        bounded::finish(child, Duration::from_secs(30))
             .unwrap()
             .success()
     );
-    std::fs::remove_dir_all(&dir).unwrap();
+    #[cfg(feature = "test-panic")]
+    {
+        let mut never = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+        private_env(&mut never, &dir);
+        let out = bounded::output(
+            never
+                .arg("hold")
+                .arg(dir.join("never"))
+                .env("MUX_AGENTS_HOLD_MS", "300"),
+            bounded::LIMIT,
+        )
+        .unwrap();
+        assert!(out.status.success());
+    }
+    drop(root);
 }
 
 // The session's first pane: `standby` alone waits its bound and ends by itself, printing nothing (a test build takes a

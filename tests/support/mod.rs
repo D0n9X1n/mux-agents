@@ -1,7 +1,8 @@
 //! The live tests' harness: a private multiplexer server and core per test, never the user's own.
 //!
-//! - `Dir::new()` makes a short temp dir (`/tmp/mxit-<pid>-<n>`, mode 0700, canonical) with `bin/`, `home/`,
-//!   `home/.claude/sessions/`, `work/` and `tmp/`; dropping it removes everything unless core stop failed.
+//! - `Dir::new()` makes a new teardown root (`/tmp/mxit-<hex>`, gate-tagged under a gate, mode 0700, canonical) with
+//!   `bin/`, `home/`, `home/.claude/sessions/`, `work/` and `tmp/`; dropping it releases the root through the authority
+//!   (`teardown`), which removes the folder on its one proof only.
 //! - `Server::start(mux, &dir)` runs `<mux> -S <dir>/s -f /dev/null new-session -d -x 200 -y 50 -c <dir>/work sh`
 //!   from a cleared environment supplied by `PrivateCore`: private HOME/XDG/HC endpoint variables,
 //!   PATH=<dir>/bin:<PATH>, TMPDIR=<dir>/tmp, MUX_IT_DIR=<dir>, MUX_IT_ENTRY=<the mux-agent binary>, plus selected
@@ -11,22 +12,23 @@
 //!   names it: then the test fails instead.
 //! - Core stop is attempted before mux/lock cleanup; failure keeps only the fixture folder for evidence and is
 //!   reported after mux cleanup.
-//!   Every later mux call is `<mux> -S <socket> -N …`. Dropping the server (or `kill`) snapshots every descendant of
-//!   the server, writes `<dir>/quit`, kills the server, waits for its pid to go (SIGKILL after 5 s), waits for each
-//!   descendant to go (SIGKILL, same start only, after 5 s), and removes the socket. Every lock its panes take is under
-//!   its core's MUX_AGENTS_TEST_LOCKS (`<dir>/locks`, or the gate's one root), so the lock files go with that folder and
-//!   none is ever removed by name. The server's pid is trusted only while it has the start read at `start`: a reused
-//!   pid is neither walked nor signalled.
+//!   Every later mux call is `<mux> -S <socket> -N …`. Dropping the server (or `end`) writes `<dir>/quit`, runs
+//!   `kill-server` on its own socket, and waits for its socket to refuse a connect and for every descendant to go. It
+//!   signals nothing: a server or descendant still there is a fault on the root, which keeps the folder and fails the
+//!   test naming it. Every lock its panes take is under its core's MUX_AGENTS_TEST_LOCKS (`<dir>/locks`, or the gate's
+//!   one root), so the lock files go with that folder and none is ever removed by name.
 //! - Files the harness waits on are written whole: shell lines write `<name>.tmp` and `mv` it into place, and the fake
 //!   client renames its files into place.
 #![allow(dead_code)]
 
 pub mod bounded;
 pub mod private_core;
+pub mod teardown;
+
+use std::io::Write;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -102,11 +104,9 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Whether a process with this pid exists.
+/// Whether a process with this pid exists (in the process table, so no signal is ever sent).
 pub fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the pid exists and may be signalled.
-    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    mux_agent::proc::host().row(pid).is_some()
 }
 
 /// `'text'` for sh, with each `'` as `'\''`.
@@ -121,40 +121,32 @@ pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
-/// A private temp dir, removed on drop. Short, so `<dir>/s` fits a Unix socket path.
-pub struct Dir(PathBuf);
+/// A private fixture folder: a teardown root, released on drop. Short, so `<dir>/s` fits a Unix socket path.
+pub struct Dir(teardown::Root);
 
 impl Dir {
     pub fn new() -> Dir {
-        // A fresh name from the one maker (gate-tagged under a gate), made new: an existing folder is never adopted.
-        let raw = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxit-"));
-        std::fs::DirBuilder::new().mode(0o700).create(&raw).unwrap();
-        // /tmp is a symlink on macOS; panes report the real path.
-        let dir = Dir(std::fs::canonicalize(&raw).unwrap());
+        let root = teardown::Root::make("mxit-");
         for sub in ["bin", "home/.claude/sessions", "work", "tmp"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::create_dir_all(root.join(sub)).unwrap();
         }
-        dir
+        Dir(root)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
         self.0.join(rel)
     }
-}
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        if !self.join("core-stop-failed").exists() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    pub fn root(&self) -> teardown::Handle {
+        self.0.handle()
     }
 }
 
-/// A running private server; killed on drop even when core stop fails and retains the fixture folder.
+/// A running private server; ended on drop even when core stop fails, and its root then keeps the fixture folder.
 pub struct Server {
     pub core: Option<private_core::PrivateCore>,
     mux: Mux,
@@ -168,13 +160,16 @@ pub struct Server {
     runs: u32,
     jobs: u32,
     lines: u32,
+    // The pane the last line was typed into (`type_line_in`): a timeout shows its screen, not only the root's.
+    typed_into: std::cell::RefCell<String>,
     clients_seen: usize,
     replies: HashMap<u64, u32>,
     // The server key mux-agent derives: sha256("<socket>|<pid>|<start>")[..16]; empty when the start is unreadable.
     key: String,
-    // The server's start as read at `start`; teardown signals the pid only while it still has this start.
+    // The server's start as read at `start`.
     start: Option<i64>,
     killed: bool,
+    root: Option<teardown::Handle>,
 }
 
 /// A background mux-agent run in the root pane's shell (`Server::bg`).
@@ -219,11 +214,13 @@ impl Server {
             runs: 0,
             jobs: 0,
             lines: 0,
+            typed_into: std::cell::RefCell::new(String::new()),
             clients_seen: 0,
             replies: HashMap::new(),
             key: String::new(),
             start: None,
             killed: false,
+            root: Some(dir.root()),
         };
         server.boot();
         Some(server)
@@ -391,6 +388,70 @@ impl Server {
         self.wait_up_to(WAIT, what, ready)
     }
 
+    /// What a timeout shows, to tell a line the pane never got from a pane that is busy or blocked: the root pane's
+    /// screen; the screen of the pane the last line was typed into, when that is another pane; every pane of the
+    /// server with its pid, tty, current command and dead flag; and the process tree under the typed-into pane's pid
+    /// (`ps -o pid,ppid,stat,tty,command`). Read only; each read that fails says so in place.
+    fn timeout_report(&self) -> String {
+        let text = |args: &[&str]| -> String {
+            let out = self.try_call(args);
+            if out.status.success() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                format!("(failed: {})", String::from_utf8_lossy(&out.stderr).trim())
+            }
+        };
+        let typed = self.typed_into.borrow().clone();
+        let mut report = format!(
+            "root pane {}:\n{}",
+            self.pane,
+            text(&["capture-pane", "-p", "-t", &self.pane])
+        );
+        if !typed.is_empty() && typed != self.pane {
+            report.push_str(&format!(
+                "\ntyped-into pane {typed}:\n{}",
+                text(&["capture-pane", "-p", "-t", &typed])
+            ));
+        }
+        report.push_str(&format!(
+            "\npanes:\n{}",
+            text(&[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id} pid=#{pane_pid} tty=#{pane_tty} cmd=#{pane_current_command} dead=#{pane_dead}",
+            ])
+        ));
+        let target = if typed.is_empty() {
+            self.pane.clone()
+        } else {
+            typed
+        };
+        let pid = text(&["display-message", "-p", "-t", &target, "#{pane_pid}"]);
+        let tty = text(&["display-message", "-p", "-t", &target, "#{pane_tty}"]);
+        let ps = crate::support::bounded::output(
+            Command::new("ps").args(["-A", "-o", "pid=,ppid=,stat=,tty=,command="]),
+            crate::support::bounded::LIMIT,
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_else(|e| format!("(ps failed: {e})"));
+        let (pid, tty) = (pid.trim(), tty.trim().trim_start_matches("/dev/"));
+        let tree: Vec<&str> = ps_tree(&ps, pid);
+        report.push_str(&format!(
+            "\nprocesses under {target} (pid {pid}):\n{}",
+            tree.join("\n")
+        ));
+        let on_tty: Vec<&str> = ps
+            .lines()
+            .filter(|l| !tty.is_empty() && l.split_whitespace().nth(3) == Some(tty))
+            .collect();
+        report.push_str(&format!(
+            "\nprocesses on its tty {tty}:\n{}",
+            on_tty.join("\n")
+        ));
+        report
+    }
+
     /// `wait` with its own limit.
     pub fn wait_up_to<T>(
         &self,
@@ -404,11 +465,10 @@ impl Server {
                 return found;
             }
             if Instant::now() > end {
-                let screen = self.try_call(&["capture-pane", "-p", "-t", &self.pane]);
-                let screen = String::from_utf8_lossy(&screen.stdout);
                 panic!(
-                    "{:?}: timed out waiting for {what}; pane:\n{screen}",
-                    self.mux
+                    "{:?}: timed out waiting for {what}; {}",
+                    self.mux,
+                    self.timeout_report()
                 );
             }
             std::thread::sleep(POLL);
@@ -427,6 +487,7 @@ impl Server {
     /// `type_line` in `pane`'s shell.
     fn type_line_in(&mut self, pane: &str, line: &str) {
         self.lines += 1;
+        *self.typed_into.borrow_mut() = pane.to_string();
         let path = self.dir.join(format!("line.{}.sh", self.lines));
         write_atomic(&path, format!("{line}\n"));
         self.send_keys_to(pane, &format!(". {}", quote(path.to_str().unwrap())));
@@ -659,33 +720,50 @@ impl Server {
         write_atomic(&self.dir.join("quit"), "");
     }
 
-    /// Ends the fake clients, every process the server started and the server, removes the socket and this server's
-    /// lock files. Idempotent.
-    pub fn kill(&mut self) {
+    /// Ends the fake clients, every process the server started and the server, and this server's lock files. Sends no
+    /// signal: `kill-server` on its own socket, then a wait for the socket to refuse and every descendant to go. What
+    /// is left is a fault on the root, naming the socket and the pids. Idempotent.
+    pub fn end(&mut self) {
         if self.killed {
             return;
         }
-        let core_stopped = self.core.as_mut().is_none_or(|core| core.stop());
         self.killed = true;
-        // A pid whose start is not the one recorded at `start` (or was never readable) is another process: its tree
-        // is never collected and it is never signalled.
-        let descendants = if same_process(self.pid, self.start) {
+        let descendants = if self.start.is_some() && start_of(self.pid) == self.start {
             descendants(self.pid)
         } else {
             Vec::new()
         };
         let _ = std::fs::write(self.dir.join("quit"), "");
-        let _ = self.try_call(&["kill-server"]);
-        let end = Instant::now() + Duration::from_secs(5);
-        while same_process(self.pid, self.start) && Instant::now() < end {
+        let ended = self.try_call(&["kill-server"]);
+        let end = Instant::now() + WAIT;
+        let left = loop {
+            let left = std::iter::once((self.pid, self.start))
+                .chain(descendants.iter().copied())
+                .filter(|&(pid, start)| start.is_some() && start_of(pid) == start)
+                .collect::<Vec<_>>();
+            let refused = teardown::reach(&self.socket) == teardown::Reach::Refused;
+            if (left.is_empty() && refused) || Instant::now() >= end {
+                break left;
+            }
             std::thread::sleep(POLL);
+        };
+        // Only now the core: nothing of the server is left to run hc, and every hc verb may start a core again.
+        let core_stopped = self.core.as_mut().is_none_or(|core| core.stop());
+        let refused = teardown::reach(&self.socket) == teardown::Reach::Refused;
+        if !left.is_empty() || !refused {
+            let why = format!(
+                "{:?} server on {} (its stop: {}) is still there: processes {left:?}, socket refused {refused}; \
+                 nothing was signalled",
+                self.mux,
+                self.socket.display(),
+                ended.status
+            );
+            match &self.root {
+                Some(root) => root.fault(why),
+                None => panic!("{why}"),
+            }
+            return;
         }
-        // Checked again right before the signal; without a pidfd (macOS) this is the narrowest window there is.
-        if same_process(self.pid, self.start) {
-            // SAFETY: the pid still has the start this test's private server had.
-            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
-        }
-        reap(&descendants);
         let _ = std::fs::remove_file(&self.socket);
         if !core_stopped {
             let message = format!(
@@ -693,7 +771,7 @@ impl Server {
                 self.dir.display()
             );
             if std::thread::panicking() {
-                eprintln!("{message}");
+                let _ = writeln!(std::io::stderr(), "{message}");
             } else {
                 panic!("{message}");
             }
@@ -741,117 +819,10 @@ pub fn start_of(pid: u32) -> Option<i64> {
     mux_agent::proc::host().open(pid).map(|o| o.start)
 }
 
-/// Whether `pid` is still the process that had `start`: alive with that start now. An unknown start is never.
-fn same_process(pid: u32, start: Option<i64>) -> bool {
-    pid != 0 && start.is_some() && alive(pid) && start_of(pid) == start
-}
-
-/// Waits up to 5 s for each process to go, then SIGKILLs any still there with its recorded start (never a reused
-/// pid), and waits again.
-fn reap(processes: &[(u32, Option<i64>)]) {
-    let still = |&&(pid, start): &&(u32, Option<i64>)| same_process(pid, start);
-    let end = Instant::now() + Duration::from_secs(5);
-    while processes.iter().any(|p| still(&p)) && Instant::now() < end {
-        std::thread::sleep(POLL);
-    }
-    for (pid, _) in processes.iter().filter(still) {
-        // SAFETY: a descendant of this test's private server, its start unchanged since the snapshot.
-        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
-    }
-    let end = Instant::now() + Duration::from_secs(5);
-    while processes.iter().any(|p| still(&p)) && Instant::now() < end {
-        std::thread::sleep(POLL);
-    }
-}
-
 impl Drop for Server {
     fn drop(&mut self) {
-        self.kill();
+        self.end();
     }
-}
-
-/// SIGKILLs each process still alive with its recorded start, on drop; a test's own sentinels only.
-pub struct Sentinels(pub Vec<(u32, Option<i64>)>);
-
-impl Drop for Sentinels {
-    fn drop(&mut self) {
-        for &(pid, start) in &self.0 {
-            if start.is_some() && start_of(pid) == start {
-                // SAFETY: a process this test started, its start unchanged.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            }
-        }
-    }
-}
-
-// The reviewer's case: the private server exited and its pid now names an unrelated process (a `/bin/sh` sentinel
-// with a `/bin/sleep` child). Teardown signals neither, whether the recorded start is another process's or unknown.
-#[test]
-fn teardown_never_signals_a_reused_server_pid() {
-    // A real start, then its process gone: the start an exited server recorded.
-    let mut gone = crate::support::bounded::spawn(
-        Command::new("/bin/sleep").arg("60"),
-        crate::support::bounded::LIMIT,
-    )
-    .unwrap();
-    let gone_start = start_of(gone.id()).expect("the start of a live sleep");
-    gone.kill().unwrap();
-    gone.wait().unwrap();
-    // Linux start times count clock ticks (10 ms): let the clock pass the gone start, so the sentinel's differs.
-    std::thread::sleep(Duration::from_millis(50));
-
-    let mut sentinel = crate::support::bounded::spawn(
-        Command::new("/bin/sh").args(["-c", "/bin/sleep 60 & wait"]),
-        crate::support::bounded::HELD,
-    )
-    .unwrap();
-    let pid = sentinel.id();
-    let mut guard = Sentinels(vec![(pid, start_of(pid))]);
-    let end = Instant::now() + WAIT;
-    let child = loop {
-        if let Some(&child) = descendants(pid).first() {
-            break child;
-        }
-        assert!(Instant::now() < end, "the sentinel's sleep never started");
-        std::thread::sleep(POLL);
-    };
-    guard.0.push(child);
-    assert_ne!(start_of(pid), Some(gone_start));
-
-    for recorded in [Some(gone_start), None] {
-        let dir = Dir::new();
-        let mut server = Server {
-            core: None,
-            mux: Mux::Tmux38,
-            // Answers every call with exit 1, as a server that is gone does.
-            bin: PathBuf::from("/usr/bin/false"),
-            dir: dir.path().to_path_buf(),
-            socket: dir.join("s"),
-            pid,
-            pane: "%0".into(),
-            pane_pid: 0,
-            runs: 0,
-            jobs: 0,
-            lines: 0,
-            clients_seen: 0,
-            replies: HashMap::new(),
-            key: String::new(),
-            start: recorded,
-            killed: false,
-        };
-        server.kill();
-        assert_eq!(
-            sentinel.try_wait().unwrap(),
-            None,
-            "teardown signalled the replacement process (recorded start {recorded:?})"
-        );
-        assert!(
-            alive(child.0) && start_of(child.0) == child.1,
-            "teardown signalled the replacement's child (recorded start {recorded:?})"
-        );
-    }
-    drop(guard);
-    let _ = sentinel.wait();
 }
 
 /// The exit code the shell appended as the last line of a run's stderr file.
@@ -920,4 +891,44 @@ fn require_list_names_each_multiplexer() {
     for bad in ["tmux3.2", "TMUX", "rmux,tmux38", "all"] {
         assert!(required(bad).is_err(), "{bad}");
     }
+}
+
+/// The lines of a `ps -o pid=,ppid=,...` listing for `root` and every process below it, the root's own line first.
+fn ps_tree<'a>(ps: &'a str, root: &str) -> Vec<&'a str> {
+    let rows: Vec<(&str, &str, &str)> = ps
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?, f.next()?, l))
+        })
+        .collect();
+    let mut keep: Vec<&str> = vec![root];
+    let mut out: Vec<&str> = rows.iter().filter(|r| r.0 == root).map(|r| r.2).collect();
+    let mut i = 0;
+    while i < keep.len() {
+        let parent = keep[i];
+        for r in rows.iter().filter(|r| r.1 == parent) {
+            if !keep.contains(&r.0) {
+                keep.push(r.0);
+                out.push(r.2);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn ps_tree_lists_a_tree_from_its_root() {
+    let ps = "1 0 Ss ?? init\n10 1 S ttys1 sh\n11 10 S ttys1 mux-agent\n12 11 S ttys1 hc\n20 1 S ttys2 other\n";
+    let got = ps_tree(ps, "10");
+    assert_eq!(
+        got,
+        [
+            "10 1 S ttys1 sh",
+            "11 10 S ttys1 mux-agent",
+            "12 11 S ttys1 hc"
+        ]
+    );
+    assert!(ps_tree(ps, "99").is_empty());
 }

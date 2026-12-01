@@ -10,6 +10,8 @@
 
 #[path = "support/private_core.rs"]
 mod private_core;
+#[path = "support/teardown.rs"]
+mod teardown;
 
 // outcome-2 call 14: every child this harness starts is bounded.
 #[path = "support/bounded.rs"]
@@ -26,6 +28,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -79,7 +82,7 @@ fn a_diagnostic_on_a_bounded_child_never_blocks_its_watchdog() {
     std::thread::sleep(Duration::from_secs(4)); // the slow diagnostic
     // SAFETY: the child's own process handle, alive while `child` is; a zero timeout only polls.
     let exited_during = unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 };
-    let _ = child.kill();
+    let _ = child.kill_unreaped();
     let _ = child.wait();
     assert!(
         exited_during,
@@ -151,12 +154,15 @@ const WAIT: Duration = Duration::from_secs(60);
 const MUX_AGENT: &str = env!("CARGO_BIN_EXE_mux-agent");
 // The pane's mouse reporting, as the multiplexer tracks it: `11` once the bar wrote ENABLE, `00` after DISABLE.
 const MOUSE: &str = "#{mouse_any_flag}#{mouse_sgr_flag}";
-/// One test's server and temp dir; dropping it ends the fake clients, kills the server and removes the dir.
+/// One test's server and teardown root; dropping it ends the fake clients and the server (no signal: `kill-server` on
+/// its own `-L` name), then the core, then releases the root, which removes the folder on its one proof only.
 struct Live {
     core: private_core::PrivateCore,
     socket: String,
     dir: PathBuf,
     root: String,
+    // Declared last, so released after the core has dropped.
+    folder: teardown::Root,
 }
 
 impl Live {
@@ -173,10 +179,10 @@ impl Live {
             eprintln!("skipped: no rmux on PATH");
             return None;
         }
-        // The folder and the server's private `-L` name: one fresh name from the one maker, made new.
-        let socket = mux_agent::util::fixture_name("mxit-");
-        let dir = std::env::temp_dir().join(&socket);
-        std::fs::create_dir(&dir).unwrap();
+        let folder = teardown::Root::make("mxit-");
+        let dir = folder.path().to_path_buf();
+        // The server's private `-L` name: the folder's own unique name.
+        let socket = dir.file_name().unwrap().to_string_lossy().into_owned();
         for sub in ["bin", "state"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
@@ -207,6 +213,7 @@ impl Live {
             socket,
             dir,
             root: String::new(),
+            folder,
         };
         match crate::bounded::output(live.rmux().arg("-V"), crate::bounded::LIMIT) {
             Ok(out) if out.status.success() => {
@@ -427,30 +434,39 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        let core_stopped = self.core.stop();
-        // The fake clients quit when this file appears; then the server and its panes go.
+        // The fake clients quit when this file appears; then the server and its panes go, and only then the core:
+        // nothing of the server is left to run hc, and every hc verb may start a core again.
         let _ = std::fs::write(self.dir.join("quit"), "");
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
+        let ended = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
+        // Gone once its own name answers no call; nothing is signalled. One still answering keeps the folder.
+        let end = Instant::now() + WAIT;
+        let answers = || {
+            crate::bounded::output(self.rmux().arg("has-session"), crate::bounded::LIMIT)
+                .map_or(true, |o| o.status.success())
+        };
+        while answers() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let still = answers();
+        let core_stopped = self.core.stop();
+        if still {
+            self.folder.handle().fault(format!(
+                "rmux -L {} still answers after kill-server ({:?}); nothing was signalled",
+                self.socket,
+                ended.map(|o| o.status)
+            ));
+        }
         if !core_stopped {
             let message = format!(
                 "private core stop failed; fixture kept at {}",
                 self.dir.display()
             );
             if std::thread::panicking() {
-                eprintln!("{message}");
-                return;
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{message}");
+            } else {
+                panic!("{message}");
             }
-            panic!("{message}");
-        }
-        if self.dir.join("core-stop-failed").exists() {
-            return;
-        }
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
         }
     }
 }
@@ -965,19 +981,25 @@ fn private_core_windows() {
         .core
         .env
         .iter()
-        .filter(|(k, _)| ["HC_SOCKET", "HC_SESSION", "HOME", "XDG_CONFIG_HOME"].contains(k))
+        .filter(|(k, _)| ["HC_SESSION", "HOME", "XDG_CONFIG_HOME"].contains(k))
     {
         assert!(
             env.lines()
                 .any(|l| l.eq_ignore_ascii_case(&format!("{key}={}", value.to_string_lossy())))
         );
     }
+    // The core is found by its own session's pipe alone: no pane is given an HC_SOCKET.
+    assert!(
+        !env.lines()
+            .any(|l| l.to_ascii_uppercase().starts_with("HC_SOCKET=")),
+        "a pane has HC_SOCKET"
+    );
+    let link = live.core.link().expect("a started core");
     let d = live.dir.clone();
-    let probe = live.core.command(&["server", "stop", "--json"]);
     drop(live);
-    std::fs::create_dir_all(&d).unwrap();
-    assert_eq!(private_core::run(probe, &d).unwrap()["stopped"], false);
-    std::fs::remove_dir_all(d).unwrap();
+    // Released: the core no longer answers on its pipe, and the folder is gone.
+    assert_eq!(teardown::CoreLink::status(link.as_ref()), Ok(None));
+    assert!(!d.exists(), "the released folder is still there");
 }
 
 /// The hostile settings: renumbered windows, kept dead panes, and a default command that leaves a marker.
@@ -1047,8 +1069,8 @@ fn up_runs_the_leader_with_options_then_session_then_prompt() {
 // drops this process's SeDebugPrivilege, and the rmux server and the pane's mux-agent copy the token as it is then.
 #[test]
 fn an_unreadable_claude_exe_blocks_resume() {
-    let elevated = std::env::temp_dir().join(format!("elevated-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&elevated);
+    let elevated_root = teardown::Root::make("mxe-");
+    let elevated = elevated_root.path().to_path_buf();
     std::fs::create_dir_all(elevated.join("it")).unwrap();
     let exe = elevated.join("claude.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_fake-client"), &exe).unwrap();
@@ -1092,7 +1114,7 @@ fn an_unreadable_claude_exe_blocks_resume() {
         message.contains(mux_agent::agents::occupancy::Rule::Unbound.phrase()),
         "{message}"
     );
-    let _ = child.kill();
+    let _ = child.kill_unreaped();
     let _ = child.wait();
     native::within_10_s("the copy leaves Toolhelp", || {
         (!mux_agent::proc::host()
@@ -1103,7 +1125,8 @@ fn an_unreadable_claude_exe_blocks_resume() {
         .then_some(())
     });
     live.run(&["resume", "w1"]);
-    let _ = std::fs::remove_dir_all(&elevated);
+    drop(live);
+    drop(elevated_root);
 }
 
 // occupy-3 H2 live on Windows: managed w2's newest report naming w1's ended conversation holds it. Copilot is not

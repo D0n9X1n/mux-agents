@@ -12,15 +12,15 @@ const SID: &str = "0f11fc2f-2032-48ef-a920-4af2a8e5af50";
 
 #[test]
 fn a_live_process_that_denies_queries_is_unknown_and_kept() {
-    let dir = std::env::temp_dir().join(format!("liveness-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let ctx = native::ctx(&dir.join("state"));
-    let mut child = Command::new("ping")
-        .args(["-n", "60", "127.0.0.1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let root = native::teardown::Root::make("mxo-");
+    let ctx = native::ctx(&root.join("state"));
+    let mut child = native::bounded::start(
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+    )
+    .unwrap();
     let pid = child.id();
     let start = ctx.os.open(pid).expect("open before the deny").start;
     assert_eq!(
@@ -45,9 +45,8 @@ fn a_live_process_that_denies_queries_is_unknown_and_kept() {
         assert_eq!(live::sweep(&ctx).map_err(|r| r.check), Ok(0), "kept");
         assert!(live::path(&ctx, Client::Claude, pid, start).is_file());
     }));
-    child.kill().unwrap();
+    child.kill_unreaped().unwrap();
     child.wait().unwrap();
-    drop(child);
     outcome.unwrap();
     // PM call 17: Dead once the pid has left the Toolhelp table; bounded wait, never an immediate assumption.
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -59,6 +58,6 @@ fn a_live_process_that_denies_queries_is_unknown_and_kept() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(live::sweep(&ctx).map_err(|r| r.check), Ok(1));
-
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(ctx);
+    drop(root);
 }

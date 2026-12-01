@@ -7,10 +7,9 @@ use mux_agent::state::root::HOST;
 
 const SID: &str = "0f11fc2f-2032-48ef-a920-4af2a8e5af50";
 
-fn scratch(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("occupancy-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+/// A fresh folder of this test's own, made by the one maker and released by it.
+fn scratch() -> native::teardown::Root {
+    native::teardown::Root::make("mxo-")
 }
 
 /// The body copies run: 60 s of nothing, ended by the test's `Reap`.
@@ -23,9 +22,10 @@ fn park() {
 // Every OS: a live copy named claude is listed with that image; readable, it is no unbound row.
 #[test]
 fn a_copy_named_claude_is_listed_with_that_image() {
-    let dir = scratch("copy-claude");
+    let root = scratch();
+    let dir = root.join("copy-claude");
     let child = native::copy_as(&dir, "claude", &["--exact", "park", "--ignored"]);
-    let pid = child.0.id();
+    let pid = child.id();
     let os = mux_agent::proc::host();
     let row = native::within_10_s("the copy listed", || {
         os.table().unwrap().into_iter().find(|r| r.pid == pid)
@@ -43,7 +43,7 @@ fn a_copy_named_claude_is_listed_with_that_image() {
     );
     assert!(row.start.is_some(), "{row:?}");
     drop(child);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(root);
 }
 
 // Linux: an exited, unreaped copy (a zombie) keeps its start and comm but has no exe link and an empty cmdline, so it
@@ -54,9 +54,10 @@ fn a_copy_named_claude_is_listed_with_that_image() {
 fn a_linux_zombie_is_unbound_and_judged_by_its_image() {
     let os = mux_agent::proc::host();
     for name in ["claude", "worker"] {
-        let dir = scratch(&format!("zombie-{name}"));
+        let root = scratch();
+        let dir = root.join(format!("zombie-{name}"));
         let child = native::copy_as(&dir, name, &["--list"]);
-        let pid = child.0.id();
+        let pid = child.id();
         native::within_10_s("a zombie", || {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             (stat.rsplit_once(')')?.1.trim_start().starts_with('Z')).then_some(())
@@ -76,7 +77,7 @@ fn a_linux_zombie_is_unbound_and_judged_by_its_image() {
         let held = holds(os.as_ref(), &row, SID, Client::Claude, HOST).map(|h| (h.rule, h.pid));
         assert_eq!(held, None, "{name}");
         drop(child);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(root);
     }
 }
 
@@ -105,12 +106,10 @@ fn launchd_is_kept_with_its_image_and_holds_nothing() {
 #[cfg(unix)]
 #[test]
 fn a_reaped_pid_leaves_the_table() {
-    let mut child = std::process::Command::new("/bin/sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
+    let mut child =
+        native::bounded::start(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
     let pid = child.id();
-    child.kill().unwrap();
+    child.kill_unreaped().unwrap();
     child.wait().unwrap();
     let os = mux_agent::proc::host();
     assert!(
@@ -138,7 +137,8 @@ fn this_runners_proc_shows_other_users() {
 #[test]
 fn denied_windows_rows_are_judged_by_their_image() {
     let os = mux_agent::proc::host();
-    let dir = scratch("denied");
+    let root = scratch();
+    let dir = root.join("denied");
     let copies: Vec<(&str, native::Reap)> = ["claude", "node", "svchost"]
         .into_iter()
         .map(|name| {
@@ -147,14 +147,14 @@ fn denied_windows_rows_are_judged_by_their_image() {
         })
         .collect();
     for (_, child) in &copies {
-        native::deny_queries(&child.0);
+        native::deny_queries(child.spawned());
     }
     for (name, child) in &copies {
-        let pid = child.0.id();
+        let pid = child.id();
         assert!(
             os.row(pid).is_none(),
             "{name}: precondition, the deny took effect: {}",
-            native::deny_report(&child.0)
+            native::deny_report(child.spawned())
         );
         let row = os
             .table()
@@ -183,5 +183,5 @@ fn denied_windows_rows_are_judged_by_their_image() {
         }
     }
     drop(copies);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(root);
 }

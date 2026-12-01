@@ -24,6 +24,8 @@ mod open_core;
 // `ready.rs` reaches the one bounded runner as `crate::bounded`, as in tests/live_windows.rs.
 #[cfg(unix)]
 use support::bounded;
+#[cfg(unix)]
+use support::teardown;
 
 // report-2b: the shared integration fixtures (private root, 150 s wait, deny_queries); occupy-3 uses them here.
 mod native;
@@ -225,7 +227,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
         };
-        let kill = |pane: &str| {
+        let kill_pane = |pane: &str| {
             let args = panes::kill(pane, &launched, &nonce).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             server.call(&args);
@@ -233,7 +235,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         let (foreign_before, theirs_before) = (start_of(&foreign), start_of(&theirs));
         for pane in [&foreign, &theirs] {
             refresh(pane);
-            kill(pane);
+            kill_pane(pane);
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
@@ -255,7 +257,7 @@ fn guarded_refresh_and_kill_leave_every_other_pane_alone() {
         server.wait("the refresh", || {
             (start_of(&ours) == quote::expected_report(next.line())).then_some(())
         });
-        kill(&ours);
+        kill_pane(&ours);
         assert!(
             alive(&ours),
             "{mux:?}: the old guard still matched after the refresh"
@@ -1071,7 +1073,7 @@ fn harness_starts_private_server_and_runs_shell() {
 
         // kill leaves no server process.
         let pid = server.pid();
-        server.kill();
+        server.end();
         assert!(!support::alive(pid), "{mux:?}");
         eprintln!("harness ok on {mux:?}");
         ran += 1;
@@ -2545,7 +2547,7 @@ exec claude --dangerously-skip-permissions
     }
 
     // Stop ends core-owned launchers and clients; attachment views disappear without a pane kill or quit file.
-    // The detached Unix child remains fixture-owned and is cleaned up by its Sentinels guard.
+    // The detached Unix child ends by itself with the fixture's quit file (the server's teardown writes it).
     fn stop_leaves_no_surviving_process(mux: Mux) {
         let Some(mut live) = Live::human(mux) else {
             return;
@@ -2562,9 +2564,6 @@ exec claude --dangerously-skip-permissions
         let (code, detached) = live.server.command(worker, &["@detach"]);
         assert_eq!(code, 0, "{mux:?} {detached}");
         let child = detached["pid"].as_u64().unwrap() as u32;
-        let child_start = support::start_of(child);
-        // Killed when the test ends, whatever happened: it outlives the server and is outside its tree by then.
-        let _child = support::Sentinels(vec![(child, child_start)]);
         let row = mux_agent::proc::host()
             .row(child)
             .expect("the detached child");
@@ -2958,7 +2957,15 @@ exec claude --dangerously-skip-permissions
         let Some(mut live) = Live::human(mux) else {
             return;
         };
-        let socket = live.dir.join("h.sock");
+        // The core's own endpoint (its private XDG_RUNTIME_DIR and session): no HC_SOCKET names it.
+        let link = live
+            .server
+            .core
+            .as_ref()
+            .unwrap()
+            .link()
+            .expect("a started core");
+        let socket = crate::support::teardown::CoreLink::endpoint(link.as_ref());
         assert!(
             live.server.core.as_mut().unwrap().stop(),
             "{mux:?}: core stop"
@@ -4748,8 +4755,7 @@ hc {}:
         let pid = live.worker_pid(&workers[0]);
         let (code, child) = live.server.command(pid, &["@detach"]);
         assert_eq!(code, 0, "{mux:?}");
-        let child = child["pid"].as_u64().unwrap() as u32;
-        let _owned = support::Sentinels(vec![(child, support::start_of(child))]);
+        let _detached = child["pid"].as_u64().unwrap() as u32;
         live.call(&["kill-pane", "-t", s(&workers[0]["pane"])]);
         live.wait_gone(s(&workers[0]["pane"]));
         live.wait_gone(&bar1);
@@ -5861,7 +5867,7 @@ hc {}:
 
     impl Drop for Client {
         fn drop(&mut self) {
-            let _ = self.child.kill();
+            let _ = self.child.kill_unreaped();
             let _ = self.child.wait();
         }
     }
@@ -6287,8 +6293,7 @@ hc {}:
         let pid = live.worker_pid(&w);
         let (code, child) = live.server.command(pid, &["@detach"]);
         assert_eq!(code, 0);
-        let child = child["pid"].as_u64().unwrap() as u32;
-        let _owned = support::Sentinels(vec![(child, support::start_of(child))]);
+        let _detached = child["pid"].as_u64().unwrap() as u32;
         let address = s(&w["hcAddress"]);
         let folder = live.agent_dir(s(&w["id"]));
         let before = json_file(&folder.join("record.json"));
@@ -10030,7 +10035,7 @@ hc {}:
             }
             self.torn_down = true;
             self.client = None;
-            self.live.server.kill();
+            self.live.server.end();
             let state = self.live.state();
             // The registry and op locks are under the server's private lock root and go with its folder.
             // Every core the registry names, adopted with its proof if no run adopted it yet (a test that panicked
@@ -10346,7 +10351,7 @@ hc {}:
     /// PATH as the private server's, MUX_AGENTS_STATE=<Dir>/state, GO, PIDFILE and FOLDER inside the Dir, and
     /// SOCK=<Dir>/s, this test's own private server: the default server is never reached. `open` there becomes
     /// `<mux> -u -S <Dir>/s attach-session -t =outside`. The outer sh exits at once; once it has, GO is made and the
-    /// orphan, reparented, runs `open`. Detaching its client ends it; a sentinel ends it by its pid and start otherwise.
+    /// orphan, reparented, runs `open`. Detaching its client ends it, and the server's kill-server otherwise.
     fn workspace_attaches_from_outside_a_pane(mux: Mux) {
         use std::io::Read;
         use std::process::Stdio;
@@ -10393,7 +10398,8 @@ hc {}:
         let pid: u32 = ws.live.server.wait("the orphan's pid", || {
             std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()
         });
-        let _orphan = support::Sentinels(vec![(pid, support::start_of(pid))]);
+        // It ends with its client: detached below, or with the server's kill-server at teardown. Never signalled.
+        let orphan_start = support::start_of(pid);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut drain, into) = (master.try_clone().unwrap(), seen.clone());
         std::thread::spawn(move || {
@@ -10436,7 +10442,7 @@ hc {}:
         ws.same_core("outside");
         ws.live.call(&["detach-client", "-s", "=outside"]);
         ws.live.server.wait("the orphan's client to end", || {
-            (support::start_of(pid) != _orphan.0[0].1 || !support::alive(pid)).then_some(())
+            (support::start_of(pid) != orphan_start || !support::alive(pid)).then_some(())
         });
         drop(master);
     }
@@ -10593,7 +10599,9 @@ fn private_core_unix() {
         let expected = core
             .env
             .iter()
-            .filter(|(k, _)| ["HC_SESSION", "HC_SOCKET", "HOME", "XDG_CONFIG_HOME"].contains(k))
+            .filter(|(k, _)| {
+                ["HC_SESSION", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"].contains(k)
+            })
             .map(|(k, v)| format!("{k}={}", v.to_string_lossy()))
             .collect::<Vec<_>>();
         let probe = core.command(&["server", "stop", "--json"]);
@@ -10601,7 +10609,12 @@ fn private_core_unix() {
         for entry in expected {
             assert!(env.lines().any(|line| line == entry), "missing {entry}");
         }
-        s.kill();
+        // The core is found by the private runtime folder alone: no pane is given an HC_SOCKET.
+        assert!(
+            !env.lines().any(|l| l.starts_with("HC_SOCKET=")),
+            "{mux:?}: a pane has HC_SOCKET"
+        );
+        s.end();
         assert_eq!(
             support::private_core::run(probe, d.path()).unwrap()["stopped"],
             false
@@ -10621,16 +10634,32 @@ fn private_core_stop_failure_during_unwind_kills_mux_and_keeps_evidence() {
     check_private_core_stop_failure(true);
 }
 
+/// The real core, whose stop fails: what a core that will not stop looks like to its root.
+#[cfg(unix)]
+struct StopFails(std::sync::Arc<support::teardown::HcCore>);
+
+#[cfg(unix)]
+impl support::teardown::CoreLink for StopFails {
+    fn status(&self) -> Result<Option<support::teardown::Status>, String> {
+        support::teardown::CoreLink::status(self.0.as_ref())
+    }
+    fn terminal_pids(&self) -> Result<Vec<u32>, String> {
+        self.0.terminal_pids()
+    }
+    fn stop(&self) -> Result<(), String> {
+        Err("injected: hc server stop exited 1".into())
+    }
+    fn endpoint(&self) -> std::path::PathBuf {
+        self.0.endpoint()
+    }
+}
+
+// A core that will not stop: the multiplexer and its clients still end, the core is kept running and never signalled,
+// and the root keeps the folder, naming the core's pid. Once the core is stopped for real, the folder goes.
 #[cfg(unix)]
 fn check_private_core_stop_failure(unwinding: bool) {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    struct KillOnUnwind<'a>(&'a mut Server);
-    impl Drop for KillOnUnwind<'_> {
-        fn drop(&mut self) {
-            self.0.kill();
-        }
-    }
+    use support::teardown::{CoreLink, Verdict};
 
     for mux in Mux::ALL {
         let dir = Dir::new();
@@ -10640,56 +10669,56 @@ fn check_private_core_stop_failure(unwinding: bool) {
         server.send_keys("claude");
         let client = server.wait_client()["pid"].as_u64().unwrap() as u32;
         let pid = server.pid();
-        let path = dir.path().to_path_buf();
-        // Stop the real private core before injecting a genuine command-spawn failure.
-        assert!(server.core.as_mut().unwrap().stop());
-        let mut failed = support::private_core::PrivateCore::new(
-            dir.join("missing-core"),
-            dir.path(),
-            &std::env::var_os("PATH").unwrap(),
-        );
-        assert!(catch_unwind(AssertUnwindSafe(|| failed.start())).is_err());
-        server.core = Some(failed);
+        let mut core = server.core.take().expect("the private core");
+        let link = core.link().expect("a started core");
+        let core_pid = CoreLink::status(link.as_ref())
+            .unwrap()
+            .expect("the core answers")
+            .pid;
+        dir.root().core(std::sync::Arc::new(StopFails(link)));
         let result = catch_unwind(AssertUnwindSafe(|| {
             if unwinding {
+                struct KillOnUnwind<'a>(&'a mut Server);
+                impl Drop for KillOnUnwind<'_> {
+                    fn drop(&mut self) {
+                        self.0.end();
+                    }
+                }
                 let _guard = KillOnUnwind(&mut server);
                 panic!("fixture failure");
             }
-            server.kill();
+            server.end();
         }));
         let mux_gone = !support::alive(pid);
         let client_gone = !support::alive(client);
-        // Recover even against the old early-return teardown before making assertions.
-        server.core = None;
-        server.kill();
-        drop(server);
-        drop(dir);
-        let kept = path.is_dir() && path.join("core-stop-failed").is_file();
-        std::fs::remove_dir_all(&path).unwrap();
-
+        let verdict = dir.root().release_now();
+        let kept = dir.path().is_dir();
+        // The real stop, through the one proof; then the folder can go.
+        assert!(core.stop(), "{mux:?}: the real core would not stop");
+        drop(core);
         assert!(
             mux_gone,
-            "{mux:?} unwinding={unwinding}: mux survived failed core stop"
+            "{mux:?} unwinding={unwinding}: mux survived a failed core stop"
         );
         assert!(
             client_gone,
-            "{mux:?} unwinding={unwinding}: client survived failed core stop"
+            "{mux:?} unwinding={unwinding}: client survived a failed core stop"
         );
-        assert!(kept, "{mux:?}: evidence folder was removed");
-        let panic = result.expect_err("failed core stop must report its failure");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap();
-        let expected = if unwinding {
-            "fixture failure".to_string()
+        assert!(
+            kept,
+            "{mux:?}: the folder of a core that would not stop was removed"
+        );
+        match verdict {
+            Verdict::Kept(why) => assert!(
+                why.join("; ").contains(&format!("pid {core_pid}")),
+                "{mux:?}: {why:?}"
+            ),
+            Verdict::Gone => panic!("{mux:?}: released while its core would not stop"),
+        }
+        if unwinding {
+            assert!(result.is_err(), "{mux:?}: the fixture failure was lost");
         } else {
-            format!(
-                "private core stop failed; fixture kept at {}",
-                path.display()
-            )
-        };
-        assert_eq!(message, expected);
+            assert!(result.is_ok(), "{mux:?}: the server's teardown panicked");
+        }
     }
 }
