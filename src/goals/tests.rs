@@ -147,6 +147,7 @@ fn the_goals_of_a_core_are_changed_under_its_lock_and_kept() {
     #[cfg(unix)]
     std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     ctx.state_root = root.clone();
+    with_locks(&mut ctx, &root);
     let changed =
         crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 5))
             .unwrap();
@@ -177,6 +178,23 @@ fn the_goals_of_a_core_are_changed_under_its_lock_and_kept() {
 }
 
 // A person in pane %1 (the agents fixture), with a fake hc on its PATH.
+/// Names `<dir>/locks` as `ctx`'s test lock root, keeping the rest of its environment: a test build's goals file lock
+/// (Windows) is taken only under a private root.
+fn with_locks(ctx: &mut crate::ctx::Ctx, dir: &std::path::Path) {
+    let root = dir.join("locks");
+    let vars: Vec<(String, String)> = ctx
+        .env
+        .iter()
+        .filter(|(k, _)| *k != crate::state::lock::TEST_LOCKS)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .chain([(
+            crate::state::lock::TEST_LOCKS.to_string(),
+            root.to_string_lossy().into_owned(),
+        )])
+        .collect();
+    ctx.env = crate::ctx::Env::from_pairs(vars);
+}
+
 fn goal_world() -> (
     crate::testing::Fakes,
     crate::ctx::Ctx,
@@ -211,6 +229,7 @@ fn person_or_agent(
     ctx.state_root = w.ctx.state_root.clone();
     ctx.cwd = w.ctx.cwd.clone();
     std::fs::create_dir_all(&ctx.state_root).unwrap();
+    with_locks(&mut ctx, w._dir.path());
     #[cfg(unix)]
     std::fs::set_permissions(
         &ctx.state_root,
@@ -637,6 +656,7 @@ fn the_first_goal_flushes_every_folder_it_made_into_its_parent() {
     let base = crate::testing::TempDir::new();
     let made = base.path().join("made");
     ctx.state_root = made.join("state");
+    with_locks(&mut ctx, base.path());
     let (got, syncs) = crate::state::fs::record_syncs(|| {
         crate::agents::team_state::goals(&ctx, "core-a", |g| g.set(Some("t1"), "ship it", 1))
     });
@@ -811,13 +831,16 @@ fn the_cap_boundary_is_exact() {
     }
 }
 
-// Windows: the goals lock is a lock file in the goals folder (LockFileEx through `admission_in`), so every logon
-// session that reaches the record takes the same lock; a holder of it keeps any other writer out.
+// Windows: the goals lock is a lock file (LockFileEx through `admission_in`) beside the record in the release build and
+// under the test lock root in a test build, so every logon session that reaches the record takes the same lock; a
+// holder of it keeps any other writer out.
 #[cfg(windows)]
 #[test]
 fn the_goals_lock_is_a_lock_file_of_the_record() {
     let (_fakes, ctx, _w) = goal_world();
-    let dir = ctx.state_root.join("goals");
+    // A test build takes the goals file lock under its test root (the release build beside the record).
+    let dir = crate::state::lock::lock_allowed(&ctx, &ctx.state_root.join("goals")).unwrap();
+    assert!(!dir.starts_with(&ctx.state_root), "{dir:?}");
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let at = dir.clone();
@@ -1208,6 +1231,8 @@ fn a_read_racing_a_write_sees_the_old_record_or_the_new_one() {
     let writer = std::thread::spawn(move || {
         let fakes = crate::testing::Fakes::default();
         let mut ctx = fakes.ctx();
+        // The same lock root as the reader's (goal_world's `<dir>/locks`): the two contend on one lock.
+        with_locks(&mut ctx, root.parent().unwrap());
         ctx.state_root = root;
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut writes = 0;
