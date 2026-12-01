@@ -6615,13 +6615,25 @@ fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
             ));
             continue;
         }
-        // The names bound to the reader's path, and the call itself.
+        // The names bound to the reader's path, the call itself, and every name bound from one of them, followed to
+        // a fixed point: a path derived in a later statement (`let target = lock(&real, &key);`) is the real root's too.
         let mut tainted = vec![call.clone()];
-        for statement in body.split([';', '{', '}']) {
-            let statement = statement.trim();
-            if let Some(rest) = statement.strip_prefix("let ")
-                && statement.contains(&call)
-            {
+        let names = |statement: &str, tainted: &[String]| {
+            tainted.iter().any(|t| {
+                if t.ends_with('(') {
+                    statement.contains(t.as_str())
+                } else {
+                    word(statement, t)
+                }
+            })
+        };
+        loop {
+            let before = tainted.len();
+            for statement in body.split([';', '{', '}']) {
+                let statement = statement.trim();
+                let Some(rest) = statement.strip_prefix("let ") else {
+                    continue;
+                };
                 let rest = rest.trim_start();
                 let bound: String = rest
                     .strip_prefix("mut ")
@@ -6629,9 +6641,13 @@ fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .collect();
-                if !bound.is_empty() {
+                let value = statement.split_once('=').map_or("", |(_, v)| v);
+                if !bound.is_empty() && !tainted.contains(&bound) && names(value, &tainted) {
                     tainted.push(bound);
                 }
+            }
+            if tainted.len() == before {
+                break;
             }
         }
         for statement in body.split(';') {
