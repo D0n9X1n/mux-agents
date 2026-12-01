@@ -6105,13 +6105,7 @@ const HC_FIELDS: [(&str, &str); 2] = [
 ];
 
 /// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
-const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 16] = [
-    (
-        "tests/cli.rs",
-        "scoped_launcher_runs_once_with_explicit_context",
-        "Command::new(env!(",
-        "a test body (live): the launcher entry runs a private spec under its own folder, before any verb",
-    ),
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 15] = [
     (
         "tests/cli.rs",
         "hold_runs_until_its_release_file",

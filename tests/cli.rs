@@ -509,7 +509,9 @@ fn scoped_launcher_runs_once_with_explicit_context() {
     }
     fs::write(t.0.join("quit"), "").unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_mux-agent"))
+        let mut launcher = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+        private_env(&mut launcher, &t.0);
+        launcher
             .args([
                 "launcher",
                 spec.to_str().unwrap(),
@@ -524,9 +526,6 @@ fn scoped_launcher_runs_once_with_explicit_context() {
             .env("MUX_IT_DIR", &t.0)
             .env("MUX_IT_EXIT", "0")
             .env_remove("MUX_AGENTS_TEST_PANIC")
-            .env_remove("TMUX")
-            .env_remove("RMUX")
-            .env_remove("TMUX_PANE")
             .output()
             .unwrap()
     };
