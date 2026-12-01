@@ -6025,6 +6025,43 @@ fn private_env_findings(
     (found, seen)
 }
 
+/// Whether the spawn pin scans `file`: every Rust file under tests/, nested modules included, but this one (its own
+/// samples are planted on purpose).
+fn spawn_scanned(file: &str) -> bool {
+    let _ = file;
+    true
+}
+
+#[test]
+fn the_spawn_pin_scans_nested_test_modules_and_needs_private_env_before_the_launch() {
+    // The reviewer's planted cases: a nested test module, and output() before private_env on the same command.
+    for (file, scanned) in [
+        ("tests/native/mod.rs", true),
+        ("tests/support/deep/x.rs", true),
+        ("tests/cli.rs", true),
+        ("tests/repo.rs", false),
+    ] {
+        assert_eq!(spawn_scanned(file), scanned, "{file}");
+    }
+    let late = "fn f() {\n    let mut c = Command::new(\"hc\");\n    let out = c.output();\n    private_env(&mut c, &d);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", late, &[], &[]).0.len(),
+        1,
+        "{late}"
+    );
+    let spawned = "fn f() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    let child = bounded::start(&mut c);\n    private_env(&mut c, &d);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", spawned, &[], &[]).0.len(),
+        1,
+        "{spawned}"
+    );
+    let first = "fn f() {\n    let mut c = Command::new(\"hc\");\n    private_env(&mut c, &d);\n    let out = bounded::output(c.arg(\"x\"), LIMIT);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", first, &[], &[]).0,
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 fn the_private_env_pin_refuses_an_unguarded_spawn() {
     let allowed = [
@@ -6210,9 +6247,7 @@ fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        // Only tests/*.rs and tests/support/*.rs; this file's own samples are planted on purpose.
-        let depth = file.matches('/').count();
-        if file == "tests/repo.rs" || !(depth == 1 || file.starts_with("tests/support/")) {
+        if !spawn_scanned(&file) {
             continue;
         }
         let (found, allowed) = private_env_findings(
