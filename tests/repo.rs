@@ -6884,8 +6884,24 @@ fn package_refuses_a_binary_not_built_for_release() {
 /// In release workflow `text`: each place a shipped binary must be checked for the release build marker that is not.
 /// The build job checks its package right after packaging it, and publish checks every binary before assembling them.
 fn release_check_findings(text: &str) -> Vec<String> {
-    let _ = text;
-    Vec::new()
+    let mut found = Vec::new();
+    let chmod = text.find("chmod 0755 scripts/bin").unwrap_or(text.len());
+    match text.find("package.sh --target") {
+        Some(at) if text[at..chmod.max(at)].contains("check_build") => {}
+        Some(_) => found.push(
+            "the build job does not check its package for the release build marker".to_string(),
+        ),
+        None => found.push("no build job packages a target".to_string()),
+    }
+    match text[chmod.min(text.len())..].find("--assemble scripts/bin") {
+        Some(end) if text[chmod..chmod + end].contains("check_build") => {}
+        Some(_) => found.push(
+            "publish assembles the binaries before checking each for the release build marker"
+                .to_string(),
+        ),
+        None => found.push("publish does not assemble scripts/bin after its chmod".to_string()),
+    }
+    found
 }
 
 #[test]
