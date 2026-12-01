@@ -725,6 +725,10 @@ mod tests {
         // A descendant with stdio of its own, left running when this probe exits: the core an hc call starts on a
         // socket that has none. Its pid goes to the given folder.
         let dir = probe_arg();
+        // Windows children inherit every inheritable handle, the call's pipes among them, whatever their own stdio:
+        // this probe's stdio is made non-inheritable first, as a core's start would leave no pipe of the call open.
+        #[cfg(windows)]
+        unsafe_no_inherit_stdio();
         // Never waited on: it must outlive this probe, which exits at once.
         #[allow(clippy::zombie_processes)]
         let child = Std::new(me())
@@ -737,6 +741,19 @@ mod tests {
         let temp = dir.join("pid.tmp");
         std::fs::write(&temp, child.id().to_string()).unwrap();
         std::fs::rename(&temp, dir.join("pid")).unwrap();
+    }
+
+    // The probe's own stdio handles, made non-inheritable.
+    #[cfg(windows)]
+    fn unsafe_no_inherit_stdio() {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: the process's own standard handles; clearing the inherit flag changes nothing else.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
     }
 
     // A call that ends in time leaves what its child started running, on every OS: an hc call that finds no core starts
