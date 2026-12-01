@@ -2676,7 +2676,10 @@ fn ci_jobs_run_cargo_and_sh() {
     line_of(&test, "sudo apt-get install -y zsh");
     line_of(&test, "SHIM_SHELLS=bash bash tests/shim.sh");
     line_of(&test, r"cmd //d //c 'tests\shim.cmd'");
-    line_of(&test, r"cmd //d //c 'scripts\mux-agent.cmd' list");
+    line_of(
+        &test,
+        r#"exec cmd //d //c "scripts\mux-agent.cmd" list' sh "$PWD""#,
+    );
     line_of(&test, r#"echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV""#);
     ordered(
         "integration",
@@ -6931,8 +6934,14 @@ fn every_shipped_binary_is_checked_for_the_release_build_marker() {
 /// Each line of workflow `text` (file `file`) that runs the cmd shim or a hook command (`mux-agent.cmd`, `"$hook"`)
 /// without `private_run`, the one private-env rule's runner (tests/support/private-env.sh).
 fn workflow_launch_findings(file: &str, text: &str) -> Vec<String> {
-    let _ = (file, text);
-    Vec::new()
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with('#'))
+        .filter(|(_, line)| line.contains("mux-agent.cmd") || line.contains("\"$hook\""))
+        .filter(|(_, line)| line.contains("cmd //d //c") || line.contains("cmd.exe"))
+        .filter(|(_, line)| !line.contains("private_run "))
+        .map(|(n, line)| format!("{file}:{}: {}", n + 1, line.trim()))
+        .collect()
 }
 
 #[test]
