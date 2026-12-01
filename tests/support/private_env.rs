@@ -32,6 +32,7 @@ pub fn fixture_dir(prefix: &str) -> PathBuf {
     };
     let dir = base.join(name);
     std::fs::create_dir(&dir).unwrap();
+    private_mode(&dir);
     // The real path (macOS /tmp is a link): the lock walk refuses a root reached through one.
     let dir = resolved(&dir);
     MADE.with(|made| made.borrow_mut().push(FixtureDir(dir.clone())));
@@ -81,42 +82,61 @@ pub fn private_vars(dir: &Path) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-/// Variables removed by name besides every HC_*: a multiplexer endpoint, a state root and a Claude job folder.
-const REMOVED: [&str; 5] = [
-    "TMUX",
-    "TMUX_PANE",
-    "RMUX",
-    "MUX_AGENTS_STATE",
-    "CLAUDE_JOB_DIR",
-];
-
-/// Gives `cmd` a private environment under the fixture folder `dir`: every HC_* it would inherit or was given, and every
-/// name of `REMOVED`, is removed by name in any case (mux-agent reads them so, and Windows names ignore case); HOME (on Windows also USERPROFILE,
-/// APPDATA and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh folders under `dir`, HC_SESSION is a random `mt-<hex>`, and
-/// MUX_AGENTS_TEST_LOCKS (the only lock root a test build takes) is `test_locks(dir)`. Nothing else is cleared.
-pub fn private_env(cmd: &mut Command, dir: &Path) {
-    let given: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
-    for name in std::env::vars_os().map(|(k, _)| k).chain(given) {
-        let text = name.to_string_lossy();
-        let hc = text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("HC_"));
-        if hc || REMOVED.iter().any(|r| r.eq_ignore_ascii_case(&text)) {
-            cmd.env_remove(&name);
-        }
-    }
-    for name in REMOVED {
-        cmd.env_remove(name);
-    }
-    let home = dir.join("home");
-    let run = dir.join("run");
-    for folder in [&home, &run] {
-        std::fs::create_dir_all(folder).unwrap();
-    }
+/// 0700 on Unix whatever the umask (which only narrows what `mkdir` makes): the lock walk refuses a parent others can
+/// write.
+fn private_mode(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    cmd.env("HOME", &home).env("XDG_RUNTIME_DIR", &run);
+    let _ = dir;
+}
+
+/// The one rule of tests/support/private-env.sh (`private_env_rule='...'`), which the scripts source: the names a
+/// private child never inherits, in any case; a trailing `*` matches any rest.
+fn rule() -> Vec<&'static str> {
+    const SCRIPT: &str = include_str!("private-env.sh");
+    let line = SCRIPT
+        .lines()
+        .find_map(|l| l.strip_prefix("private_env_rule='"))
+        .and_then(|l| l.strip_suffix('\''))
+        .expect("private-env.sh names its rule on one line");
+    line.split_whitespace().collect()
+}
+
+/// Whether `name` is one the rule removes.
+pub fn ruled_out(name: &str) -> bool {
+    rule().iter().any(|r| match r.strip_suffix('*') {
+        Some(prefix) => name
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix)),
+        None => r.eq_ignore_ascii_case(name),
+    })
+}
+
+/// Gives `cmd` a private environment under the fixture folder `dir`, by the one rule of tests/support/private-env.sh:
+/// every name the rule lists, inherited or given, is removed in any case; HOME (on Windows also USERPROFILE, APPDATA
+/// and LOCALAPPDATA) and XDG_RUNTIME_DIR are fresh 0700 folders under `dir`, HC_SESSION is a random `mt-<hex>`,
+/// MUX_AGENTS_TEST_LOCKS (the only lock root a test build takes) is `test_locks(dir)`, and the child starts in the
+/// private HOME. Nothing else is cleared; a caller may set what it needs afterwards.
+pub fn private_env(cmd: &mut Command, dir: &Path) {
+    let given: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
+    for name in std::env::vars_os().map(|(k, _)| k).chain(given) {
+        if ruled_out(&name.to_string_lossy()) {
+            cmd.env_remove(&name);
+        }
+    }
+    let home = dir.join("home");
+    let run = dir.join("run");
+    private_mode(dir);
+    for folder in [&home, &run] {
+        std::fs::create_dir_all(folder).unwrap();
+        private_mode(folder);
+    }
+    cmd.env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &run)
+        .current_dir(&home);
     if cfg!(windows) {
         let roaming = home.join("AppData").join("Roaming");
         let local = home.join("AppData").join("Local");
