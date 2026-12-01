@@ -119,3 +119,88 @@ fn crash_point_runs_only_when_named() {
         "another name: every step passes: {out}"
     );
 }
+
+/// No hc at all: the lock root takes none.
+#[cfg(not(feature = "test-panic"))]
+struct NoHc;
+
+#[cfg(not(feature = "test-panic"))]
+impl mux_agent::hc::Hc for NoHc {
+    fn find(&self, _: &str, _: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn captured(
+        &self,
+        _: &std::path::Path,
+        _: &[&str],
+        _: std::time::Duration,
+    ) -> mux_agent::error::Res<mux_agent::spawn::Out> {
+        Err(mux_agent::error::Refusal::internal("no hc here"))
+    }
+}
+
+// The build that ships (no test feature; CI runs this file without features): its lock root is the per-user one,
+// whatever the environment says. HOME, XDG_STATE_HOME, MUX_AGENTS_STATE and MUX_AGENTS_TEST_LOCKS, and the context's
+// own home and state root, all name decoys: the root is the same as with none of them, none of the decoys, and asking
+// takes no lock and writes nothing (each decoy stays empty).
+#[cfg(not(feature = "test-panic"))]
+#[test]
+fn the_release_lock_root_follows_no_variable() {
+    let base = std::env::temp_dir().join(mux_agent::util::fixture_name("mxr-"));
+    std::fs::create_dir(&base).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let decoys: Vec<std::path::PathBuf> =
+        ["home", "xdg", "state", "locks", "ctx-home", "ctx-state"]
+            .iter()
+            .map(|d| base.join(d))
+            .collect();
+    for d in &decoys {
+        std::fs::create_dir(d).unwrap();
+    }
+    let ctx = |env: mux_agent::ctx::Env, home: &std::path::Path, state: &std::path::Path| {
+        mux_agent::ctx::Ctx {
+            env,
+            pid: std::process::id(),
+            cwd: base.clone(),
+            home: home.to_path_buf(),
+            state_root: state.to_path_buf(),
+            exe: std::env::current_exe().unwrap(),
+            os: mux_agent::proc::host(),
+            mux: std::cell::RefCell::new(None),
+            member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
+            hc: Box::new(NoHc),
+            clock: Box::new(mux_agent::ctx::SystemClock),
+            admitted: false,
+            tty: false,
+        }
+    };
+    let path = |d: &std::path::Path| d.to_str().unwrap().to_owned();
+    let conflicting = ctx(
+        mux_agent::ctx::Env::from_pairs([
+            ("HOME", path(&decoys[0])),
+            ("XDG_STATE_HOME", path(&decoys[1])),
+            ("MUX_AGENTS_STATE", path(&decoys[2])),
+            (mux_agent::state::lock::TEST_LOCKS, path(&decoys[3])),
+        ]),
+        &decoys[4],
+        &decoys[5],
+    );
+    let bare = ctx(mux_agent::ctx::Env::default(), &base, &base);
+    let (got, plain) = (
+        mux_agent::state::lock::root_of(&conflicting),
+        mux_agent::state::lock::root_of(&bare),
+    );
+    let empty = decoys
+        .iter()
+        .all(|d| std::fs::read_dir(d).unwrap().next().is_none());
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(
+        got.as_ref().map_err(|e| e.check),
+        plain.as_ref().map_err(|e| e.check)
+    );
+    if let Ok(root) = &got {
+        assert!(root.is_absolute(), "{root:?}");
+        assert!(!root.starts_with(&base), "{root:?} follows a decoy");
+    }
+    assert!(empty, "asking for the lock root wrote under a decoy");
+}
