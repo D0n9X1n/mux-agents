@@ -1,5 +1,9 @@
 //! The entry end to end: argv in, one reply line and an exit code out (MuxAgents.ps1:29-57, 1673-1681).
 
+#[path = "support/private_env.rs"]
+mod private_env;
+
+use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
 #[path = "support/pty_host.rs"]
@@ -9,9 +13,11 @@ const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Never inside the caller's own multiplexer: no endpoint, so no call can reach a real server. Never in a herdr terminal
 // either: run from one, every verb would refuse `herdr` before the check a test names. Nor in a Claude Code background
-// job: its CLAUDE_JOB_DIR would turn every `endpoint` into `background`.
+// job: its CLAUDE_JOB_DIR would turn every `endpoint` into `background`. Never with the caller's hc core: a private
+// HOME, XDG_RUNTIME_DIR and HC_SESSION, and no inherited HC_*.
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut command, &fixture_dir("mxit-"));
     command.args(args);
     for name in [
         "MUX_AGENTS_TEST_PANIC",
@@ -170,9 +176,20 @@ fn usage_refusal_keeps_verb_and_text() {
 #[test]
 fn version_outside_mux() {
     let version = env!("CARGO_PKG_VERSION");
+    // The binary under test is a debug build with the features this test run enabled.
+    let features = [
+        cfg!(feature = "live").then_some(r#""live""#),
+        cfg!(feature = "test-panic").then_some(r#""test-panic""#),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(",");
     let json = (
         0,
-        format!(r#"{{"ok":true,"verb":"version","version":"{version}"}}{NL}"#),
+        format!(
+            r#"{{"ok":true,"verb":"version","version":"{version}","debugAssertions":true,"features":[{features}]}}{NL}"#
+        ),
         String::new(),
     );
     let text = (0, format!("version {version}{NL}"), String::new());
@@ -419,14 +436,9 @@ fn watch_dispatches_to_watch_handler() {
 // outside a multiplexer where report refuses.
 #[test]
 fn report_quiet_prints_no_byte() {
-    let out = Command::new(env!("CARGO_BIN_EXE_mux-agent"))
-        .args(["report", "working", "-Quiet"])
-        .env_remove("TMUX")
-        .env_remove("RMUX")
-        .env_remove("TMUX_PANE")
-        .env_remove("HC_TERMINAL_ID")
-        .output()
-        .unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut c, &fixture_dir("mxit-"));
+    let out = c.args(["report", "working", "-Quiet"]).output().unwrap();
     assert_eq!(
         (out.status.code(), out.stdout, out.stderr),
         (Some(0), Vec::new(), Vec::new())
@@ -497,7 +509,9 @@ fn scoped_launcher_runs_once_with_explicit_context() {
     }
     fs::write(t.0.join("quit"), "").unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_mux-agent"))
+        let mut launcher = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+        private_env(&mut launcher, &t.0);
+        launcher
             .args([
                 "launcher",
                 spec.to_str().unwrap(),
@@ -512,9 +526,6 @@ fn scoped_launcher_runs_once_with_explicit_context() {
             .env("MUX_IT_DIR", &t.0)
             .env("MUX_IT_EXIT", "0")
             .env_remove("MUX_AGENTS_TEST_PANIC")
-            .env_remove("TMUX")
-            .env_remove("RMUX")
-            .env_remove("TMUX_PANE")
             .output()
             .unwrap()
     };
@@ -533,6 +544,16 @@ fn scoped_launcher_runs_once_with_explicit_context() {
         work_text.trim_start_matches(r"\\?\")
     );
     assert_eq!(client["env"]["CLAUDE_CODE_SESSION_ID"], Value::Null);
+    // The client the launcher starts (whose startup thread runs mux-agent) has the private env: the fixture's own
+    // HOME, and no hc or multiplexer variable of the runner.
+    assert_eq!(
+        client["env"]["HOME"],
+        t.0.join("home").display().to_string(),
+        "{client}"
+    );
+    for name in ["HC_TERMINAL_ID", "TMUX", "TMUX_PANE", "RMUX"] {
+        assert_eq!(client["env"][name], Value::Null, "{name}: {client}");
+    }
     assert!(run().status.success());
     assert_eq!(fs::read_to_string(t.0.join("clients.log")).unwrap(), log);
     assert!(!folder.join("notice.json").exists());

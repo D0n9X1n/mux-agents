@@ -5,6 +5,8 @@
 
 #[path = "support/hc_path.rs"]
 mod hc_path;
+#[path = "support/private_env.rs"]
+mod private_env;
 
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
@@ -172,6 +174,10 @@ impl Board {
             .env("HOME", dir.join("home"))
             .env("TERM", "xterm-256color")
             .env("MUX_AGENTS_STATE", dir.join("state"))
+            .env(
+                mux_agent::state::lock::TEST_LOCKS,
+                private_env::test_locks(&dir),
+            )
             .envs(extra.iter().copied())
             .current_dir(&dir)
             .stdin(Stdio::from(slave.try_clone().unwrap()))

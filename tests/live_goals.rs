@@ -8,6 +8,9 @@
 //! `goals::verb::start_keeper`), as the verb does after its person check, which needs a multiplexer pane.
 #![cfg(all(feature = "live", unix))]
 
+#[path = "support/private_env.rs"]
+mod private_env;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,8 +31,6 @@ struct Core {
     hc: PathBuf,
     /// The core's pid and start, once proven this fixture's own.
     proven: Option<(u32, Option<i64>)>,
-    /// Its canonical id, once started: the lock files of that id are removed when the fixture ends, pass or fail.
-    id: Option<String>,
 }
 
 impl Core {
@@ -59,6 +60,11 @@ impl Core {
             ("HC_SESSION", session.clone().into()),
             ("MUX_AGENTS_STATE", p("mux-state")),
             ("MUX_AGENTS_GOAL_IDLE_MS", "2000".into()),
+            // Every lock of this core's keeper and goals record: under this folder (or the gate's one root).
+            (
+                mux_agent::state::lock::TEST_LOCKS,
+                private_env::test_locks(&dir).into_os_string(),
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v))
@@ -76,7 +82,6 @@ impl Core {
             env,
             hc,
             proven: None,
-            id: None,
         }
     }
 
@@ -107,9 +112,7 @@ impl Core {
         let table = mux_agent::proc::host().table().unwrap();
         let start = table.iter().find(|r| r.pid == pid).and_then(|r| r.start);
         self.proven = Some((pid, start));
-        let id = v["core"]["id"].as_str().unwrap().to_string();
-        self.id = Some(canonical(&id));
-        id
+        v["core"]["id"].as_str().unwrap().to_string()
     }
 
     /// Stops a proven core; a stop that fails kills the very process this fixture started. Waits until nothing
@@ -230,26 +233,11 @@ impl Core {
             .map(|r| r.pid)
             .collect()
     }
-
-    /// The lock files this core's keeper and goals record made in the per-user lock root (mux-agent never removes
-    /// one; only these two keys, named for this fixture's own core id, are touched).
-    fn remove_locks(core_id: &str) {
-        let Some(root) = lock_root() else { return };
-        for key in [
-            mux_agent::goals::keeper_spec::lock_key(core_id),
-            format!("goals-{core_id}"),
-        ] {
-            let _ = std::fs::remove_file(mux_agent::state::lock::lock_path(&root, &key));
-        }
-    }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
         self.stop();
-        if let Some(id) = self.id.take() {
-            Core::remove_locks(&id);
-        }
         let left = self.processes();
         if left.is_empty() {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -308,33 +296,6 @@ fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < end, "no {what} within {WAIT:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// `<passwd home>/.local/state/mux-agents/locks`, resolved: the per-user lock root whatever HOME is.
-fn lock_root() -> Option<PathBuf> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    // SAFETY: an all-zero passwd is a valid out value; getpwuid_r fills it from `buf`.
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found = std::ptr::null_mut();
-    // SAFETY: `pwd`, `buf` (with its length) and `found` are valid for the call.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            &mut pwd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut found,
-        )
-    };
-    if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: pw_dir points at a NUL-terminated string inside `buf`, still live.
-    let home = unsafe { CStr::from_ptr(pwd.pw_dir) };
-    let home = std::fs::canonicalize(std::ffi::OsStr::from_bytes(home.to_bytes())).ok()?;
-    Some(home.join(".local/state/mux-agents/locks"))
 }
 
 /// The hc binary `path` names, as the product finds it; a run without one fails loudly, never skips.

@@ -5,6 +5,9 @@
 set -u
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# The one private-env rule of the tests: private_run gives a run a private HOME, XDG_RUNTIME_DIR and HC_SESSION.
+# shellcheck source=tests/support/private-env.sh
+. "$repo/tests/support/private-env.sh"
 package="$repo/scripts/release/package.sh"
 gate="$repo/scripts/release/gate.sh"
 tmp=$(mktemp -d)
@@ -19,6 +22,7 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
+
 
 # --- package --host into a copied plugin root -------------------------------------------------------------------
 root="$tmp/plug in"
@@ -42,9 +46,10 @@ if [ "$prc" = 0 ] && [ "$src" = 0 ] && [ "$(wc -l <"$sums" 2>/dev/null | tr -d '
 # Outside a multiplexer the shim reaches the packaged binary, which refuses with check endpoint. Windows runs the
 # cmd shim, as a Windows caller does: from its own directory, so the root's space never meets cmd's quote rules.
 if [ "$os" = windows ]; then
-  out=$(unset TMUX RMUX TMUX_PANE MUX_AGENTS_BIN; cd "$root/scripts" && cmd.exe //d //c mux-agent.cmd list 2>&1)
+  # shellcheck disable=SC2016 # $1 is the inner shell's: the scripts folder, entered after private_run's own cd.
+  out=$(private_run "$tmp/private" sh -c 'cd "$1" && exec cmd.exe //d //c mux-agent.cmd list' sh "$root/scripts" 2>&1)
 else
-  out=$(unset TMUX RMUX TMUX_PANE MUX_AGENTS_BIN; "$root/scripts/mux-agent" list 2>&1)
+  out=$(private_run "$tmp/private" "$root/scripts/mux-agent" list 2>&1)
 fi
 rc=$?
 case $out in

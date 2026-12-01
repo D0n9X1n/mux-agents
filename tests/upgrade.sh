@@ -21,6 +21,9 @@
 set -u
 
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
+# The one private-env rule of the tests: private_run gives a run a private HOME, XDG_RUNTIME_DIR and HC_SESSION.
+# shellcheck source=tests/support/private-env.sh
+. "$repo/tests/support/private-env.sh"
 for tool in claude cargo git jq; do
   command -v "$tool" >/dev/null 2>&1 || { echo "upgrade.sh: $tool is required but not on PATH" >&2; exit 2; }
 done
@@ -38,6 +41,7 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
+
 skip() { pass=$((pass + 1)); echo "skip $1: $2"; }
 
 # The host binary, built with the real HOME (cargo and rustup live there).
@@ -120,7 +124,7 @@ claude_installed() { jq -r ".plugins[\"mux-agents@mux-agents\"][0].$1" "$plugins
 check_copy() {
   manifest=$(jq -r .version "$3/.claude-plugin/plugin.json" 2>/dev/null)
   got_sha=$(sha "$3/scripts/bin/$os-$arch/mux-agent" 2>/dev/null)
-  out=$(sh "$3/scripts/mux-agent" list 2>&1)
+  out=$(private_run "$tmp/private" sh "$3/scripts/mux-agent" list 2>&1)
   rc=$?
   case $out in '{"ok":false,'*'"check":"endpoint"'*) shape=endpoint ;; *) shape=other ;; esac
   if [ "$4" = "$2" ] && [ "$manifest" = "$2" ] && [ "$got_sha" = "$want_sha" ] && [ ! -e "$3/target" ] \

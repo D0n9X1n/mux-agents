@@ -72,6 +72,140 @@ pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
+/// Whether this binary is a build tests use: a debug build (every `cargo test` without `--release`, the crate's own
+/// tests and each integration test's `CARGO_BIN_EXE_mux-agent` included) or one with a test feature. The release build
+/// (`cargo build --release`, no feature) is the only one that is not.
+pub const TEST_BUILD: bool = cfg!(any(
+    debug_assertions,
+    feature = "test-panic",
+    feature = "live"
+));
+
+/// The variable naming the lock root of a test build: the crate's own tests and the test-only `test-panic` and `live`
+/// features. A release build never reads it.
+pub const TEST_LOCKS: &str = "MUX_AGENTS_TEST_LOCKS";
+
+/// The lock root a run takes its locks under, in every build. The release build takes the per-user root of
+/// `admission_root`, which never follows HOME or MUX_AGENTS_STATE (an agent's pane runs with MUX_AGENTS_STATE set and
+/// its person's shell often without, and both must share each lock). A test build (`TEST_BUILD`) takes only the root
+/// `test_root` accepts, and refuses 1 `state` without one: it never falls back to the real root.
+pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {
+    if TEST_BUILD {
+        test_root(ctx)
+    } else {
+        admission_root()
+    }
+}
+
+/// A test build's lock root: MUX_AGENTS_TEST_LOCKS, accepted only when it is private to the run. It must be absolute
+/// with no `.` or `..` part and no link anywhere on its path; once it exists, a folder this user owns at 0700 (Unix);
+/// and never inside the account's real state folder (`<passwd home>/.local/state/mux-agents` on Unix,
+/// `<LocalAppData>\mux-agents` on Windows, compared after resolving both). Anything else refuses 1 `state`. Asking
+/// makes nothing.
+pub fn test_root(ctx: &Ctx) -> Res<PathBuf> {
+    let refused = |why: &str| refuse(1, "state", format!("MUX_AGENTS_TEST_LOCKS {why}"));
+    let Some(root) = ctx.env.get(TEST_LOCKS).filter(|r| !r.is_empty()) else {
+        return refused("is not set: a test build takes its locks only under a private root");
+    };
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        return refused("is not an absolute path");
+    }
+    if root.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return refused("has a . or .. part");
+    }
+    // Every part that is there, from the top: never a link.
+    let mut at = PathBuf::new();
+    for part in root.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return refused("has a link on its path"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return refused("cannot be checked"),
+        }
+    }
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if !meta.is_dir() => return refused("is not a folder"),
+        #[cfg(unix)]
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
+                return refused("is not a folder of this user at 0700");
+            }
+        }
+        #[cfg(not(unix))]
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return refused("cannot be checked"),
+    }
+    // The account's real state folder, resolved (read only); the root has no link, so it is compared as it is.
+    let real = real_state_folder()?;
+    if root.starts_with(&real) {
+        return refused("is inside the account's real state folder");
+    }
+    Ok(root)
+}
+
+/// The account's real mux-agents state folder, resolved as far as it exists; read only.
+fn real_state_folder() -> Res<PathBuf> {
+    #[cfg(unix)]
+    let base = passwd_home()?
+        .join(".local")
+        .join("state")
+        .join("mux-agents");
+    #[cfg(windows)]
+    let base = admission_root()?
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    // The longest part that exists, resolved, then the rest as it is.
+    let mut known = base.clone();
+    let mut rest = Vec::new();
+    while !known.exists() {
+        match (known.file_name().map(|n| n.to_os_string()), known.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                known = parent.to_path_buf();
+            }
+            _ => return Ok(base),
+        }
+    }
+    let mut real = std::fs::canonicalize(&known).unwrap_or(known);
+    real.extend(rest.iter().rev());
+    Ok(real)
+}
+
+/// The named mutex's key for `key` (Windows `with_lock` and `try_with_lock`). A test build takes it under its lock root,
+/// `<root>|<key>` as `with_lock_at` names it, so no test shares a mutex with a real run, and refuses 1 `state` without
+/// one, as `root_of` does; the release build takes `key` itself.
+#[cfg(any(windows, test))]
+pub(crate) fn mutex_key(ctx: &Ctx, key: &str) -> Res<String> {
+    if TEST_BUILD {
+        root_of(ctx).map(|root| format!("{}|{key}", root.display()))
+    } else {
+        Ok(key.to_owned())
+    }
+}
+
+/// The folder a lock file kept outside the lock root goes in (the Windows goals record's own lock, beside its record):
+/// `dir` in the release build; in a test build the accepted test root (refused 1 `state` without one), so no test run
+/// shares a file lock with a real run or another test's root.
+#[cfg(any(windows, test))]
+pub(crate) fn lock_allowed(ctx: &Ctx, dir: &Path) -> Res<PathBuf> {
+    if TEST_BUILD {
+        root_of(ctx)
+    } else {
+        Ok(dir.to_path_buf())
+    }
+}
+
 // Whether `path` is an existing folder of `uid` that no one else can write; `false` when nothing is there.
 #[cfg(unix)]
 fn owned_dir(steps: &dyn Steps, path: &Path, uid: u32) -> Res<bool> {
@@ -133,7 +267,7 @@ fn passwd_home() -> Res<PathBuf> {
 /// lock before the mailbox lock.
 #[cfg(unix)]
 pub fn with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    with_lock_under(ctx, &passwd_home()?, key, f)
+    with_lock_in(ctx, &root_of(ctx)?, key, LOCK_WAIT, f)
 }
 
 /// The real lock for tests that contend on it from real threads: a lock file under `root` (Unix), or a named mutex
@@ -169,7 +303,7 @@ pub(crate) fn try_with_lock_at<T>(
 }
 
 /// `with_lock` for a given passwd home, so tests never touch the real one.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn with_lock_under<T>(
     ctx: &Ctx,
     home: &Path,
@@ -240,7 +374,7 @@ fn hold_lock<T>(
 /// The admission lock of `up`: `<lock root>/<32 hex of sha256(key)>.lock`, a file lock on every OS, waited for
 /// up to LOCK_WAIT then refused 2 `lock`, released on every exit, unwinding included. The root never comes from the env.
 pub fn admission<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    admission_in(ctx, &admission_root()?, key, LOCK_WAIT, f)
+    admission_in(ctx, &root_of(ctx)?, key, LOCK_WAIT, f)
 }
 
 pub(crate) fn admission_in<T>(
@@ -268,12 +402,12 @@ pub(crate) fn admission_in<T>(
 
 /// Unix: the per-user lock root of `lock_root` (passwd home). Windows: `<FOLDERID_LocalAppData>\mux-agents\locks`.
 #[cfg(unix)]
-pub(crate) fn admission_root() -> Res<PathBuf> {
+pub fn admission_root() -> Res<PathBuf> {
     lock_root(&Real, &passwd_home()?)
 }
 
 #[cfg(windows)]
-pub(crate) fn admission_root() -> Res<PathBuf> {
+pub fn admission_root() -> Res<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
@@ -342,7 +476,7 @@ const BACK_OFF: Duration = Duration::from_millis(10);
 /// it, so the caller can defer its work. A refusal of `f`'s own is passed on.
 #[cfg(unix)]
 pub fn try_with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    try_with_lock_in(ctx, &lock_root(&Real, &passwd_home()?)?, key, f)
+    try_with_lock_in(ctx, &root_of(ctx)?, key, f)
 }
 
 /// `try_with_lock` under an explicit lock root, so tests never touch the real one.
@@ -360,7 +494,8 @@ pub(crate) fn try_with_lock_in<T>(
 /// in `with_lock`): `None` when another holder has it. A refusal of `f`'s own is passed on.
 #[cfg(windows)]
 pub fn try_with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<Option<T>> {
-    once(|f| with_lock_timeout(ctx, key, Duration::ZERO, f), f)
+    let key = mutex_key(ctx, key)?;
+    once(|f| with_lock_timeout(ctx, &key, Duration::ZERO, f), f)
 }
 
 // A zero-wait lock call: its `lock` refusal before `f` ran is "busy", anything else is `f`'s own.
@@ -415,7 +550,7 @@ fn open_lock(path: &Path) -> Res<std::fs::File> {
 /// refuses 2 `lock`. Callers take the session lock before the mailbox lock.
 #[cfg(windows)]
 pub fn with_lock<T>(ctx: &Ctx, key: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    with_lock_timeout(ctx, key, LOCK_WAIT, f)
+    with_lock_timeout(ctx, &mutex_key(ctx, key)?, LOCK_WAIT, f)
 }
 
 #[cfg(windows)]
@@ -601,23 +736,6 @@ mod tests {
             assert_eq!(with_lock_under(&ctx, &home, "k", || Ok(5)), Ok(5));
             assert!(lock_path(&home.join(PARTS.join("/")), "k").is_file());
             assert_eq!(std::fs::read_dir(&decoy).unwrap().count(), 0);
-
-            // `with_lock` passes the home of the effective uid's passwd entry, read here by the non-reentrant
-            // call. Resolving it only reads: nothing is made under the real home.
-            // SAFETY: getpwuid's result is read at once, before any other passwd call on this thread.
-            let passwd = unsafe {
-                let pw = libc::getpwuid(libc::geteuid());
-                assert!(!pw.is_null());
-                std::ffi::CStr::from_ptr((*pw).pw_dir)
-                    .to_str()
-                    .unwrap()
-                    .to_owned()
-            };
-            assert_eq!(passwd_home(), Ok(PathBuf::from(&passwd)));
-            let want = std::fs::canonicalize(&passwd)
-                .unwrap()
-                .join(".local/state/mux-agents/locks");
-            assert_eq!(lock_root(&Real, &passwd_home().unwrap()), Ok(want));
         }
 
         // Moving `.local/state` (or any component below the home) to a link would split one key across two
@@ -1158,13 +1276,24 @@ mod tests {
         #[test]
         fn windows_try_takes_once_without_waiting() {
             let key = key();
+            // A test build names the mutex under its lock root (never a real run's name): held here by that name.
+            let tmp = crate::testing::TempDir::new();
+            let root = tmp.path().join("locks").to_str().unwrap().to_owned();
+            let named = |root: &str| {
+                let mut ctx = Fakes::default().ctx();
+                ctx.env = crate::ctx::Env::from_pairs([(TEST_LOCKS, root)]);
+                ctx
+            };
+            let held = mutex_key(&named(&root), &key).unwrap();
             let attempt = |key: &str| {
-                let key = key.to_owned();
+                let (key, root) = (key.to_owned(), root.clone());
                 std::thread::spawn(move || {
                     let ran = Arc::new(AtomicBool::new(false));
                     let seen = ran.clone();
                     let at = std::time::Instant::now();
-                    let got = try_with_lock(&Fakes::default().ctx(), &key, || {
+                    let mut ctx = Fakes::default().ctx();
+                    ctx.env = crate::ctx::Env::from_pairs([(TEST_LOCKS, root.as_str())]);
+                    let got = try_with_lock(&ctx, &key, || {
                         seen.store(true, Ordering::SeqCst);
                         Ok(1u8)
                     });
@@ -1175,7 +1304,7 @@ mod tests {
             };
             let ctx = Fakes::default().ctx();
             let (ran, busy, took) =
-                with_lock_timeout(&ctx, &key, LOCK_WAIT, || Ok(attempt(&key))).unwrap();
+                with_lock_timeout(&ctx, &held, LOCK_WAIT, || Ok(attempt(&key))).unwrap();
             assert_eq!((ran, busy), (false, Ok(None)));
             assert!(took < Duration::from_secs(1), "{took:?}");
             let (ran, free, _) = attempt(&key);
@@ -1231,10 +1360,149 @@ mod tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    #[cfg(feature = "test-panic")]
     use crate::ctx::Env;
     use crate::testing::{Fakes, TempDir};
     use std::path::PathBuf;
+
+    // A test build takes its locks only under MUX_AGENTS_TEST_LOCKS, never under the account's real state root: with
+    // it unset (or relative) the root is refused, so a test path that was not routed fails instead of writing there.
+    #[test]
+    fn a_test_build_locks_only_under_its_named_root() {
+        let tmp = TempDir::new();
+        let named = tmp.path().join("locks");
+        let mut ctx = Fakes::default().ctx();
+        ctx.env = Env::from_pairs([(TEST_LOCKS, named.to_str().unwrap())]);
+        assert_eq!(root_of(&ctx), Ok(named.clone()));
+        for env in [
+            Env::default(),
+            Env::from_pairs([(TEST_LOCKS, "relative/locks")]),
+        ] {
+            ctx.env = env;
+            let e = root_of(&ctx).unwrap_err();
+            assert_eq!((e.code, e.check), (1, "state"));
+            // Every lock refuses before its action, and nothing is written: not the relative folder, not the named one.
+            let ran = std::cell::Cell::new(false);
+            let run = || {
+                ran.set(true);
+                Ok(())
+            };
+            assert_eq!(admission(&ctx, "k", run).unwrap_err().check, "state");
+            #[cfg(unix)]
+            {
+                assert_eq!(with_lock(&ctx, "k", run).unwrap_err().check, "state");
+                assert_eq!(try_with_lock(&ctx, "k", run).unwrap_err().check, "state");
+            }
+            assert!(!ran.get());
+            assert!(!Path::new("relative").exists());
+            assert!(!named.exists());
+        }
+    }
+
+    // A test build fails closed on Windows too: every mutex and the goals record's own file lock need the lock root, and a
+    // mutex is named under it; nothing is made by asking.
+    #[test]
+    fn a_test_build_names_every_mutex_and_file_lock_under_its_root() {
+        let mut ctx = Fakes::default().ctx();
+        for env in [
+            Env::default(),
+            Env::from_pairs([(TEST_LOCKS, "relative/locks")]),
+        ] {
+            ctx.env = env;
+            assert_eq!(
+                mutex_key(&ctx, "k").map_err(|e| (e.code, e.check)),
+                Err((1, "state"))
+            );
+            assert_eq!(
+                lock_allowed(&ctx, Path::new("/state/goals")).map_err(|e| (e.code, e.check)),
+                Err((1, "state"))
+            );
+        }
+        let tmp = TempDir::new();
+        let named = tmp.path().join("locks");
+        ctx.env = Env::from_pairs([(TEST_LOCKS, named.to_str().unwrap())]);
+        assert_eq!(mutex_key(&ctx, "k"), Ok(format!("{}|k", named.display())));
+        // The goals record's file lock goes under the test root, never beside a record in the state root.
+        assert_eq!(
+            lock_allowed(&ctx, Path::new("/state/goals")),
+            Ok(named.clone())
+        );
+        assert!(!named.exists());
+    }
+
+    // A test root is accepted only when it is private to this run: absolute, with no link on its path, a folder of this
+    // user at 0700 once it exists, and never under the account's real state folder. Each planted root is refused 1
+    // `state`, and asking makes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_root_is_accepted_only_when_it_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let mut ctx = Fakes::default().ctx();
+        let mut root_for = |root: &Path| {
+            ctx.env = Env::from_pairs([(TEST_LOCKS, root.to_str().unwrap())]);
+            root_of(&ctx).map_err(|e| (e.code, e.check))
+        };
+        // Accepted: a missing root under a private folder, and an existing one of this user at 0700.
+        let fresh = tmp.path().join("fresh").join("locks");
+        std::fs::create_dir(tmp.path().join("fresh")).unwrap();
+        assert_eq!(root_for(&fresh), Ok(fresh.clone()));
+        assert!(!fresh.exists(), "asking made the root");
+        let made = tmp.path().join("made");
+        std::fs::create_dir(&made).unwrap();
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(root_for(&made), Ok(made.clone()));
+        // A link on the path: at the root, or above it.
+        std::os::unix::fs::symlink(&made, tmp.path().join("to-made")).unwrap();
+        assert_eq!(root_for(&tmp.path().join("to-made")), Err((1, "state")));
+        assert_eq!(
+            root_for(&tmp.path().join("to-made").join("locks")),
+            Err((1, "state"))
+        );
+        // An existing root that is not 0700.
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(root_for(&open), Err((1, "state")));
+        // A file.
+        std::fs::write(tmp.path().join("file"), "").unwrap();
+        assert_eq!(root_for(&tmp.path().join("file")), Err((1, "state")));
+        // Under the account's real state folder (the path only: nothing is made there, the refusal comes first).
+        let real = std::fs::canonicalize(passwd_home().unwrap())
+            .unwrap()
+            .join(".local/state/mux-agents");
+        for under in [real.join("locks"), real.join("test-locks-planted")] {
+            assert_eq!(root_for(&under), Err((1, "state")), "{under:?}");
+        }
+        assert!(!real.join("test-locks-planted").exists());
+    }
+
+    // Why a test names its lock root by its real path: a root reached through a link (macOS /tmp is one) is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_lock_root_through_a_link_is_refused() {
+        let tmp = TempDir::new();
+        std::fs::create_dir(tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let mut ctx = Fakes::default().ctx();
+        let through = tmp.path().join("link").join("locks");
+        ctx.env = Env::from_pairs([(TEST_LOCKS, through.to_str().unwrap())]);
+        // Refused on every Unix, whichever check sees the link first (macOS: the realpath check; Linux: a link's mode
+        // 0777 fails the parent check): 1 `state`, the action never runs and no lock file is made on either side.
+        let ran = std::cell::Cell::new(false);
+        let e = with_lock(&ctx, "k", || {
+            ran.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((e.code, e.check), (1, "state"), "{}", e.message);
+        assert!(!ran.get());
+        let real = tmp.path().join("real").join("locks");
+        assert!(!lock_path(&through, "k").exists());
+        assert!(!lock_path(&real, "k").exists());
+        ctx.env = Env::from_pairs([(TEST_LOCKS, real.to_str().unwrap())]);
+        assert_eq!(with_lock(&ctx, "k", || Ok(4)), Ok(4));
+        assert!(lock_path(&real, "k").is_file());
+    }
 
     #[test]
     fn admission_refuses_lock_past_lock_wait() {
@@ -1251,7 +1519,10 @@ mod admission_tests {
     fn admission_is_per_user_whatever_the_profile_variables() {
         let key = |d: &Path| format!("up|{}", d.display());
         if let Some(dir) = std::env::var_os("MUX_AGENTS_ADMISSION_CHILD").map(PathBuf::from) {
-            return admission(&Fakes::default().ctx(), &key(&dir), || {
+            // A test build locks only under MUX_AGENTS_TEST_LOCKS: the child's profile variables name a decoy.
+            let mut ctx = Fakes::default().ctx();
+            ctx.env = Env::from_pairs([(TEST_LOCKS, dir.join("locks").to_str().unwrap())]);
+            return admission(&ctx, &key(&dir), || {
                 std::fs::write(dir.join("ready"), "")?;
                 while !dir.join("done").exists() {
                     std::thread::sleep(Duration::from_millis(20));
@@ -1279,7 +1550,7 @@ mod admission_tests {
         }
         let e = admission_in(
             &Fakes::default().ctx(),
-            &admission_root().unwrap(),
+            &d.path().join("locks"),
             &key(d.path()),
             Duration::ZERO,
             || Ok(()),

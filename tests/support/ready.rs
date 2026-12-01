@@ -1,6 +1,10 @@
 //! Readiness barriers for live tests (PM calls 12, 26) and the fake client's own guards (4to7re items 10, 11).
 //! `tests/live.rs` (Unix) and `tests/live_windows.rs` each include it; each reaches `support/bounded.rs` as
 //! `crate::bounded` (o2 call 14: one bounded runner).
+// A fake client runs `mux-agent report` from PATH: it gets the private env.
+#[allow(clippy::duplicate_mod)]
+#[path = "private_env.rs"]
+mod private_env;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,6 +138,7 @@ fn fake_claude(tag: &str) -> (PathBuf, Command) {
     });
     std::fs::copy(env!("CARGO_BIN_EXE_fake-client"), &exe).unwrap();
     let mut c = Command::new(&exe);
+    private_env::private_env(&mut c, &private_env::fixture_dir("mxit-"));
     c.current_dir(&dir)
         .env("MUX_IT_DIR", &dir)
         .env_remove("CLAUDE_CODE_SESSION_ID");

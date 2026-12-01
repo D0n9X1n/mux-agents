@@ -71,6 +71,7 @@ sh tests/shim.sh
 - Clippy 在全部三个运行器上运行，因此 `cfg(unix)` 和 `cfg(windows)` 之后的代码都在编译它的操作系统上接受检查；`-D warnings` 让每条警告都成为失败。
 - `cargo test --features test-panic` 运行单元测试和所有不依赖 `live` 的集成测试，其中包括 `tests/repo.rs`、`tests/cli.rs` 和 `tests/panic.rs`；该特性让测试可以通过 `MUX_AGENTS_TEST_PANIC` 让分发或锁发生 panic。
 - `crash_point` 在不带该特性时再运行一次：发布出去的库从不因 `MUX_AGENTS_CRASH` 退出，而 `test-panic` 构建只在 `MUX_AGENTS_CRASH` 指名的步骤停下。
+- 调试构建，或任何带 `test-panic` 或 `live` 的构建，会以 `1 state` 拒绝每一个锁，除非 `MUX_AGENTS_TEST_LOCKS` 指名一个私有根：绝对路径、路径上没有链接、一旦存在就是本用户的 `0700` 文件夹，并且位于 `~/.local/state/mux-agents`（Windows 上为 `%LOCALAPPDATA%\mux-agents`）之外。测试和关卡会设置它；要使用 mux-agent，请运行发布构建（`cargo build --release`）或打包好的二进制，它们保留按用户的锁根。
 - 发布版 panic 测试证明：在发布配置下，panic 以内部拒绝的形式离开，不带负载也不带回溯。
 - `sh tests/shim.sh` 在 bash 和 zsh 下测试 `scripts/mux-agent` 和 shell 快捷命令（该作业在 Linux 上安装 zsh）。在 Windows 上它以 `SHIM_SHELLS=bash bash tests/shim.sh` 在 Git Bash 下运行，并且 `tests\shim.cmd` 必须以 `0 failed` 这一行结尾。
 - Windows 上还多两步：在多路复用器之外运行 `scripts\mux-agent.cmd list` 必须以 1 退出并带 `"check":"endpoint"`；`hooks.json` 的六条命令每条都必须以 0 退出且什么都不打印。
@@ -262,8 +263,8 @@ flowchart TD
 | 作业 | 做什么 |
 |---|---|
 | `validate` | 拒绝不指向 `$GITHUB_SHA` 的标签，然后运行 `sh scripts/release/gate.sh "$TAG" "$sha" "$on_main" "$RUNNER_TEMP/runs.json" "$version" "$cargo_version"` |
-| `build` | 每个目标一行（见下表），各运行 `sh scripts/release/package.sh --target "$TARGET" --os "$OS" --arch "$ARCH" --out package`，只上传二进制 |
-| `publish` | 运行 `sh scripts/release/package.sh --assemble scripts/bin`，除非 `SHA256SUMS` 恰有 6 行否则拒绝，重新核对远端标签，询问 `gate.sh --dist`，提交 `dist $TAG` 并以 `--force-with-lease` 推送，然后在发布不存在时运行 `gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes` |
+| `build` | 每个目标一行（见下表），各运行 `sh scripts/release/package.sh --target "$TARGET" --os "$OS" --arch "$ARCH" --out package`，再对打包出的二进制运行 `check_build`（其 `MUXAGENT-BUILD` 标记必须为 `debug=0;live=0;test-panic=0;`），只上传二进制 |
+| `publish` | 先对每个下载的二进制运行 `check_build`，再运行 `sh scripts/release/package.sh --assemble scripts/bin`，除非 `SHA256SUMS` 恰有 6 行否则拒绝，重新核对远端标签，询问 `gate.sh --dist`，提交 `dist $TAG` 并以 `--force-with-lease` 推送，然后在发布不存在时运行 `gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes` |
 
 | 运行器 | 目标 | 目录 |
 |---|---|---|

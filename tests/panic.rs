@@ -1,6 +1,10 @@
 //! D6: a panic leaves as the internal refusal, with no payload or backtrace on either stream.
 #![cfg(feature = "test-panic")]
 
+#[path = "support/private_env.rs"]
+mod private_env;
+
+use private_env::{fixture_dir, private_env};
 use std::process::Command;
 
 // Console.Out.WriteLine's line end: exactly one, as the entry writes it.
@@ -8,7 +12,9 @@ const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 #[test]
 fn dispatch_panic_prints_internal_and_hides_payload() {
-    let out = Command::new(env!("CARGO_BIN_EXE_mux-agent"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut command, &fixture_dir("mxit-"));
+    let out = command
         .args(["list", "-All"])
         .env("MUX_AGENTS_TEST_PANIC", "dispatch")
         .env("RUST_BACKTRACE", "1")

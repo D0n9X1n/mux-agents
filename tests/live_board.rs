@@ -299,6 +299,12 @@ mod pty {
                 ("TMPDIR", p("tmp")),
                 ("TERM", "xterm-256color".into()),
                 ("MUX_AGENTS_STATE", p("mux-state")),
+                (
+                    mux_agent::state::lock::TEST_LOCKS,
+                    private_core::private_env::test_locks(&dir)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
             ]
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))

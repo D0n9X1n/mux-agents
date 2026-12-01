@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "private_env.rs"]
+pub mod private_env;
 use serde_json::Value;
 use std::{
     ffi::{OsStr, OsString},
@@ -27,7 +29,9 @@ impl PrivateCore {
             os: mux_agent::proc::host(),
             mux: std::cell::RefCell::new(None),
             member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
-            hc: Box::new(mux_agent::hc::NativeHc),
+            hc: Box::new(private_env::PrivateHc(private_env::private_vars(
+                &private_env::fixture_dir("mxit-"),
+            ))),
             clock: Box::new(mux_agent::ctx::SystemClock),
             admitted: false,
             tty: false,
@@ -106,6 +110,10 @@ impl PrivateCore {
             ("HC_SOCKET", socket),
             ("MUX_IT_DIR", dir.as_os_str().to_owned()),
             ("MUX_IT_ENTRY", env!("CARGO_BIN_EXE_mux-agent").into()),
+            (
+                mux_agent::state::lock::TEST_LOCKS,
+                private_env::test_locks(dir).into_os_string(),
+            ),
         ]);
         Self {
             bin,

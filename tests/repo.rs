@@ -2676,7 +2676,10 @@ fn ci_jobs_run_cargo_and_sh() {
     line_of(&test, "sudo apt-get install -y zsh");
     line_of(&test, "SHIM_SHELLS=bash bash tests/shim.sh");
     line_of(&test, r"cmd //d //c 'tests\shim.cmd'");
-    line_of(&test, r"cmd //d //c 'scripts\mux-agent.cmd' list");
+    line_of(
+        &test,
+        r#"exec cmd //d //c "scripts\mux-agent.cmd" list' sh "$PWD""#,
+    );
     line_of(&test, r#"echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV""#);
     ordered(
         "integration",
@@ -5832,4 +5835,1208 @@ fn open_builds_no_default_socket_path() {
         kept.contains(r#""-L".to_string(), "default".to_string()"#),
         "the default label is gone"
     );
+}
+
+/// What starts mux-agent or hc in Rust test source: the built binary, or hc by either of its names.
+const SPAWN_NAMES: [&str; 5] = [
+    "CARGO_BIN_EXE_mux-agent",
+    r#""hc""#,
+    r#""hc.exe""#,
+    r#""herdr-core""#,
+    r#""herdr-core.exe""#,
+];
+
+/// Text on a command that makes it a launch of mux-agent even when its program is another one: the built binary, the
+/// variables that hand it on (the entry shims' MUX_AGENTS_BIN, the fake client's MUX_IT_ENTRY), and MUX_IT_DIR, without
+/// which the fake client runs nothing (with it, a `--session-id` or `--resume` runs `mux-agent report` from PATH).
+const LAUNCH_MARKERS: [&str; 4] = [
+    "CARGO_BIN_EXE_mux-agent",
+    r#""MUX_AGENTS_BIN""#,
+    r#""MUX_IT_ENTRY""#,
+    r#""MUX_IT_DIR""#,
+];
+
+/// In Rust `src` (file `file`): every launch of mux-agent or hc not given the private env, unless `allowed` names its
+/// file, function and a text on its line. A launch is a `Command::new` whose argument names one of `SPAWN_NAMES`, a
+/// `let`, `const` or `static` holding one in scope, or a field of `fields` for that file; or one whose command (up to
+/// the next `Command::new` of its function) carries a `LAUNCH_MARKERS` text; or a library launch with this process's
+/// own environment, a `Box::new(..NativeHc)` (a context whose hc calls inherit it) or `spawn::captured(`. A command
+/// launch must be bound by `let`, and that same variable given to `private_env(&mut <name>` later in its function;
+/// one cleared there (`env_clear()`) is a finding too. Also the allowed exceptions it saw, as (function, text), in
+/// order, so one that is gone is seen.
+fn private_env_findings(
+    file: &str,
+    src: &str,
+    allowed: &[(&str, &str, &str, &str)],
+    fields: &[(&str, &str)],
+) -> (Vec<String>, Vec<(String, String)>) {
+    // Structure from the masked code (strings blank), text from the code with its strings kept; both keep every byte
+    // position.
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let b = code.as_bytes();
+    let fns = fn_bodies(&code);
+    let enclosing = |at: usize| {
+        fns.iter()
+            .filter(|f| f.1 < at && at < f.2)
+            .max_by_key(|f| f.1)
+    };
+    let close_of = |open: usize| {
+        let mut depth = 0;
+        (open..b.len())
+            .find(|&k| {
+                depth += match b[k] {
+                    b'(' => 1,
+                    b')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .unwrap_or(b.len())
+    };
+    let ident = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
+    // The names holding one: a `let` (in scope in its function) or a `const` or `static` (in the whole file).
+    let mut holders: Vec<(String, Option<usize>)> = Vec::new();
+    for spawned in SPAWN_NAMES {
+        for (at, _) in kept.match_indices(spawned) {
+            let start = code[..at].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+            let statement = kept[start..at].trim_start();
+            let statement = statement.strip_prefix("pub ").unwrap_or(statement);
+            let (scope, rest) = if let Some(rest) = statement.strip_prefix("let ") {
+                (enclosing(at).map(|f| f.1), rest)
+            } else if let Some(rest) = statement
+                .strip_prefix("const ")
+                .or_else(|| statement.strip_prefix("static "))
+            {
+                (None, rest)
+            } else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let name = ident(rest.strip_prefix("mut ").unwrap_or(rest).trim_start());
+            if !name.is_empty() {
+                holders.push((name, scope));
+            }
+        }
+    }
+    // The line `at` is on, trimmed: what an exception names.
+    let line_of = |at: usize| {
+        let from = kept[..at].rfind('\n').map_or(0, |k| k + 1);
+        let to = kept[at..].find('\n').map_or(kept.len(), |k| at + k);
+        kept[from..to].trim()
+    };
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    let excepted = |name: &str, at: usize, seen: &mut Vec<(String, String)>| {
+        let line = line_of(at);
+        match allowed
+            .iter()
+            .find(|a| a.0 == file && a.1 == name && line.contains(a.2))
+        {
+            Some(a) => {
+                seen.push((name.to_string(), a.2.to_string()));
+                true
+            }
+            None => false,
+        }
+    };
+    const NEW: &str = "Command::new(";
+    let news: Vec<usize> = code.match_indices(NEW).map(|(at, _)| at).collect();
+    for (n, &at) in news.iter().enumerate() {
+        let open = at + NEW.len() - 1;
+        let arg = kept[open + 1..close_of(open)].trim().to_string();
+        let Some((name, body_open, end)) = enclosing(at) else {
+            if SPAWN_NAMES.iter().any(|s| arg.contains(s)) {
+                found.push(format!("{file}: Command::new({arg}) outside a function"));
+            }
+            continue;
+        };
+        // This command runs to the next `Command::new` in the same function, or the function's end.
+        let until = news.get(n + 1).map_or(*end, |&next| next.min(*end));
+        let bare = arg.trim_start_matches('&');
+        let direct = SPAWN_NAMES.iter().any(|s| arg.contains(s))
+            || fields.iter().any(|f| f.0 == file && f.1 == arg)
+            || holders
+                .iter()
+                .any(|(holder, scope)| holder == bare && scope.is_none_or(|o| *body_open == o));
+        let marked = LAUNCH_MARKERS.iter().any(|m| kept[at..until].contains(m));
+        if !direct && !marked {
+            continue;
+        }
+        if excepted(name, at, &mut seen) {
+            continue;
+        }
+        // Bound by `let [mut] <variable> = [path::]Command::new(`.
+        let start = code[..at].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+        let before = code[start..at].trim();
+        let variable = before
+            .strip_prefix("let ")
+            .map(|r| r.trim_start())
+            .map(|r| r.strip_prefix("mut ").unwrap_or(r).trim_start())
+            .map(&ident)
+            .filter(|v| !v.is_empty());
+        let Some(variable) = variable else {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) is not bound to a variable private_env can be given"
+            ));
+            continue;
+        };
+        // The private_env call on this variable, and what the command did before it.
+        let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+        let guard = code[at..*end]
+            .match_indices("private_env(")
+            .map(|(k, _)| at + k)
+            .find(|&k| {
+                squeeze(&code[k..(k + 80 + variable.len()).min(*end)])
+                    .starts_with(&format!("private_env(&mut{variable},"))
+            });
+        let launched_first = guard.is_some_and(|g| {
+            let before = squeeze(&code[at + NEW.len()..g]);
+            let b = before.as_bytes();
+            let word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+            let bounded = |k: usize| k == 0 || !word_byte(b[k - 1]);
+            [".output(", ".spawn(", ".status("].iter().any(|call| {
+                before
+                    .match_indices(&format!("{variable}{call}"))
+                    .any(|(k, _)| bounded(k))
+            }) || ["(&mut", "(", "(&"].iter().any(|open| {
+                [")", ","]
+                    .iter()
+                    .any(|close| before.contains(&format!("{open}{variable}{close}")))
+                    || before.contains(&format!("{open}{variable}."))
+            })
+        });
+        if launched_first {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) is launched before private_env(&mut {variable}, ..)"
+            ));
+        } else if guard.is_none() {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) without private_env(&mut {variable}, ..)"
+            ));
+        } else if code[at..until].contains("env_clear()") {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) clears its environment"
+            ));
+        }
+    }
+    // Library launches with this process's own environment.
+    let mut library: Vec<(usize, &str)> = code
+        .match_indices("Box::new(")
+        .filter(|(at, _)| {
+            let open = at + "Box::new(".len() - 1;
+            code[open + 1..close_of(open)].trim().ends_with("NativeHc")
+        })
+        .map(|(at, _)| {
+            (
+                at,
+                "a context whose hc calls inherit this process's environment (NativeHc)",
+            )
+        })
+        .collect();
+    library.extend(code.match_indices("spawn::captured(").map(|(at, _)| {
+        (
+            at,
+            "spawn::captured, which inherits this process's environment",
+        )
+    }));
+    library.sort();
+    for (at, what) in library {
+        let name = enclosing(at).map_or(String::new(), |f| f.0.clone());
+        if !excepted(&name, at, &mut seen) {
+            found.push(format!("{file}: fn {name}: {what}"));
+        }
+    }
+    (found, seen)
+}
+
+/// Whether the spawn pin scans `file`: every Rust file under tests/, nested modules included, but this one (its own
+/// samples are planted on purpose).
+fn spawn_scanned(file: &str) -> bool {
+    file.starts_with("tests/") && file.ends_with(".rs") && file != "tests/repo.rs"
+}
+
+#[test]
+fn the_spawn_pin_scans_nested_test_modules_and_needs_private_env_before_the_launch() {
+    // The reviewer's planted cases: a nested test module, and output() before private_env on the same command.
+    for (file, scanned) in [
+        ("tests/native/mod.rs", true),
+        ("tests/support/deep/x.rs", true),
+        ("tests/cli.rs", true),
+        ("tests/repo.rs", false),
+    ] {
+        assert_eq!(spawn_scanned(file), scanned, "{file}");
+    }
+    let late = "fn f() {\n    let mut c = Command::new(\"hc\");\n    let out = c.output();\n    private_env(&mut c, &d);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", late, &[], &[]).0.len(),
+        1,
+        "{late}"
+    );
+    let spawned = "fn f() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    let child = bounded::start(&mut c);\n    private_env(&mut c, &d);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", spawned, &[], &[]).0.len(),
+        1,
+        "{spawned}"
+    );
+    let first = "fn f() {\n    let mut c = Command::new(\"hc\");\n    private_env(&mut c, &d);\n    let out = bounded::output(c.arg(\"x\"), LIMIT);\n}\n";
+    assert_eq!(
+        private_env_findings("f.rs", first, &[], &[]).0,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_private_env_pin_refuses_an_unguarded_spawn() {
+    let allowed = [
+        (
+            "f.rs",
+            "keeper",
+            "let mut k = Command::new(",
+            "a sample exception",
+        ),
+        (
+            "f.rs",
+            "probe_ok",
+            "NativeHc",
+            "a sample NativeHc exception",
+        ),
+    ];
+    let fields = [("f.rs", "&self.hc")];
+    let findings = |src: &str| private_env_findings("f.rs", src, &allowed, &fields).0;
+    for bad in [
+        // The binary, hc or herdr-core with no private_env on it.
+        "fn helper() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        "fn hc() {\n    let mut c = Command::new(\"hc\");\n    c.arg(\"status\");\n}\n",
+        "fn hc() {\n    let mut c = Command::new(\"herdr-core.exe\");\n}\n",
+        // Through a variable or a named field that holds it.
+        "fn f() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    let mut c = Command::new(bin);\n}\n",
+        "fn core() {\n    let mut c = Command::new(&self.hc);\n}\n",
+        // private_env, then a clear on the same command.
+        "fn f() {\n    let mut c = Command::new(\"hc\");\n    private_env(&mut c, &dir);\n    c.env_clear();\n}\n",
+        // The exception's statement in another function.
+        "fn other() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        // private_env on another command of the function, not this one.
+        "fn f() {\n    let mut a = Command::new(\"hc\");\n    let mut b = Command::new(\"sh\");\n    private_env(&mut b, &d);\n}\n",
+        // A launch not bound to a variable: private_env cannot be given to it.
+        "fn f() {\n    Command::new(env!(\"CARGO_BIN_EXE_mux-agent\")).arg(\"x\").output();\n    private_env(&mut other, &d);\n}\n",
+        // Indirect: a shell or a client given the binary or an entry that runs it.
+        "fn f() {\n    let mut sh = Command::new(\"sh\");\n    sh.env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        "fn f() {\n    let mut c = Command::new(&client);\n    c.env(\"MUX_IT_ENTRY\", entry(&bin));\n}\n",
+        "fn f() {\n    Command::new(\"sh\").env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        // A library launch of hc with the test process's own environment.
+        "fn probe() {\n    let c = Ctx { hc: Box::new(mux_agent::hc::NativeHc) };\n}\n",
+        "fn f() {\n    mux_agent::spawn::captured(&hc, &[\"--version\"], t);\n}\n",
+    ] {
+        let found = findings(bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    let good = "fn command() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    \
+        private_env(&mut c, &fixture_dir(\"mxit-\"));\n    c\n}\n\
+        fn holder() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    run(bin);\n}\n\
+        fn other() {\n    let bin = dir.join(\"claude\");\n    Command::new(&bin);\n    \
+        let mut sh = Command::new(\"sh\");\n    private_env(&mut sh, &d);\n    \
+        sh.env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n\
+        fn keeper() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    k.env_clear();\n}\n\
+        fn probe_ok() {\n    let c = Ctx { hc: Box::new(mux_agent::hc::NativeHc) };\n}\n\
+        fn env_ok() {\n    mux_agent::spawn::captured_env(&hc, &[\"--version\"], t, &env);\n}\n\
+        // Command::new(\"hc\") in a comment\n";
+    let (found, seen) = private_env_findings("f.rs", good, &allowed, &fields);
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(
+        seen,
+        [
+            ("keeper".to_string(), allowed[0].2.to_string()),
+            ("probe_ok".to_string(), allowed[1].2.to_string())
+        ]
+    );
+    // The exceptions are only that file's: in another file both are findings.
+    assert_eq!(
+        private_env_findings("g.rs", good, &allowed, &fields)
+            .0
+            .len(),
+        2
+    );
+}
+
+/// The fields of tests/support that hold the hc binary: `PrivateCore::bin` and `OpenCores::hc`.
+const HC_FIELDS: [(&str, &str); 2] = [
+    ("tests/support/private_core.rs", "&self.bin"),
+    ("tests/support/open_core.rs", "&self.hc"),
+];
+
+/// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 15] = [
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "let mut child = Command::new(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "Command::new(env!(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_core.rs",
+        "an_exited_child_still_held_is_not_listed",
+        "let mut hold = ",
+        "a test body (live): the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_core.rs",
+        "wait_gone_returns_once_a_real_child_left_the_table",
+        "let mut hold = ",
+        "a test body (live): the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/live_goals.rs",
+        "with_its_core_stopped_a_keeper_starts_nothing_and_ends_after_the_grace",
+        "let mut keeper = ",
+        "a test body (live): cleared, then exactly its private core's environment (PrivateCore)",
+    ),
+    (
+        "tests/board.rs",
+        "start_in",
+        "let mut c = Command::new(env!(",
+        "cleared, with HOME under its own folder and only a fake hc on PATH: the board tests measure that environment",
+    ),
+    (
+        "tests/board.rs",
+        "start_in",
+        "let mut c = Command::new(\"/bin/sh\")",
+        "the shell that runs the board: cleared as the board is, HOME under its own folder, only a fake hc on PATH",
+    ),
+    (
+        "tests/live_board.rs",
+        "board",
+        "let mut command = Command::new(",
+        "cleared, then exactly its private core's environment (PrivateCore)",
+    ),
+    (
+        "tests/support/private_core.rs",
+        "command",
+        "let mut c = Command::new(",
+        "PrivateCore::apply clears it and sets the core's own private HOME, XDG_RUNTIME_DIR and HC_SESSION",
+    ),
+    (
+        "tests/support/open_core.rs",
+        "run",
+        "let mut command = std::process::Command::new(",
+        "cleared, then exactly its private environment and the core's own HC_SESSION",
+    ),
+    (
+        "tests/private_env.rs",
+        "a_test_run_locks_nothing_under_the_real_lock_root",
+        "NativeHc",
+        "a context that only takes a lock under a named root: no hc call is made through it",
+    ),
+    (
+        "tests/support/hc_path.rs",
+        "resolved",
+        "NativeHc",
+        "only hc::locate runs through it: a PATH lookup, no hc process",
+    ),
+    (
+        "tests/live_goals.rs",
+        "ctx",
+        "NativeHc",
+        "its environment is exactly the private core's, and only raw socket calls to that core go through it",
+    ),
+    (
+        "tests/shim_ps.rs",
+        "powershell_shim_tests_pass_under_every_powershell",
+        "Command::new(shell)",
+        "shim.ps1 runs only the fake binaries it plants, with MUX_AGENTS_BIN removed: no mux-agent or hc",
+    ),
+    (
+        "tests/support/mod.rs",
+        "start",
+        "Command::new(&copy).env_remove(\"MUX_IT_DIR\")",
+        "the fake client without MUX_IT_DIR exits 2 before it runs anything",
+    ),
+];
+
+#[test]
+fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let (mut findings, mut seen) = (Vec::new(), Vec::new());
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !spawn_scanned(&file) {
+            continue;
+        }
+        let (found, allowed) = private_env_findings(
+            &file,
+            &repo_file(&file),
+            &PRIVATE_ENV_EXCEPTIONS,
+            &HC_FIELDS,
+        );
+        findings.extend(found);
+        seen.extend(allowed.into_iter().map(|(f, s)| (file.clone(), f, s)));
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    for (file, name, statement, _) in PRIVATE_ENV_EXCEPTIONS {
+        let count = seen
+            .iter()
+            .filter(|(f, n, s)| f == file && n == name && s == statement)
+            .count();
+        assert_eq!(
+            count, 1,
+            "{file}: fn {name}: the exception {statement:?} is gone or doubled"
+        );
+    }
+}
+
+/// What the release build's lock root runs, in lock.rs source `src`, as findings that name why. `TEST_BUILD` is exactly
+/// `cfg!(any(debug_assertions, feature = "test-panic", feature = "live"))`; `root_of`, one function in every build,
+/// is exactly `if TEST_BUILD { test_root(ctx) } else { admission_root() }`, so nothing can wrap the release root; the
+/// Unix `admission_root` calls `passwd_home()` and `lock_root(`; and no function `admission_root` reaches in this file
+/// (its callees, followed to the end) names `env`, `getenv`, `var_os`, `vars_os`, `home_dir` or `TEST_LOCKS`: no
+/// variable (HOME, XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks.
+fn release_lock_root_findings(src: &str) -> Vec<String> {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+    let mut found = Vec::new();
+    // The marker, exactly.
+    const MARKER: &str = "pub const TEST_BUILD: bool = ";
+    match kept.find(MARKER) {
+        Some(at) => {
+            let value = &kept[at + MARKER.len()..];
+            let value = squeeze(&value[..value.find(';').unwrap_or(value.len())]);
+            if value != r#"cfg!(any(debug_assertions,feature="test-panic",feature="live"))"# {
+                found.push(format!("TEST_BUILD is {value}, not the test-build marker"));
+            }
+        }
+        None => found.push("no TEST_BUILD marker".to_string()),
+    }
+    // Each function: name, attributes (strings kept, no whitespace), body (masked).
+    let items: Vec<(String, String, String)> = fn_bodies(&code)
+        .into_iter()
+        .filter_map(|(name, open, close)| {
+            let at = code[..open].rfind(&format!("fn {name}"))?;
+            let from = code[..at].rfind([';', '}']).map_or(0, |k| k + 1);
+            Some((
+                name,
+                squeeze(&kept[from..at]),
+                code[open..close].to_string(),
+            ))
+        })
+        .collect();
+    let named = |name: &str| items.iter().filter(|i| i.0 == name).collect::<Vec<_>>();
+    // root_of: one, in every build, exactly the selection.
+    let roots = named("root_of");
+    if roots.len() != 1 {
+        found.push(format!("{} root_of functions, not 1", roots.len()));
+    }
+    for (_, attributes, body) in &roots {
+        if attributes.contains("#[cfg(") {
+            found.push("root_of is compiled for some builds only".to_string());
+        }
+        if squeeze(body) != "{ifTEST_BUILD{test_root(ctx)}else{admission_root()}}" {
+            found.push(format!(
+                "root_of is not exactly the selection: {}",
+                squeeze(body)
+            ));
+        }
+    }
+    // The Unix release root: the passwd home's lock root.
+    let unix: Vec<_> = named("admission_root")
+        .into_iter()
+        .filter(|i| i.1.contains("#[cfg(unix)]"))
+        .collect();
+    if unix.len() != 1 {
+        found.push(format!(
+            "{} Unix admission_root functions, not 1",
+            unix.len()
+        ));
+    }
+    for (_, _, body) in &unix {
+        if !body.contains("passwd_home()") || !body.contains("lock_root(") {
+            found.push(
+                "the Unix admission_root does not take lock_root of passwd_home()".to_string(),
+            );
+        }
+    }
+    // Everything admission_root reaches in this file, followed to the end: no variable is read.
+    let word = |body: &str, token: &str| {
+        let b = body.as_bytes();
+        body.match_indices(token).any(|(k, _)| {
+            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
+        })
+    };
+    let calls = |body: &str| -> Vec<String> {
+        let b = body.as_bytes();
+        items
+            .iter()
+            .map(|i| i.0.clone())
+            .filter(|name| {
+                body.match_indices(&format!("{name}("))
+                    .any(|(k, _)| k == 0 || !(ident(b[k - 1]) || b[k - 1] == b'.'))
+            })
+            .collect()
+    };
+    let mut reached = vec!["admission_root".to_string()];
+    let mut n = 0;
+    while n < reached.len() {
+        for (_, _, body) in named(&reached[n]) {
+            for callee in calls(body) {
+                if !reached.contains(&callee) {
+                    reached.push(callee);
+                }
+            }
+        }
+        n += 1;
+    }
+    for name in &reached {
+        for (_, _, body) in named(name) {
+            for token in [
+                "env",
+                "getenv",
+                "var_os",
+                "vars_os",
+                "home_dir",
+                "TEST_LOCKS",
+            ] {
+                if word(body, token) {
+                    found.push(format!(
+                        "fn {name}, reached by the release root, names `{token}`"
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What builds the shipped binary, in Cargo.toml `cargo` and package.sh `package`, as findings: no `[profile.release]`
+/// section (or a section below it) sets `debug-assertions`, and every `cargo build` line of package.sh builds
+/// `--release` with no feature flag.
+fn release_build_findings(cargo: &str, package: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut section = String::new();
+    for line in cargo.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        let release = section == "profile.release" || section.starts_with("profile.release.");
+        let key = line.split('=').next().unwrap_or("").trim();
+        if release && matches!(key, "debug-assertions" | "inherits") {
+            found.push(format!("[{section}] sets {key}"));
+        }
+    }
+    for line in package.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        if !line.contains("cargo build") {
+            continue;
+        }
+        if !line.contains("--release") {
+            found.push(format!(
+                "package.sh builds without --release: {}",
+                line.trim()
+            ));
+        }
+        if ["--features", "--all-features", " -F "]
+            .iter()
+            .any(|f| line.contains(f))
+        {
+            found.push(format!("package.sh builds with a feature: {}", line.trim()));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_release_lock_root_pin_refuses_a_root_that_reads_the_environment() {
+    let good = "pub const TEST_BUILD: bool = cfg!(any(\n    debug_assertions,\n    feature = \"test-panic\",\n    feature = \"live\"\n));\n\
+        pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {\n    if TEST_BUILD {\n        test_root(ctx)\n    } else {\n        admission_root()\n    }\n}\n\
+        pub fn test_root(ctx: &Ctx) -> Res<PathBuf> {\n    ctx.env.get(TEST_LOCKS)\n}\n\
+        #[cfg(unix)]\npub(crate) fn admission_root() -> Res<PathBuf> {\n    lock_root(&Real, &passwd_home()?)\n}\n\
+        #[cfg(windows)]\npub(crate) fn admission_root() -> Res<PathBuf> {\n    known()\n}\n\
+        fn known() -> Res<PathBuf> {\n    shell_folder()\n}\n\
+        fn passwd_home() -> Res<PathBuf> {\n    getpwuid_r()\n}\n\
+        pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {\n    owned_dir(steps, home)\n}\n\
+        fn owned_dir(steps: &dyn Steps, path: &Path) -> Res<bool> {\n    // HOME is never read here\n    Ok(true)\n}\n";
+    assert_eq!(release_lock_root_findings(good), Vec::<String>::new());
+    for (from, to) in [
+        // The reviewer's mutation: the release root wrapped in a helper that reads MUX_AGENTS_TEST_LOCKS.
+        (
+            "        admission_root()\n",
+            "        rooted(admission_root())\n",
+        ),
+        // root_of reads a variable itself.
+        (
+            "        admission_root()\n",
+            "        std::env::var_os(\"HOME\").map(PathBuf::from).ok_or(admission_root())\n",
+        ),
+        // A callee of the release root reads a variable, two calls down.
+        (
+            "    shell_folder()\n",
+            "    std::env::var_os(\"LOCALAPPDATA\")\n",
+        ),
+        (
+            "    Ok(true)\n",
+            "    Ok(getenv(\"XDG_STATE_HOME\").is_some())\n",
+        ),
+        ("    getpwuid_r()\n", "    std::env::home_dir()\n"),
+        // The Unix release root takes another home.
+        ("&passwd_home()?", "&home_of()?"),
+        // The marker misses debug assertions: a featureless test build would take the release root.
+        ("    debug_assertions,\n", ""),
+    ] {
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good, "{from:?}");
+        assert!(!release_lock_root_findings(&bad).is_empty(), "{to:?}");
+    }
+    // The shipped build: release profile and package.sh.
+    let cargo = "[package]\nname = \"mux-agent\"\n\n[profile.release]\nlto = true\n";
+    let package = "    cargo build --release --locked || die x\n    cargo build --release --locked --target \"$triple\" || die y\n";
+    assert_eq!(release_build_findings(cargo, package), Vec::<String>::new());
+    for (cargo, package) in [
+        (
+            format!("{cargo}debug-assertions = true\n"),
+            package.to_string(),
+        ),
+        (
+            format!("{cargo}[profile.release.package.mux-agent]\ndebug-assertions = true\n"),
+            package.to_string(),
+        ),
+        (
+            cargo.to_string(),
+            package.replace("--locked ||", "--locked --features live ||"),
+        ),
+        (
+            cargo.to_string(),
+            package.replace("--release --locked --target", "--locked --target"),
+        ),
+        (
+            cargo.to_string(),
+            format!("{package}    cargo build --all-features\n"),
+        ),
+    ] {
+        assert!(
+            !release_build_findings(&cargo, &package).is_empty(),
+            "{cargo}{package}"
+        );
+    }
+}
+
+#[test]
+fn the_release_lock_root_reads_no_variable() {
+    let src = repo_file("src/state/lock.rs");
+    assert_eq!(release_lock_root_findings(&src), Vec::<String>::new());
+    assert_eq!(
+        release_build_findings(
+            &repo_file("Cargo.toml"),
+            &repo_file("scripts/release/package.sh")
+        ),
+        Vec::<String>::new()
+    );
+}
+
+/// The one function in tests/ that may name the account's real lock root: the pin that only READS it, to see that a
+/// test run's lock never appears there.
+const REAL_LOCK_ROOT_READER: (&str, &str) = ("tests/private_env.rs", "real_lock_root");
+
+/// The one test that may call `REAL_LOCK_ROOT_READER`, and only to read: it checks that a test lock never appears there.
+const REAL_LOCK_ROOT_USER: (&str, &str) = (
+    "tests/private_env.rs",
+    "a_test_run_locks_nothing_under_the_real_lock_root",
+);
+
+/// What writes or removes a file or folder: none may take the real lock root.
+const FS_WRITES: [&str; 12] = [
+    "remove_file",
+    "remove_dir",
+    "create_dir",
+    "File::create",
+    "OpenOptions",
+    "rename",
+    "set_permissions",
+    "hard_link",
+    "symlink",
+    "fs::write",
+    "fs::copy",
+    "DirBuilder",
+];
+
+/// In Rust `src` (file `file`), as `file: fn <name>: <what>`: each function but `REAL_LOCK_ROOT_READER` that calls
+/// `getpwuid` (either form) or `home_dir(`, or names the real lock root (`mux-agents/locks`, or the literals
+/// `"mux-agents"` and `"locks"` both, as separate joins build it); each call of the reader outside
+/// `REAL_LOCK_ROOT_USER`; and each statement of that user that names the reader's path (or a `let` bound to it) and
+/// writes (`FS_WRITES`). Comments are not code.
+fn real_lock_root_findings(file: &str, src: &str) -> Vec<String> {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let reader = REAL_LOCK_ROOT_READER.1;
+    let call = format!("{reader}(");
+    let word = |text: &str, token: &str| {
+        text.match_indices(token).any(|(k, _)| {
+            let b = text.as_bytes();
+            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
+        })
+    };
+    let mut found = Vec::new();
+    for (name, open, close) in fn_bodies(&code) {
+        if (file, name.as_str()) == REAL_LOCK_ROOT_READER {
+            continue;
+        }
+        let (body, text) = (&code[open..close], &kept[open..close]);
+        if body.contains("getpwuid") {
+            found.push(format!("{file}: fn {name}: calls getpwuid"));
+        }
+        if text.contains("mux-agents/locks")
+            || (text.contains("\"mux-agents\"") && text.contains("\"locks\""))
+        {
+            found.push(format!("{file}: fn {name}: names the real lock root"));
+        }
+        if body.contains("home_dir(") {
+            found.push(format!("{file}: fn {name}: asks the account's home"));
+        }
+        if !body.contains(&call) {
+            continue;
+        }
+        if (file, name.as_str()) != REAL_LOCK_ROOT_USER {
+            found.push(format!(
+                "{file}: fn {name}: calls {reader} outside its one read-only test"
+            ));
+            continue;
+        }
+        // The names bound to the reader's path, the call itself, and every name bound from one of them, followed to
+        // a fixed point: a path derived in a later statement (`let target = lock(&real, &key);`) is the real root's too.
+        let mut tainted = vec![call.clone()];
+        let names = |statement: &str, tainted: &[String]| {
+            tainted.iter().any(|t| {
+                if t.ends_with('(') {
+                    statement.contains(t.as_str())
+                } else {
+                    word(statement, t)
+                }
+            })
+        };
+        loop {
+            let before = tainted.len();
+            for statement in body.split([';', '{', '}']) {
+                let statement = statement.trim();
+                let Some(rest) = statement.strip_prefix("let ") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let bound: String = rest
+                    .strip_prefix("mut ")
+                    .unwrap_or(rest)
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let value = statement.split_once('=').map_or("", |(_, v)| v);
+                if !bound.is_empty() && !tainted.contains(&bound) && names(value, &tainted) {
+                    tainted.push(bound);
+                }
+            }
+            if tainted.len() == before {
+                break;
+            }
+        }
+        for statement in body.split(';') {
+            let names_root = tainted.iter().any(|t| {
+                if t.ends_with('(') {
+                    statement.contains(t.as_str())
+                } else {
+                    word(statement, t)
+                }
+            });
+            if names_root && FS_WRITES.iter().any(|w| statement.contains(w)) {
+                found.push(format!(
+                    "{file}: fn {name}: writes through the real lock root: {}",
+                    statement.split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_test_names_the_real_lock_root_but_its_one_reader() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("tests"), &mut files);
+    let (mut findings, mut reader) = (Vec::new(), 0);
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // This file's own samples are planted on purpose.
+        if file == "tests/repo.rs" {
+            continue;
+        }
+        let src = repo_file(&file);
+        if file == REAL_LOCK_ROOT_READER.0 {
+            reader += fn_bodies(&mask(&src))
+                .iter()
+                .filter(|f| f.0 == REAL_LOCK_ROOT_READER.1)
+                .count();
+        }
+        findings.extend(real_lock_root_findings(&file, &src));
+    }
+    assert_eq!(findings, Vec::<String>::new());
+    assert_eq!(
+        reader, 1,
+        "the one reader {REAL_LOCK_ROOT_READER:?} is gone or doubled"
+    );
+    // The finder sees both forms, in code only.
+    let sample = "fn a() {\n    libc::getpwuid_r(uid);\n}\nfn b() {\n    home.join(\".local/state/mux-agents/locks\")\n}\n\
+        fn d() {\n    std::env::home_dir()\n}\nfn e() {\n    dir.join(\"home/.local/state/mux-agents\")\n}\n\
+        fn c() {\n    // getpwuid and .local/state/mux-agents/locks in a comment\n}\n";
+    assert_eq!(real_lock_root_findings("tests/x.rs", sample).len(), 3);
+}
+
+/// Each line of sh `text` (file `file`) that runs the entry shim or a packaged binary with a verb (`.../mux-agent" <verb>`
+/// or `mux-agent.cmd <verb>`) without `private_run`, the scripts' runner that gives it a private HOME, XDG_RUNTIME_DIR
+/// and HC_SESSION and no HC_* or multiplexer variable in any case. A line planting a fake (`sc_fake`) runs nothing;
+/// comments are not code.
+fn sh_launch_findings(file: &str, text: &str) -> Vec<String> {
+    // A word that runs mux-agent: the entry shim (quoted or not), the cmd shim, a packaged binary, or `"$bin"`; it runs
+    // when a lowercase verb follows it.
+    let runner = |word: &str| {
+        let word = word.trim_matches('"');
+        word.ends_with("scripts/mux-agent")
+            || word.ends_with("mux-agent.cmd")
+            || word.ends_with("/mux-agent.exe")
+            || word.ends_with("/mux-agent$exe")
+            || word == "$bin"
+    };
+    let runs = |line: &str| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(2)
+            .any(|w| runner(w[0]) && w[1].chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let code = line.trim_start();
+            !code.starts_with('#')
+                && code
+                    .split(';')
+                    .any(|part| !part.trim_start().starts_with("sc_fake ") && runs(part))
+        })
+        .filter(|(_, line)| !line.contains("private_run "))
+        .filter(|(_, line)| {
+            !SH_LAUNCH_EXCEPTIONS
+                .iter()
+                .any(|e| e.0 == file && line.contains(e.1))
+        })
+        .map(|(n, line)| format!("{file}:{}: {}", n + 1, line.trim()))
+        .collect()
+}
+
+/// Script lines that name a runner and a verb but run nothing, each with why: (file, a text of the line, why).
+const SH_LAUNCH_EXCEPTIONS: [(&str, &str, &str); 1] = [(
+    "tests/shim.sh",
+    "assert e[\"bash\"].startswith((\"sh scripts/mux-agent report \"",
+    "a python assertion on hooks.json's command text: nothing runs",
+)];
+
+#[test]
+fn every_script_run_of_the_shim_takes_the_private_env() {
+    let bad = "out=$(sh \"$3/scripts/mux-agent\" list 2>&1)\n\
+        out=$(cd \"$root/scripts\" && cmd.exe //d //c mux-agent.cmd list 2>&1)\n";
+    assert_eq!(sh_launch_findings("x.sh", bad).len(), 2);
+    // The reviewer's planted spellings: an unquoted shim path, and a packaged binary run by its own name.
+    for planted in [
+        "out=$(sh scripts/mux-agent list 2>&1)\n",
+        "\"$bin\" version >/dev/null\n",
+        "\"$root/scripts/bin/$os-$arch/mux-agent.exe\" list\n",
+    ] {
+        assert_eq!(sh_launch_findings("x.sh", planted).len(), 1, "{planted:?}");
+    }
+    // A script that runs through private_run takes the one shared rule: it sources tests/support/private-env.sh and
+    // never defines a private_run of its own.
+    let sourced = ". \"$repo/tests/support/private-env.sh\"\nout=$(private_run \"$tmp/p\" sh scripts/mux-agent list)\n";
+    assert_eq!(sh_rule_findings("x.sh", sourced), Vec::<String>::new());
+    let own = "private_run() {\n  exec \"$@\"\n}\nout=$(private_run \"$tmp/p\" sh scripts/mux-agent list)\n";
+    assert_eq!(sh_rule_findings("x.sh", own).len(), 2);
+    let good = "out=$(private_run \"$tmp/p\" sh \"$3/scripts/mux-agent\" list 2>&1)\n\
+        # \"$root/scripts/mux-agent\" list in a comment\n\
+        sc_fake \"$sc_root/scripts/mux-agent\" entry\n\
+        sc_reset; sc_fake \"$tmp/sc path/mux-agent\" on-path; sc_run \"$s\"\n";
+    assert_eq!(sh_launch_findings("x.sh", good), Vec::<String>::new());
+    let mut found = Vec::new();
+    for file in sh_scripts().iter().filter(|f| f.starts_with("tests/")) {
+        found.extend(sh_launch_findings(file, &repo_file(file)));
+        found.extend(sh_rule_findings(file, &repo_file(file)));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Each way sh `text` (file `file`) leaves the one private-env rule: it defines a `private_run` of its own, or calls
+/// private_run without sourcing tests/support/private-env.sh.
+fn sh_rule_findings(file: &str, text: &str) -> Vec<String> {
+    let code: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let mut found = Vec::new();
+    // The one file that defines the rule and its runner.
+    if file == "tests/support/private-env.sh" {
+        return found;
+    }
+    if code
+        .iter()
+        .any(|l| l.trim_start().starts_with("private_run()"))
+    {
+        found.push(format!("{file}: defines a private_run of its own"));
+    }
+    let calls = code.iter().any(|l| l.contains("private_run "));
+    let sources = code
+        .iter()
+        .any(|l| l.trim_start().starts_with(". ") && l.contains("tests/support/private-env.sh"));
+    if calls && !sources {
+        found.push(format!(
+            "{file}: runs private_run without sourcing tests/support/private-env.sh"
+        ));
+    }
+    found
+}
+
+#[test]
+fn the_real_lock_root_pin_sees_a_write_through_the_reader_and_a_split_path() {
+    const READER: &str =
+        "fn real_lock_root() -> PathBuf {\n    home.join(\".local/state/mux-agents/locks\")\n}\n";
+    let user = |body: &str| {
+        format!("{READER}fn a_test_run_locks_nothing_under_the_real_lock_root() {{\n{body}}}\n")
+    };
+    let file = REAL_LOCK_ROOT_READER.0;
+    // The one user, reading only: no finding.
+    let read =
+        user("    let real = real_lock_root();\n    assert!(!lock(&real, &key).exists());\n");
+    assert_eq!(real_lock_root_findings(file, &read), Vec::<String>::new());
+    for bad in [
+        // The reviewer's two-statement deletion: a path derived from the real root, then removed.
+        user("    let real = real_lock_root();\n    let target = lock(&real, &key);\n    std::fs::remove_file(target).unwrap();\n"),
+        // Derived twice over.
+        user("    let real = real_lock_root();\n    let dir = real.clone();\n    let target = dir.join(\"x.lock\");\n    std::fs::write(&target, \"\").unwrap();\n"),
+        // The one user writes or deletes through the real root.
+        user("    let real = real_lock_root();\n    std::fs::remove_file(lock(&real, &key)).unwrap();\n"),
+        user("    let real = real_lock_root();\n    std::fs::create_dir_all(&real).unwrap();\n"),
+        // The reader called from any other test.
+        format!("{READER}fn other() {{\n    let real = real_lock_root();\n    assert!(!real.exists());\n}}\n"),
+        // The real root built from separate joins, anywhere.
+        "fn f() {\n    home.join(\".local\").join(\"state\").join(\"mux-agents\").join(\"locks\")\n}\n".to_string(),
+        "fn f() {\n    let base = home.join(\".local/state\");\n    base.join(\"mux-agents\").join(\"locks\")\n}\n"
+            .to_string(),
+    ] {
+        let found = real_lock_root_findings(file, &bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    // A fixture's own mux-agents state folder, with no locks, is no real root.
+    let fixture =
+        "fn f() {\n    dir.join(\"core-state\").join(\"mux-agents\").join(\"state\")\n}\n";
+    assert_eq!(real_lock_root_findings(file, fixture), Vec::<String>::new());
+}
+
+/// In Rust `src` (file `file`): each call in its `#[cfg(test)]` code that resolves the account's real lock root
+/// (`admission_root(`, or `lock_root(`/`with_lock_under(` given `passwd_home(`), as `file:line: text`, unless `allowed`
+/// names the file and a text on that line. A unit test locks and walks only a fixture's home.
+fn real_root_unit_findings(file: &str, src: &str, allowed: &[(&str, &str, &str)]) -> Vec<String> {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let spans = test_spans(code.as_bytes());
+    let mut found = Vec::new();
+    for (n, line) in kept.lines().enumerate() {
+        let at = kept.lines().take(n).map(|l| l.len() + 1).sum::<usize>();
+        if !spans.iter().any(|&(a, b)| a <= at && at < b) {
+            continue;
+        }
+        let squeezed: String = line.split_whitespace().collect();
+        let walks = squeezed.contains("admission_root(")
+            || ((squeezed.contains("lock_root(") || squeezed.contains("with_lock_under("))
+                && squeezed.contains("passwd_home("));
+        if walks && !allowed.iter().any(|a| a.0 == file && line.contains(a.1)) {
+            found.push(format!("{file}:{}: {}", n + 1, line.trim()));
+        }
+    }
+    found
+}
+
+/// Unit tests that may resolve the real root, each with why: none of them walks or writes it.
+const REAL_ROOT_UNIT_EXCEPTIONS: [(&str, &str, &str); 1] = [(
+    "src/state/lock.rs",
+    "admission_root().unwrap(),",
+    "Windows only: compares the known LocalAppData path with LOCALAPPDATA, no file is opened",
+)];
+
+#[test]
+fn no_unit_test_walks_the_real_lock_root() {
+    let planted = "fn real() {}\n#[cfg(test)]\nmod tests {\n    fn a() {\n        lock_root(&Real, &passwd_home().unwrap());\n    }\n\
+        fn b() {\n        let r = admission_root();\n    }\n    fn c() {\n        with_lock_under(&ctx, &home, \"k\", f);\n    }\n}\n\
+        fn outside() {\n    lock_root(&Real, &passwd_home()?)\n}\n";
+    assert_eq!(real_root_unit_findings("x.rs", planted, &[]).len(), 2);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        found.extend(real_root_unit_findings(
+            &file,
+            &repo_file(&file),
+            &REAL_ROOT_UNIT_EXCEPTIONS,
+        ));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// package.sh's `check_build` on `file`: whether it accepts it (sourced with MUX_PACKAGE_LIB=1; it only reads bytes).
+#[cfg(unix)]
+fn check_build(file: &Path) -> bool {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release/package.sh");
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("MUX_PACKAGE_LIB=1 . \"$1\" && check_build \"$2\"")
+        .arg("sh")
+        .arg(&package)
+        .arg(file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+// package.sh refuses a binary unless it carries the release build marker: built --release, no debug assertions, no
+// test feature. The binary these tests run is a debug test build, so it is refused; planted files decide the rest.
+#[cfg(unix)]
+#[test]
+fn package_refuses_a_binary_not_built_for_release() {
+    assert!(
+        !check_build(Path::new(env!("CARGO_BIN_EXE_mux-agent"))),
+        "a debug test build was accepted"
+    );
+    let dir = std::env::temp_dir().join(mux_agent::util::fixture_name("mxr-"));
+    std::fs::create_dir(&dir).unwrap();
+    let plant = |name: &str, body: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let release = plant(
+        "release",
+        b"\x7fELF..MUXAGENT-BUILD:debug=0;live=0;test-panic=0;..",
+    );
+    let debug = plant(
+        "debug",
+        b"\x7fELF..MUXAGENT-BUILD:debug=1;live=0;test-panic=0;..",
+    );
+    let live = plant(
+        "live",
+        b"\x7fELF..MUXAGENT-BUILD:debug=0;live=1;test-panic=0;..",
+    );
+    let none = plant("none", b"\x7fELF..no marker..");
+    let got = [release, debug, live, none].map(|p| check_build(&p));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got, [true, false, false, false]);
+}
+
+/// In release workflow `text`: each place a shipped binary must be checked for the release build marker that is not.
+/// The build job checks its package right after packaging it, and publish checks every binary before assembling them.
+fn release_check_findings(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let chmod = text.find("chmod 0755 scripts/bin").unwrap_or(text.len());
+    match text.find("package.sh --target") {
+        Some(at) if text[at..chmod.max(at)].contains("check_build") => {}
+        Some(_) => found.push(
+            "the build job does not check its package for the release build marker".to_string(),
+        ),
+        None => found.push("no build job packages a target".to_string()),
+    }
+    match text[chmod.min(text.len())..].find("--assemble scripts/bin") {
+        Some(end) if text[chmod..chmod + end].contains("check_build") => {}
+        Some(_) => found.push(
+            "publish assembles the binaries before checking each for the release build marker"
+                .to_string(),
+        ),
+        None => found.push("publish does not assemble scripts/bin after its chmod".to_string()),
+    }
+    found
+}
+
+#[test]
+fn every_shipped_binary_is_checked_for_the_release_build_marker() {
+    let build = "      - name: Package\n        run: sh scripts/release/package.sh --target \"$TARGET\" --out package\n\
+        \x20     - name: Release build marker\n        run: MUX_PACKAGE_LIB=1 . scripts/release/package.sh && check_build package/$OS-$ARCH/mux-agent*\n";
+    let publish = "          chmod 0755 scripts/bin/*/mux-agent*\n          for f in scripts/bin/*/mux-agent*; do (MUX_PACKAGE_LIB=1 . scripts/release/package.sh && check_build \"$f\") || exit 1; done\n          sh scripts/release/package.sh --assemble scripts/bin\n";
+    assert_eq!(
+        release_check_findings(&format!("{build}{publish}")),
+        Vec::<String>::new()
+    );
+    // Planted: no check after packaging, and none before assembling.
+    let unchecked_build = "      - name: Package\n        run: sh scripts/release/package.sh --target \"$TARGET\" --out package\n";
+    let unchecked_publish = "          chmod 0755 scripts/bin/*/mux-agent*\n          sh scripts/release/package.sh --assemble scripts/bin\n";
+    assert_eq!(
+        release_check_findings(&format!("{unchecked_build}{publish}")).len(),
+        1
+    );
+    assert_eq!(
+        release_check_findings(&format!("{build}{unchecked_publish}")).len(),
+        1
+    );
+    assert_eq!(
+        release_check_findings(&repo_file(".github/workflows/release.yml")),
+        Vec::<String>::new()
+    );
+}
+
+/// Each line of workflow `text` (file `file`) that runs the cmd shim or a hook command (`mux-agent.cmd`, `"$hook"`)
+/// without `private_run`, the one private-env rule's runner (tests/support/private-env.sh).
+fn workflow_launch_findings(file: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with('#'))
+        .filter(|(_, line)| line.contains("mux-agent.cmd") || line.contains("\"$hook\""))
+        .filter(|(_, line)| line.contains("cmd //d //c") || line.contains("cmd.exe"))
+        .filter(|(_, line)| !line.contains("private_run "))
+        .map(|(n, line)| format!("{file}:{}: {}", n + 1, line.trim()))
+        .collect()
+}
+
+#[test]
+fn every_workflow_smoke_launch_takes_the_private_env() {
+    // Planted: the two Windows smoke launches as they were, with only TMUX, RMUX and TMUX_PANE unset.
+    let planted = "          unset TMUX RMUX TMUX_PANE MUX_AGENTS_BIN\n\
+        \x20         out=$(cmd //d //c 'scripts\\mux-agent.cmd' list 2>&1) || rc=$?\n\
+        \x20           out=$(cmd //d //c \"$hook\" < /dev/null 2>&1) || rc=$?\n";
+    assert_eq!(workflow_launch_findings("ci.yml", planted).len(), 2);
+    let routed = "          . tests/support/private-env.sh\n\
+        \x20         out=$(private_run \"$RUNNER_TEMP/p\" sh -c 'cd \"$1\" && exec cmd //d //c \"$2\"' sh \"$PWD\" 'scripts\\mux-agent.cmd list' 2>&1) || rc=$?\n\
+        \x20     # comment naming mux-agent.cmd\n";
+    assert_eq!(
+        workflow_launch_findings("ci.yml", routed),
+        Vec::<String>::new()
+    );
+    let mut found = Vec::new();
+    for (file, text) in workflows() {
+        found.extend(workflow_launch_findings(&file, &text));
+    }
+    assert_eq!(found, Vec::<String>::new());
 }

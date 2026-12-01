@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 #[allow(clippy::duplicate_mod)]
 #[path = "../support/bounded.rs"]
 mod bounded;
+// The lock root a test's children get, so this module's context takes the same one.
+#[allow(clippy::duplicate_mod)]
+#[path = "../support/private_env.rs"]
+mod private_env;
 
 /// PM call 16: a state root the production privacy check accepts: its parent exists; the root is mode 0700 on Unix.
 pub fn private_root(state: &Path) {
@@ -63,11 +67,18 @@ impl Deadline {
 }
 
 pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .unwrap();
+    // The fixture folder is the state root's parent: the context takes exactly the private env `private_env` gives
+    // that folder's children (the one rule of tests/support/private-env.sh, its private HOME and XDG_RUNTIME_DIR, and
+    // its lock root), so a sweep here and a child's report share one lock root and nothing of the runner's own.
+    let folder = state
+        .parent()
+        .expect("a state root inside its fixture folder");
+    std::fs::create_dir_all(folder).unwrap();
+    let env = private_env::private_vars(folder);
+    let hc = private_env::PrivateHc(env.clone());
+    let home = folder.join("home");
     mux_agent::ctx::Ctx {
-        env: mux_agent::ctx::Env::from_os(std::env::vars_os()),
+        env: mux_agent::ctx::Env::from_os(env),
         pid: std::process::id(),
         cwd: std::env::current_dir().unwrap(),
         home,
@@ -76,7 +87,7 @@ pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
         os: mux_agent::proc::host(),
         mux: std::cell::RefCell::new(None),
         member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
-        hc: Box::new(mux_agent::hc::NativeHc),
+        hc: Box::new(hc),
         clock: Box::new(mux_agent::ctx::SystemClock),
         admitted: false,
         tty: false,

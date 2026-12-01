@@ -149,8 +149,12 @@ fn goals_lock<T>(ctx: &Ctx, dir: &Path, core_id: &str, f: impl FnOnce() -> Res<T
     }
     #[cfg(windows)]
     {
+        // The same rule as every lock, in every build: a test build's file lock is under its accepted test root
+        // (refused 1 `state` without one), the release build's beside the record.
+        let at = crate::state::lock::lock_allowed(ctx, dir)?;
         let held =
-            || crate::state::lock::admission_in(ctx, dir, &key, crate::state::lock::LOCK_WAIT, f);
+            || crate::state::lock::admission_in(ctx, &at, &key, crate::state::lock::LOCK_WAIT, f);
+        // The crate's own tests also record the hold, as `super::lock` does on Unix.
         #[cfg(test)]
         return crate::testing::locked(&key, held);
         #[cfg(not(test))]
