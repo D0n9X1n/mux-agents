@@ -5018,6 +5018,37 @@ fn leftover_drift(
     drift
 }
 
+/// The body of the first `fn <name>` in `file`'s masked code, or a panic naming what is missing.
+fn fn_body(file: &str, name: &str) -> String {
+    let src = repo_file(file);
+    let code = mask(&src);
+    let kept = blanked(&src, false);
+    let (_, open, close) = fn_bodies(&code)
+        .into_iter()
+        .find(|f| f.0 == name)
+        .unwrap_or_else(|| panic!("{file}: no fn {name}"));
+    kept[open..close].to_string()
+}
+
+// A fixture ends its multiplexer and every pane process before it stops its core: a pane still running after the stop
+// (a side bar tick, a launcher, a client's report) runs hc, every hc verb may start a core, and that core is started
+// through launchd, outside the server's process tree, so nothing after the stop would end it.
+#[test]
+fn a_fixture_ends_its_multiplexer_before_it_stops_its_core() {
+    for (file, name, stop) in [
+        ("tests/support/mod.rs", "end", "core.stop()"),
+        ("tests/live_windows.rs", "drop", "self.core.stop()"),
+    ] {
+        let body = fn_body(file, name);
+        let ended = body.find("kill-server");
+        let stopped = body.find(stop);
+        assert!(
+            matches!((ended, stopped), (Some(e), Some(s)) if e < s),
+            "{file}: fn {name}: the core is stopped before the multiplexer is ended ({ended:?}, {stopped:?})"
+        );
+    }
+}
+
 // One maker: every fixture folder in src/ and tests/ is named by `mux_agent::util::fixture_name`, which tags it with the
 // gate's id under a gate, so a gate's leftover check sees only its own folders. A `format!` that names an `mx<x>-`
 // folder itself is refused.
