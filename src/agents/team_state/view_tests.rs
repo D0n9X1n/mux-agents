@@ -415,3 +415,75 @@ fn a_pre_lifecycle_view_needs_an_address_on_both_sides() {
     );
     assert_eq!(record(&w), before, "the record is not rewritten");
 }
+
+// A presented record carries its subject generation's core, from the record alone: the active generation's `hcCore`
+// (set by `promote`), and a held pending generation's own while it is held. A generation an earlier build launched
+// carries none.
+#[test]
+fn a_presented_record_carries_its_subjects_core() {
+    let (w, s) = world();
+    at_gen(&w, &s, 0);
+    assert!(
+        present(&w).get(SUBJECT_CORE).is_none(),
+        "an earlier build's"
+    );
+    let a = json!({"session": null, "socket": crate::hc_core::tests::OTHER});
+    open(&w.ctx, &s, |tx| tx.patch(ID, &[("hcCore", a.clone())], &[])).unwrap();
+    assert_eq!(present(&w)[SUBJECT_CORE], a, "the active generation's");
+    let b = json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE});
+    open(&w.ctx, &s, |tx| {
+        tx.patch(
+            ID,
+            &[(
+                "pending",
+                json!({"gen": 1, "hcName": "m00000001", "hcCore": b}),
+            )],
+            &[],
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        present(&w)[SUBJECT_CORE],
+        b,
+        "a held pending generation's own"
+    );
+}
+
+// A descriptor given another core than its subject's view is given attaches another core's terminal at the same
+// address: its pane is not presented, so the board, the bar and `peek` never take it for the member's view. One given
+// the subject's view core (or, for a subject whose view gets none, one given none) is.
+#[test]
+fn a_descriptor_of_another_core_is_not_presented() {
+    let (w, s) = world();
+    let mut v = at_gen(&w, &s, 0);
+    let b = json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE});
+    open(&w.ctx, &s, |tx| tx.patch(ID, &[("hcCore", b.clone())], &[])).unwrap();
+    let at = w.folder(ID).join("view.json");
+    v["hcCore"] = json!({"session": null, "socket": crate::hc_core::tests::OTHER});
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert!(present(&w).get("pane").is_none(), "another core's pane");
+    v["hcCore"] = b;
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert_eq!(present(&w)["pane"], "%9", "its own core's pane");
+    open(&w.ctx, &s, |tx| {
+        tx.patch(
+            ID,
+            &[("hcCore", json!({"session": "b", "socket": null}))],
+            &[],
+        )
+    })
+    .unwrap();
+    assert!(
+        present(&w).get("pane").is_none(),
+        "a subject whose view gets no core: a descriptor given one is not its view"
+    );
+    v["hcCore"] = json!({"session": null, "socket": 42});
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert!(
+        present(&w).get("pane").is_none(),
+        "a damaged core is not an absent one"
+    );
+    v.as_object_mut().unwrap().remove("hcCore");
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert_eq!(present(&w)["pane"], "%9", "uncored pair, as before");
+}

@@ -23,6 +23,7 @@ mux-agents is one Rust crate, `mux-agent` (`Cargo.toml`), edition 2024. It build
 | `sandbox` | The `sandbox` check: refuses a caller running inside a sandbox | `assert_unsandboxed`, `decide` |
 | `mux` | The multiplexer seam: `<mux> -S <socket> -N <argv>` with the socket and binary resolved; the tmux and rmux version gate | `Mux`, `RealMux`, `endpoint`, `gate`, `native` |
 | `hc` | The herdr-core transport; every call goes through the bounded process capture and hc's version is checked | `Hc`, `connect`, `Core` (`run`, `get`, `ls`, `kill`, `read`, `send`, `label`), `Lazy` |
+| `hc_core` | Which hc core a launch names (`HC_SESSION`, `HC_SOCKET`), recorded with each generation, and the core a member's view pane is given | `CoreKey`, `caller`, `of_subject`, `for_view` |
 | `spawn` | The only place a child process starts: captured calls with a timeout, and the attached client | `captured`, `attached`, `attached_env`, `Out` |
 | `proc` | The process table seam; `proc/linux.rs`, `proc/macos.rs` and `proc/windows.rs` each supply an `Os`, `proc/seam.rs` holds open and kill, `proc/unix.rs` what Linux and macOS share | `Os`, `host`, `seam::open_with`, `seam::kill_with` |
 | `parse` | Pure parsers of what the kernels and command lines hand back, tested on every host | `linux_stat`, `linux_cmdline`, `procargs2`, `vnode_cwd` |

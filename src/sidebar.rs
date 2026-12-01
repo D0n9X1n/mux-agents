@@ -5260,7 +5260,9 @@ fn new_watch(ctx: &Ctx, pid: u32) -> Option<i64> {
 /// bar is proven, in `window`, as the last step; a pane that fails it is not killed, its record is cleared and the
 /// open refuses.
 fn open(ctx: &Ctx, target: &str) -> Res<(String, String)> {
-    let env = pane_env(utf8(&ctx.state_root)?, crate::state::root::HOST);
+    // No hc core: the bar's `watch` asks the core the session's environment names, as before. Steering it to a
+    // recorded core would let its replay tick read another core's answer for a team that moved.
+    let env = pane_env(utf8(&ctx.state_root)?, None, crate::state::root::HOST);
     let (columns, sizing) = window_width(ctx, target);
     let width = bar_width(columns.unwrap_or(0), sizing).to_string();
     let mut split: Vec<&str> = vec![
@@ -13655,6 +13657,7 @@ mod tests {
     fn env_text(w: &World) -> String {
         let env = crate::agents::spawn::pane_env(
             w.ctx.state_root.to_str().unwrap(),
+            None,
             crate::state::root::HOST,
         );
         env.iter().map(|e| format!(" {e}")).collect()
@@ -15554,6 +15557,7 @@ mod tests {
         .to_vec();
         expected.extend(crate::agents::spawn::pane_env(
             w.ctx.state_root.to_str().unwrap(),
+            None,
             crate::state::root::HOST,
         ));
         expected.extend(

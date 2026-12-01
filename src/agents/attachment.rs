@@ -10,6 +10,9 @@ use crate::{
     mux::native,
 };
 use serde_json::Value;
+/// `on` is the hc core the view's `hc attach` must reach (its subject generation's: `hc_core::for_view`); none keeps the session's
+/// environment, as for a member an earlier build recorded.
+#[allow(clippy::too_many_arguments)]
 pub fn attach(
     ctx: &Ctx,
     core: &Core<'_>,
@@ -17,6 +20,7 @@ pub fn attach(
     record: &Value,
     address: &str,
     split: Option<&str>,
+    on: Option<&crate::hc_core::CoreKey>,
     pane: &mut Option<Created>,
 ) -> Res<()> {
     let field = |key| {
@@ -49,9 +53,9 @@ pub fn attach(
         (plan.target == caller.pane || super::split::still(ctx, &plan.target, views))
             .then_some(plan)
     });
-    // A Unix pane gets the server's environment, not the caller's: the state root reaches the view as it does the
-    // bar. Windows panes inherit it and get none.
-    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, crate::state::root::HOST);
+    // A pane gets the server's environment, not the caller's: the state root and the member's hc core reach the view
+    // (`spawn::pane_env`).
+    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, on, crate::state::root::HOST);
     let program = utf8(core.binary())?;
     let session = format!("{}:", caller.session);
     let create = |plan: Option<&super::split::Plan>| -> Res<Created> {
@@ -212,7 +216,7 @@ mod tests {
             .mux_rule("-t %9 #{pane_id}|#{@agent-id}", 0, "|\n", "");
         let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
         let mut view = None;
-        crate::agents::view::attach_core(&w.ctx, &core, &caller, &r, "t1", None, &mut view)
+        crate::agents::view::attach_core(&w.ctx, &core, &caller, &r, "t1", None, None, &mut view)
             .unwrap();
         let view = view.unwrap();
         let calls = w.fakes.mux_calls();
@@ -279,7 +283,7 @@ mod tests {
             "",
         );
         let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"leader","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"leader"});
-        attach(&w.ctx, &core, &caller, &r, "t1", None, &mut None).unwrap();
+        attach(&w.ctx, &core, &caller, &r, "t1", None, None, &mut None).unwrap();
         assert!(
             !w.fakes
                 .mux_calls()
@@ -288,7 +292,7 @@ mod tests {
                 .any(|t| t.contains("@agent-parent"))
         );
         assert_eq!(
-            attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), &mut None)
+            attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut None)
                 .unwrap_err()
                 .message,
             "unexpected error (invalid attachment identity)"
@@ -348,7 +352,7 @@ mod tests {
             });
             let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
             let mut view = None;
-            attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), &mut view).unwrap();
+            attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut view).unwrap();
             let calls = w.fakes.mux_calls();
             let split = calls
                 .iter()
@@ -407,12 +411,70 @@ mod tests {
             .mux_rule("#{pane_id}|#{@agent-id}", 1, "", "no server\n");
         let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
         let mut view = None;
-        assert!(attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), &mut view).is_err());
+        assert!(attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut view).is_err());
         assert_eq!(view.map(|v| v.pane).as_deref(), Some("%12"));
     }
 
+    /// A view given a core (its subject names an absolute socket) carries it on the split itself, beside the state root,
+    /// before the pane's command: whatever the session's environment names, the pane's `hc attach` reaches that core.
+    #[test]
+    fn a_split_view_carries_its_members_core() {
+        let w = World::human("");
+        let caller = w.caller();
+        core_fixture::online(&w);
+        let first = core_fixture::member(&w, "bbbbbbbbbbbb", serde_json::json!({"pane":"%9"}));
+        let mut row = crate::agents::fixture::row_of("%9|@1|300||", &[]);
+        row.command = first["startCommand"].as_str().unwrap().into();
+        w.pane_rows(&[row]);
+        let core = hc::connect(&w.ctx).unwrap();
+        w.fakes.mux_first(
+            crate::agents::split::GEOMETRY,
+            0,
+            "%1|119|60|240|||\n%9|120|60|240|||\n",
+            "",
+        );
+        let probe = "#{pane_id}|#{&&:#{==:#{pane_dead},0},#{==:#{pane_start_command},hc attach tbbbbbbbbbbbb}}";
+        w.fakes.mux_rule(probe, 0, "%9|1\n", "");
+        w.fakes
+            .mux_rule("split-window", 0, "%12|@1|hc attach t1\n", "");
+        w.launches_hold();
+        w.fakes.mux_rule("#{pane_id}|#{@agent-id}", 0, "|\n", "");
+        let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
+        let on = crate::hc_core::CoreKey {
+            session: Some("b".into()),
+            socket: Some(crate::hc_core::tests::ABSOLUTE.into()),
+        };
+        attach(
+            &w.ctx,
+            &core,
+            &caller,
+            &r,
+            "t1",
+            Some("h"),
+            Some(&on),
+            &mut None,
+        )
+        .unwrap();
+        let calls = w.fakes.mux_calls();
+        let split = calls
+            .iter()
+            .find(|c| c[1] == "split-window")
+            .expect("a split");
+        let at = split.iter().position(|t| t == "-c").unwrap();
+        assert_eq!(
+            &split[at - 4..at],
+            [
+                "-e".to_string(),
+                "HC_SESSION=b".into(),
+                "-e".into(),
+                format!("HC_SOCKET={}", crate::hc_core::tests::ABSOLUTE)
+            ],
+            "{split:?}"
+        );
+    }
+
     /// A Unix pane gets the server's environment, not the caller's, so the view is given the state root as the bar is
-    /// (`-e MUX_AGENTS_STATE=<root>`); a Windows pane inherits it and gets no `-e`.
+    /// (`-e MUX_AGENTS_STATE=<root>`); a Windows pane inherits it. A member whose core names no socket gives no core.
     #[test]
     fn the_view_carries_the_state_root_into_a_unix_pane() {
         let w = World::human("");
@@ -425,7 +487,7 @@ mod tests {
         w.fakes
             .mux_rule("-t %9 #{pane_id}|#{@agent-id}", 0, "|\n", "");
         let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
-        attach(&w.ctx, &core, &caller, &r, "t1", None, &mut None).unwrap();
+        attach(&w.ctx, &core, &caller, &r, "t1", None, None, &mut None).unwrap();
         let calls = w.fakes.mux_calls();
         let create = calls
             .iter()

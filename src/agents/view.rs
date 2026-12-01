@@ -380,6 +380,13 @@ pub(crate) fn view_locked(
     let rows = registry::rows(ctx, caller)?;
     let key = super::core_identity::Key::of(caller);
     // Pre-lifecycle keeps main's rule: its descriptor or nothing.
+    // For a subject whose view gets a core, a pane attaching its address that is not its view (another core's terminal
+    // at the same address, which `search` does not adopt) is still a pane a person sees: a view made beside it reports
+    // it as a duplicate, counted as `search` counts candidates.
+    let attaching = match crate::hc_core::for_view(&record) {
+        Some(_) => id.candidates(&rows),
+        None => 0,
+    };
     let found = if super::gens::lifecycle(&record) {
         id.search(&record, &rows, &key)
     } else {
@@ -404,7 +411,12 @@ pub(crate) fn view_locked(
             }
             Ok(Some(l))
         }
-        (None, Some(core)) => create(ctx, core, caller, id, record, split().as_deref()).map(Some),
+        (None, Some(core)) => {
+            create(ctx, core, caller, id, record, split().as_deref()).map(|mut l| {
+                l.duplicates = attaching;
+                Some(l)
+            })
+        }
         (None, None) => Ok(None),
     }
 }
@@ -450,7 +462,8 @@ fn adopt(
         ctx,
         &super::team_state::Scope::of(caller),
         &id.id,
-        &descriptor(caller, id, n, &name, &at),
+        // Only a record that names no core adopts by command (`Identity::search`), so the pane's core is unknown.
+        &descriptor(caller, id, n, &name, &at, None),
     )
 }
 
@@ -490,16 +503,23 @@ pub(crate) struct ViewAt<'a> {
 }
 
 /// A3c ambiguity 3's descriptor plus the recorded attach program (v6f call 13), shared by `create` and `adopt`.
+/// `core` is the hc core the view's pane was given (`spawn::pane_env`), none when it was given none: a descriptor whose
+/// core is not its member's is no view of it (`Identity::view`).
 pub(crate) fn descriptor(
     caller: &Caller,
     id: &super::core_identity::Identity,
     n: u64,
     hc_name: &str,
     at: &ViewAt<'_>,
+    core: Option<&crate::hc_core::CoreKey>,
 ) -> Value {
-    json!({"serverKey": caller.server_key, "session": caller.session, "pane": at.pane,
+    let mut v = json!({"serverKey": caller.server_key, "session": caller.session, "pane": at.pane,
         "window": at.window, "startCommand": at.command, "attachProgram": at.program, "gen": n,
-        "hcAddress": id.address, "hcName": hc_name})
+        "hcAddress": id.address, "hcName": hc_name});
+    if let Some(core) = core {
+        v["hcCore"] = core.to_json();
+    }
+    v
 }
 
 /// The one place a view pane is made (v6f call 5), by a holder of the member lock: the subject's name is read first
@@ -523,9 +543,20 @@ fn create(
         id.hc_name.clone()
     };
     let program = core.binary().display().to_string();
+    // The member's own core: its view attaches there, whatever this caller's environment names.
+    let on = crate::hc_core::for_view(&record);
     let mut created = None;
     let made = super::core_launch::attempt(|| {
-        attach_core(ctx, core, caller, &record, &id.address, split, &mut created)?;
+        attach_core(
+            ctx,
+            core,
+            caller,
+            &record,
+            &id.address,
+            split,
+            on.as_ref(),
+            &mut created,
+        )?;
         let v = created
             .clone()
             .ok_or_else(|| crate::error::Refusal::internal("unproven new view"))?;
@@ -540,7 +571,7 @@ fn create(
             ctx,
             &super::team_state::Scope::of(caller),
             &id.id,
-            &descriptor(caller, id, n, &name, &at),
+            &descriptor(caller, id, n, &name, &at, on.as_ref()),
         )?;
         Ok(v)
     });

@@ -267,6 +267,11 @@ impl Tx<'_> {
             ] {
                 f.insert(k.into(), v);
             }
+            // The generation's core (`hc_core`); an earlier build's launch.json names none, so the record keeps none.
+            match launch.get("hcCore") {
+                Some(core) => f.insert("hcCore".into(), core.clone()),
+                None => f.remove("hcCore"),
+            };
             if let Some(c) = completing {
                 f.insert("completing".into(), c);
             }
@@ -344,10 +349,14 @@ pub const VIEW_FIELDS: [&str; 3] = ["pane", "window", "startCommand"];
 
 /// views-6f ambiguity 2, v6f call 13: view.json's presentation key and recorded attach program, carried on the
 /// presented record under names record.json never uses (record.json's own `session` is the team's).
-pub const VIEW_KEY: [(&str, &str); 3] = [
+/// The presented record's subject generation's hc core (`presented`), under a name record.json never uses.
+pub const SUBJECT_CORE: &str = "subjectHcCore";
+
+pub const VIEW_KEY: [(&str, &str); 4] = [
     ("serverKey", "viewServerKey"),
     ("session", "viewSession"),
     ("attachProgram", "viewAttachProgram"),
+    ("hcCore", "viewHcCore"),
 ];
 
 /// S4: the member lock, then `view_held`; replaces the view, never another field. A view names its generation (V1,
@@ -433,9 +442,15 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
         for (_, k) in VIEW_KEY {
             r.remove(k);
         }
+        r.remove(SUBJECT_CORE);
     }
     if s.subject.is_none() {
         return Ok(record);
+    }
+    // The core the subject generation runs on, which its view must reach (`hc_core::of_subject`); none for one an
+    // earlier build launched. From the record itself: no file is read for it.
+    if let Some(core) = crate::hc_core::of_subject(g.record(), s.held) {
+        record[SUBJECT_CORE] = core.to_json();
     }
     let Some(v) = super::gens::walk(g.folder(), &["view.json"]).known()? else {
         return Ok(record);
@@ -444,7 +459,11 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
     if !v.is_object() {
         return Err(crate::state::evidence::unreadable());
     }
-    if subject_gen(g, s)?.is_some_and(|sub| sub.owns(&v)) {
+    // A descriptor given another core than its subject's view is given attaches another core's terminal at the same
+    // address: its pane is not presented, so no reader takes it for this member's view.
+    if subject_gen(g, s)?.is_some_and(|sub| sub.owns(&v))
+        && crate::hc_core::descriptor_is(&v, "hcCore", crate::hc_core::for_view(&record).as_ref())
+    {
         for k in VIEW_FIELDS {
             if let Some(x) = v.get(k) {
                 record[k] = x.clone();

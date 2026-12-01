@@ -34,6 +34,14 @@ impl Key {
     }
 }
 
+/// Whether a presented record's view was given another hc core than its subject generation's view is given
+/// (`viewHcCore` against `hc_core::for_view`): an hc address names a terminal only on its own core, so such a pane
+/// attaches another core's terminal. Neither given (an earlier build's generation, or a core not named by its
+/// socket) is not a mismatch.
+fn other_core(r: &Value) -> bool {
+    !crate::hc_core::descriptor_is(r, "viewHcCore", crate::hc_core::for_view(r).as_ref())
+}
+
 /// v6f calls 6, 14, 18: the program of a pane's start command when it is exactly `<program> attach <address>`
 /// (`attachment.rs`), else None. A whitelist recognizer, not a shell parser: tokens are separated by single ASCII
 /// spaces; an unquoted program is drawn from `[A-Za-z0-9_./:+-]` (and `\` on Windows) and does not start with `-`; a
@@ -316,6 +324,7 @@ impl Identity {
             if text("viewServerKey") != Some(key.server.as_str())
                 || text("viewSession") != Some(key.session.as_str())
                 || text("viewAttachProgram") != Some(program.as_str())
+                || other_core(r)
             {
                 return None;
             }
@@ -327,6 +336,16 @@ impl Identity {
     /// address (an hc install name at any path, v6f call 13; never what `PATH` resolves today) are the candidates
     /// (generation n's attaches n's, so never). A valid descriptor keeps its pane; else the lowest numeric id is
     /// adopted. Every other candidate is a duplicate, counted and left alone.
+    /// How many live panes attach this identity's address: `search`'s candidates.
+    pub fn candidates(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .filter(|row| {
+                attach_program(&row.command, &self.address, HOST).is_some()
+                    && Self::live(rows, &row.pane).is_some()
+            })
+            .count()
+    }
+
     pub fn search(&self, r: &Value, rows: &[Row], key: &Key) -> Option<Located> {
         let mut candidates: Vec<&Row> = rows
             .iter()
@@ -346,6 +365,11 @@ impl Identity {
                 adopted: false,
                 duplicates,
             });
+        }
+        // A pane is adopted by its command alone only for a record that names no core: with a core, another core's
+        // terminal at the same address runs the same command, so only a valid descriptor's pane is the view.
+        if crate::hc_core::for_view(r).is_some() {
+            return None;
         }
         let first = candidates.first()?;
         Some(Located {
@@ -768,6 +792,63 @@ pub(crate) mod tests {
                 .is_some(),
             "pre-lifecycle: today's rule"
         );
+    }
+
+    // An hc address names a terminal only on its own core. A view is given its subject generation's core when that core
+    // names its socket (`hc_core::for_view`): a descriptor given another core is then no view of it, and no pane is
+    // adopted by its `hc attach <address>` alone (another core's terminal at the same address runs the same command).
+    // A subject whose core names no socket, or none at all (an earlier build's), keeps today's rules.
+    #[test]
+    fn a_view_on_another_core_than_its_subjects_is_never_its_view() {
+        let id = identity();
+        let b = json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE});
+        let mut r = life_record();
+        r["subjectHcCore"] = b.clone();
+        r["viewHcCore"] = b.clone();
+        assert_eq!(
+            id.view(&r, &[row9()], &key()).map(|p| p.pane),
+            Some("%9".to_string())
+        );
+        r["viewHcCore"] = json!({"session": null, "socket": crate::hc_core::tests::OTHER});
+        assert!(
+            id.view(&r, &[row9()], &key()).is_none(),
+            "another core's descriptor"
+        );
+        r.as_object_mut().unwrap().remove("viewHcCore");
+        assert!(
+            id.view(&r, &[row9()], &key()).is_none(),
+            "a view given no core, of a subject whose view gets one"
+        );
+        // A subject named by its session alone gives its view no core: an uncored descriptor is its view, a damaged one
+        // is not.
+        let mut by_session = life_record();
+        by_session["subjectHcCore"] = json!({"session": "b", "socket": null});
+        assert!(id.view(&by_session, &[row9()], &key()).is_some());
+        by_session["viewHcCore"] = json!({"session": null, "socket": 42});
+        assert!(
+            id.view(&by_session, &[row9()], &key()).is_none(),
+            "a damaged descriptor core"
+        );
+        // No valid descriptor: a subject whose view gets a core adopts nothing by command; any other one still does.
+        let mut bare = life_record();
+        bare["viewServerKey"] = json!("gone");
+        bare["subjectHcCore"] = b;
+        assert!(
+            id.search(&bare, &[row9()], &key()).is_none(),
+            "no adoption by command"
+        );
+        bare["subjectHcCore"] = json!({"session": "b", "socket": null});
+        assert!(
+            id.search(&bare, &[row9()], &key())
+                .is_some_and(|l| l.adopted)
+        );
+        bare.as_object_mut().unwrap().remove("subjectHcCore");
+        assert!(
+            id.search(&bare, &[row9()], &key())
+                .is_some_and(|l| l.adopted),
+            "an earlier build's generation adopts as before"
+        );
+        assert!(id.view(&life_record(), &[row9()], &key()).is_some());
     }
 
     #[test]

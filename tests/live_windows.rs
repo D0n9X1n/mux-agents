@@ -4253,3 +4253,87 @@ fn stopping_the_leader_then_up_makes_a_new_team_on_windows() {
     );
     wait_ready(&live, &s(&next["leader"]["id"]));
 }
+
+// A member's view reaches the core the member runs on: the session's environment names the test's own core A, the
+// caller names a second private core B by its pipe, and A runs a decoy at the address the member gets on B. The view,
+// given B's pipe, shows the member's marker and never the decoy.
+#[test]
+fn a_view_reaches_the_core_its_member_runs_on() {
+    let Some(live) = Live::start() else {
+        return;
+    };
+    live.run(&["sidebar", "-Close"]);
+    let other = live.dir.join("core-b");
+    std::fs::create_dir(&other).unwrap();
+    let path = live
+        .core
+        .env
+        .iter()
+        .find(|(k, _)| *k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let mut b =
+        private_core::PrivateCore::new(private_core::PrivateCore::installed(), &other, &path);
+    b.start();
+    let pipe = b
+        .env
+        .iter()
+        .find(|(k, _)| *k == "HC_SOCKET")
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .unwrap();
+    let decoy = private_core::run(
+        live.core.command(&[
+            "run",
+            "--bg",
+            "--json",
+            "--",
+            "cmd.exe",
+            "/c",
+            "echo DECOY-ON-A & ping -n 600 127.0.0.1 >nul",
+        ]),
+        &live.dir,
+    )
+    .unwrap();
+    live.line(&live.root, &format!("set HC_SOCKET={pipe}"));
+    let w = live.spawn("w1");
+    assert_eq!(
+        s(&w["hcAddress"]),
+        s(&decoy["address"]),
+        "one address on both cores"
+    );
+    // A terminal B runs has B's folder as its MUX_IT_DIR, so the client's record and commands are there.
+    let sid = s(&w["sessionId"]);
+    let pid = live.wait("B's member client", || {
+        let log = std::fs::read_to_string(other.join("clients.log")).ok()?;
+        log.lines().find_map(|p| {
+            let r: Value = serde_json::from_str(
+                &std::fs::read_to_string(other.join(format!("client.{}.json", p.trim()))).ok()?,
+            )
+            .ok()?;
+            (r["sessionId"] == sid.as_str()).then(|| p.trim().to_string())
+        })
+    });
+    let held = other.join(format!("cmd.{pid}.part"));
+    std::fs::write(&held, "@say\tMEMBER-ON-B\n").unwrap();
+    std::fs::rename(&held, other.join(format!("cmd.{pid}"))).unwrap();
+    let pane = s(&w["pane"]);
+    live.wait("the view shows B's member", || {
+        let shown = live.screen(&pane);
+        assert!(
+            !shown.contains("DECOY-ON-A"),
+            "the view shows A's decoy:\n{shown}"
+        );
+        shown.contains("MEMBER-ON-B").then_some(())
+    });
+    let again = live.run(&["focus", "w1"]);
+    assert_eq!(
+        s(&again["pane"]),
+        pane,
+        "a second focus keeps the view: {again}"
+    );
+    live.run(&["stop", "w1"]);
+    live.line(&live.root, "set HC_SOCKET=");
+    // B lives in a folder inside the test's own: it stops and sweeps before that folder is removed.
+    drop(b);
+    drop(live);
+}

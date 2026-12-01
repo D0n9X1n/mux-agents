@@ -605,3 +605,67 @@ fn a_launch_beside_a_torn_view_file_creates_nothing() {
     assert_eq!(new_windows(&w), 0, "nothing created");
     assert_eq!(std::fs::read(f.join("view.json")).unwrap(), b"{");
 }
+
+// A member whose view gets a core (its subject names an absolute socket) adopts no pane by command alone: another
+// core's terminal at the same address runs the same command. `focus` opens its own view and reports the pane it left
+// alone as a duplicate in that first reply.
+#[test]
+fn a_pane_attaching_another_cores_terminal_is_left_and_counted() {
+    let w = World::human("");
+    let f = promoted(&w);
+    let mut r = lf::record(&f);
+    r["hcCore"] = json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE});
+    write(&f.join("record.json"), r);
+    // `list-panes` shows A's `hc attach t1` pane, then also the view this focus opens.
+    let made = std::rc::Rc::new(std::cell::Cell::new(false));
+    let m = made.clone();
+    let command = hc_attach(&w, "t1");
+    let c = command.clone();
+    w.fakes.mux_script("new-window", move |_| {
+        m.set(true);
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: format!("%19|@5|{c}\n"),
+            stderr: String::new(),
+        })
+    });
+    w.fakes.mux_script("list-panes", move |argv| {
+        let pane = |p: &str| super::fixture::Listed {
+            pane: p.into(),
+            window: "@5".into(),
+            pid: "300".into(),
+            dead: false,
+            command: command.clone(),
+            tag: String::new(),
+            name: String::new(),
+        };
+        let mut rows = vec![pane("%12")];
+        if made.get() {
+            rows.push(pane("%19"));
+        }
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: super::fixture::listed_rows(argv, &rows, "\n"),
+            stderr: String::new(),
+        })
+    });
+    w.launches_hold();
+    select_ok(&w);
+    super::core_fixture::online(&w);
+    let core = crate::hc::connect(&w.ctx).unwrap();
+    let first = match super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap()
+    {
+        Member::Focused(x) => x,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        (first.pane.as_str(), first.duplicates),
+        ("%19", 1),
+        "{first:?}"
+    );
+    assert_eq!(new_windows(&w), 1, "its own view");
+    assert_eq!(
+        read(&f.join("view.json"))["hcCore"],
+        json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE})
+    );
+}

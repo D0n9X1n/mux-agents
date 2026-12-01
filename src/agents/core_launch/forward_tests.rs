@@ -368,6 +368,74 @@ fn the_launcher_accepts_what_forward_wrote() {
     );
 }
 
+// A launch records the hc core its calls name (the caller's `HC_SESSION`/`HC_SOCKET`) in pending, before `hc run`,
+// and in launch.json; the promoted record carries it, so the member's view and its generation's end are judged on
+// that core.
+#[test]
+fn a_launch_records_the_core_it_runs_on() {
+    let mut w = world();
+    let _reset = hooks::Reset;
+    let mut env: Vec<(String, String)> = w
+        .ctx
+        .env
+        .iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    env.push(("HC_SESSION".into(), "team-b".into()));
+    env.push(("HC_SOCKET".into(), String::new()));
+    w.ctx.env = crate::ctx::Env::from_pairs(env);
+    let f = w.folder(ID);
+    let at_run = Rc::new(RefCell::new(Value::Null));
+    let (seen, f2) = (at_run.clone(), f.clone());
+    hooks::after(Some(Box::new(move |s: &str| {
+        if s == "launch" {
+            *seen.borrow_mut() = record_at(&f2)["pending"]["hcCore"].clone();
+        }
+    })));
+    replies(&w, address("t1"));
+    let r = go(&w, launch_of(&w, true, SESSION_ID), free, no_view).unwrap();
+    let core = json!({"session": "team-b", "socket": null});
+    assert_eq!(
+        *at_run.borrow(),
+        core,
+        "pending names the core before hc run"
+    );
+    let launch = gens::read(&f, 0, "launch").known().unwrap().unwrap();
+    assert_eq!(launch["hcCore"], core, "launch.json");
+    assert_eq!(r["hcCore"], core, "the promoted record");
+    assert_eq!(record(&w)["hcCore"], core);
+}
+
+// A relative socket is recorded as named: it names a path in the folder hc runs in, so it is never made absolute (and
+// a view is never given it: `hc_core::for_view`).
+#[test]
+fn a_launch_records_a_relative_socket_as_named() {
+    let mut w = world();
+    let _reset = hooks::Reset;
+    let mut env: Vec<(String, String)> = w
+        .ctx
+        .env
+        .iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    env.push(("HC_SOCKET".into(), "private.sock".into()));
+    w.ctx.env = crate::ctx::Env::from_pairs(env);
+    replies(&w, address("t1"));
+    let r = go(&w, launch_of(&w, true, SESSION_ID), free, no_view).unwrap();
+    let core = json!({"session": null, "socket": "private.sock"});
+    let launch = gens::read(&w.folder(ID), 0, "launch")
+        .known()
+        .unwrap()
+        .unwrap();
+    assert_eq!((&launch["hcCore"], &r["hcCore"]), (&core, &core));
+}
+
+fn record_at(folder: &Path) -> Value {
+    crate::state::fs::read_json(&folder.join("record.json"))
+        .unwrap()
+        .unwrap()
+}
+
 // G2, G1.5: two generations get two names and labels; the session changes only at promotion.
 #[test]
 fn two_generations_get_two_names_labels_and_sessions() {

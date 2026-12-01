@@ -5350,6 +5350,132 @@ hc {}:
         )
         .unwrap()
     }
+    /// A second private core beside the server's own, in its own fixture dir; dropped after the test's server, so no
+    /// view of the server outlives it.
+    struct OtherCore {
+        core: support::private_core::PrivateCore,
+        dir: Dir,
+        socket: String,
+    }
+
+    impl OtherCore {
+        fn start(live: &Live) -> OtherCore {
+            let dir = Dir::new();
+            let mut path = std::ffi::OsString::from(live.dir.join("bin"));
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(":");
+                path.push(rest);
+            }
+            let mut core = support::private_core::PrivateCore::new(
+                support::private_core::PrivateCore::installed(),
+                dir.path(),
+                &path,
+            );
+            core.start();
+            let socket = core
+                .env
+                .iter()
+                .find(|(k, _)| *k == "HC_SOCKET")
+                .map(|(_, v)| v.to_str().unwrap().to_string())
+                .unwrap();
+            OtherCore { core, dir, socket }
+        }
+
+        fn terminals(&self) -> Vec<String> {
+            let ls =
+                support::private_core::run(self.core.command(&["ls", "--json"]), self.dir.path())
+                    .unwrap();
+            ls["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| s(&t["address"]).to_string())
+                .collect()
+        }
+    }
+
+    // The issue's setup: the server's session environment names core A, the caller names core B by its socket. The
+    // member runs on B, and its view, given B's socket, attaches B's terminal, not A's decoy at the same address; a
+    // second `focus` keeps that view. The side bar keeps the session's environment (as before).
+    fn a_view_reaches_the_core_its_member_runs_on(mux: Mux) {
+        let Some(mut live) = Live::human(mux) else {
+            return;
+        };
+        let b = OtherCore::start(&live);
+        let decoy = core(
+            &live,
+            &[
+                "run",
+                "--bg",
+                "--json",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo DECOY-ON-A; exec sleep 600",
+            ],
+        );
+        let state = live.state_text();
+        let on_b = [
+            ("MUX_AGENTS_STATE", state.as_str()),
+            ("HC_SOCKET", b.socket.as_str()),
+        ];
+        let args = live.spawn_args("claude", "w1", &[]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, w) = live.server.run(&args, &on_b);
+        assert_eq!((code, &w["view"]), (0, &json!("attached")), "{mux:?} {w}");
+        let address = s(&w["hcAddress"]).to_string();
+        assert_eq!(
+            address,
+            s(&decoy["address"]),
+            "{mux:?}: one address on both cores"
+        );
+        assert_eq!(
+            b.terminals(),
+            [address.as_str()],
+            "{mux:?}: the member runs on B"
+        );
+        // B's member prints a marker on its own terminal: the view must show it, and never A's decoy. A terminal B
+        // runs has B's fixture dir as its MUX_IT_DIR, so the client's record and commands are there.
+        let pane = s(&w["pane"]).to_string();
+        let sid = s(&w["sessionId"]).to_string();
+        let pid = live.server.wait("B's member client", || {
+            let log = std::fs::read_to_string(b.dir.join("clients.log")).ok()?;
+            log.lines().find_map(|p| {
+                let r: Value = serde_json::from_str(
+                    &std::fs::read_to_string(b.dir.join(format!("client.{}.json", p.trim())))
+                        .ok()?,
+                )
+                .ok()?;
+                (r["sessionId"] == sid.as_str()).then(|| p.trim().to_string())
+            })
+        });
+        let held = b.dir.join(format!("cmd.{pid}.part"));
+        std::fs::write(&held, "@say\tMEMBER-ON-B\n").unwrap();
+        std::fs::rename(&held, b.dir.join(format!("cmd.{pid}"))).unwrap();
+        live.server.wait("the view shows B's member", || {
+            let shown = live.call(&["capture-pane", "-p", "-t", &pane]);
+            assert!(
+                !shown.contains("DECOY-ON-A"),
+                "{mux:?}: the view shows A's decoy"
+            );
+            shown.contains("MEMBER-ON-B").then_some(())
+        });
+        let (code, again) = live.server.run(&["focus", "w1"], &on_b);
+        assert_eq!(
+            (code, &again["pane"]),
+            (0, &json!(pane)),
+            "{mux:?}: focus keeps the view {again}"
+        );
+        let (code, stopped) = live.server.run(&["stop", "w1"], &on_b);
+        assert_eq!(
+            (code, &stopped["stopped"]),
+            (0, &json!(true)),
+            "{mux:?} {stopped}"
+        );
+        drop(live);
+        drop(b);
+    }
+
     // release-1d live: stop the core so hc keeps the terminal as a recovery shell (Lost), then release it: the
     // shell stays live carrying exactly mux.kept and mux.keptName; released.json exists.
     fn a_lost_member_is_released_and_keeps_only_its_kept_labels(mux: Mux) {
@@ -7074,6 +7200,7 @@ hc {}:
                     a_new_member_reports_before_its_client_json_is_published,
                     worker_is_path_claude_forked_own_tty,
                     state_root_reaches_pane_not_server,
+                    a_view_reaches_the_core_its_member_runs_on,
                     list_send_read_name_answer,
                     send_delivers_to_mailbox,
                     read_wait_wakes_on_message,

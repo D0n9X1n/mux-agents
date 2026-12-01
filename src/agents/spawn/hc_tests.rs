@@ -147,11 +147,16 @@ fn hc_launch_transaction() {
         assert_eq!(r["launcherArgv"], json!(argv));
         assert!(super::super::core_identity::Identity::read(&r, id, &team).is_some());
         // views-6f ambiguity 2: the presented record also carries view.json's key and program (VIEW_KEY).
+        // A view.json key it does not hold (`hcCore`: a view given no core) is not presented; the subject's own core
+        // is (`subjectHcCore`).
         let mut presented = r.clone();
         let view = read_json(&folder.join("view.json")).unwrap().unwrap();
         for (from, to) in super::super::team_state::VIEW_KEY {
-            presented[to] = view[from].clone();
+            if let Some(v) = view.get(from) {
+                presented[to] = v.clone();
+            }
         }
+        presented[super::super::team_state::SUBJECT_CORE] = r["hcCore"].clone();
         assert_eq!(
             super::super::membership::locals(&w.ctx, &caller).unwrap()[0]
                 .stored

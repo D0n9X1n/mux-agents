@@ -93,8 +93,11 @@ pub fn forward(
     step("allocated");
     // G1.1: pending first, durably. A new member's record is the adapter body plus pending (`record_write` adds
     // `lifecycle` and `id`); an existing record gets only the new pending.
+    // The core this launch's hc calls name, recorded with the generation: the member's view is given it when it names
+    // an absolute socket (`hc_core::for_view`).
+    let hc_core = crate::hc_core::caller(tx.ctx).to_json();
     let pending = json!({"gen": n, "kind": l.kind, "hcName": hc_name, "sessionId": l.session_id,
-        "launcherArgv": argv});
+        "launcherArgv": argv, "hcCore": hc_core});
     let base = l
         .create
         .as_ref()
@@ -135,7 +138,8 @@ pub fn forward(
     spec["deadline"] = json!(utc_o(deadline));
     made(gens::publish_once(&folder, n, "spec", &spec)).map_err(&fence)?;
     step("spec");
-    let identity = json!({"hcName": hc_name, "launcherArgv": argv, "sessionId": l.session_id});
+    let identity = json!({"hcName": hc_name, "launcherArgv": argv, "sessionId": l.session_id,
+        "hcCore": hc_core});
     made(gens::publish_once(&folder, n, "launch", &identity)).map_err(&fence)?;
     step("launch");
     // G1.3: hc run starts the launcher under the new name and the generation label (G2).

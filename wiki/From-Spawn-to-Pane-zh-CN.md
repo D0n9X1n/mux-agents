@@ -156,10 +156,10 @@ sequenceDiagram
 提升之后，仍在团队锁下，`forward` 调用 `view::launch_view`。它在成员锁下查找或创建视图（`view_locked`），所以期间运行过的 `focus` 会被接管，而不会出现两个视图。新视图由 `attachment::attach`（`src/agents/attachment.rs`）创建：
 
 - 不分屏时，在调用方的会话中创建以智能体命名的 `new-window -d`；使用 `h` 或 `v` 时，在主对话保留最多空间的位置创建 50% 的 `split-window`（`split::plan`），没有空间时则新建窗口。
-- 窗格在成员的目录中运行 `<hc binary> attach <hcAddress>`；在 Unix 上，状态根目录通过其环境传入。
+- 窗格在成员的目录中运行 `<hc binary> attach <hcAddress>`；在 Unix 上，状态根目录通过其环境传入。成员启动时若用绝对路径的 socket（`HC_SOCKET`，记录为 `hcCore`）指定 hc core，窗格也会得到这个 socket：窗格继承的是多路复用器会话的环境，那里可能指向另一个 core，而 hc 地址只在自己的 core 上指向某个终端（`src/hc_core.rs`）。
 - 它带有 `@agent-id`、`@agent-name` 以及其他 `@agent-*` 选项，以名称为标题，且只有在它自己的启动命令证明它之后才算数。
 
-描述写入成员的 `view.json`：`serverKey`、`session`、`pane`、`window`、`startCommand`、`attachProgram`、`gen`、`hcAddress`、`hcName`。视图是可选的：失败时关闭它创建的窗格，回复显示 `view: "none"` 和 `viewError`；其他内容不回滚，之后可用 `focus <name>` 打开视图。
+描述写入成员的 `view.json`：`serverKey`、`session`、`pane`、`window`、`startCommand`、`attachProgram`、`gen`、`hcAddress`、`hcName`，窗格得到 core 时还有 `hcCore`。只有描述的 core 与该代视图应得的 core 相同时，它才是成员的视图；对这样的成员，不会仅凭 `hc attach <address>` 命令就接管一个窗格，因为另一个 core 上同一地址的终端运行的是同一条命令。视图是可选的：失败时关闭它创建的窗格，回复显示 `view: "none"` 和 `viewError`；其他内容不回滚，之后可用 `focus <name>` 打开视图。
 
 ### 13. 侧边栏显示智能体
 
