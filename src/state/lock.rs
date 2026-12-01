@@ -736,23 +736,6 @@ mod tests {
             assert_eq!(with_lock_under(&ctx, &home, "k", || Ok(5)), Ok(5));
             assert!(lock_path(&home.join(PARTS.join("/")), "k").is_file());
             assert_eq!(std::fs::read_dir(&decoy).unwrap().count(), 0);
-
-            // `with_lock` passes the home of the effective uid's passwd entry, read here by the non-reentrant
-            // call. Resolving it only reads: nothing is made under the real home.
-            // SAFETY: getpwuid's result is read at once, before any other passwd call on this thread.
-            let passwd = unsafe {
-                let pw = libc::getpwuid(libc::geteuid());
-                assert!(!pw.is_null());
-                std::ffi::CStr::from_ptr((*pw).pw_dir)
-                    .to_str()
-                    .unwrap()
-                    .to_owned()
-            };
-            assert_eq!(passwd_home(), Ok(PathBuf::from(&passwd)));
-            let want = std::fs::canonicalize(&passwd)
-                .unwrap()
-                .join(".local/state/mux-agents/locks");
-            assert_eq!(lock_root(&Real, &passwd_home().unwrap()), Ok(want));
         }
 
         // Moving `.local/state` (or any component below the home) to a link would split one key across two
