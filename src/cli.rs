@@ -2719,7 +2719,18 @@ mod tests {
         // The providers are never built: a state root that cannot be built does not stop it.
         let no_ctx = || refuse::<Ctx>(1, "state", "MUX_AGENTS_STATE is not an absolute path");
         let version = env!("CARGO_PKG_VERSION");
-        let json = format!(r#"{{"ok":true,"verb":"version","version":"{version}"}}"#);
+        let features = [
+            cfg!(feature = "live").then_some(r#""live""#),
+            cfg!(feature = "test-panic").then_some(r#""test-panic""#),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(",");
+        let json = format!(
+            r#"{{"ok":true,"verb":"version","version":"{version}","debugAssertions":{},"features":[{features}]}}"#,
+            cfg!(debug_assertions)
+        );
         for tokens in [
             &["version"][..],
             &["VERSION"],

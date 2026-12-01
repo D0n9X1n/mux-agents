@@ -6829,3 +6829,54 @@ fn no_unit_test_walks_the_real_lock_root() {
     }
     assert_eq!(found, Vec::<String>::new());
 }
+
+/// package.sh's `check_build` on `file`: whether it accepts it (sourced with MUX_PACKAGE_LIB=1; it only reads bytes).
+#[cfg(unix)]
+fn check_build(file: &Path) -> bool {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release/package.sh");
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("MUX_PACKAGE_LIB=1 . \"$1\" && check_build \"$2\"")
+        .arg("sh")
+        .arg(&package)
+        .arg(file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+// package.sh refuses a binary unless it carries the release build marker: built --release, no debug assertions, no
+// test feature. The binary these tests run is a debug test build, so it is refused; planted files decide the rest.
+#[cfg(unix)]
+#[test]
+fn package_refuses_a_binary_not_built_for_release() {
+    assert!(
+        !check_build(Path::new(env!("CARGO_BIN_EXE_mux-agent"))),
+        "a debug test build was accepted"
+    );
+    let dir = std::env::temp_dir().join(mux_agent::util::fixture_name("mxr-"));
+    std::fs::create_dir(&dir).unwrap();
+    let plant = |name: &str, body: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let release = plant(
+        "release",
+        b"\x7fELF..MUXAGENT-BUILD:debug=0;live=0;test-panic=0;..",
+    );
+    let debug = plant(
+        "debug",
+        b"\x7fELF..MUXAGENT-BUILD:debug=1;live=0;test-panic=0;..",
+    );
+    let live = plant(
+        "live",
+        b"\x7fELF..MUXAGENT-BUILD:debug=0;live=1;test-panic=0;..",
+    );
+    let none = plant("none", b"\x7fELF..no marker..");
+    let got = [release, debug, live, none].map(|p| check_build(&p));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got, [true, false, false, false]);
+}

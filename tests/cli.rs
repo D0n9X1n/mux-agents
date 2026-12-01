@@ -176,9 +176,20 @@ fn usage_refusal_keeps_verb_and_text() {
 #[test]
 fn version_outside_mux() {
     let version = env!("CARGO_PKG_VERSION");
+    // The binary under test is a debug build with the features this test run enabled.
+    let features = [
+        cfg!(feature = "live").then_some(r#""live""#),
+        cfg!(feature = "test-panic").then_some(r#""test-panic""#),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(",");
     let json = (
         0,
-        format!(r#"{{"ok":true,"verb":"version","version":"{version}"}}{NL}"#),
+        format!(
+            r#"{{"ok":true,"verb":"version","version":"{version}","debugAssertions":true,"features":[{features}]}}{NL}"#
+        ),
         String::new(),
     );
     let text = (0, format!("version {version}{NL}"), String::new());
