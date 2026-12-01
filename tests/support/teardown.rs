@@ -244,11 +244,19 @@ impl Inner {
             for core in &self.cores {
                 match core.status() {
                     Ok(None) => {}
-                    Ok(Some(s)) => why.push(format!(
-                        "pid {} answers on {} after its stop: a core started again; never signalled",
-                        s.pid,
-                        core.endpoint().display()
-                    )),
+                    Ok(Some(s)) => {
+                        // Stopped too, through the same proof, so a failing test leaks nothing; the folder is kept
+                        // either way: something ran hc after the stop.
+                        let again = match self.stop(core.as_ref()) {
+                            Ok(_) => "stopped again through hc".to_string(),
+                            Err(e) => format!("not stopped: {e}"),
+                        };
+                        why.push(format!(
+                            "pid {} answers on {} after its stop: a core started again ({again}); never signalled",
+                            s.pid,
+                            core.endpoint().display()
+                        ));
+                    }
                     Err(e) => why.push(format!(
                         "{} cannot be shown free after its stop: {e}",
                         core.endpoint().display()
