@@ -101,6 +101,24 @@ pub fn root_of(_: &Ctx) -> Res<PathBuf> {
     admission_root()
 }
 
+/// The named mutex's key for `key` (Windows `with_lock` and `try_with_lock`). A test build takes it under its lock root,
+/// `<root>|<key>` as `with_lock_at` names it, so no test shares a mutex with a real run, and refuses 1 `state` without
+/// one, as `root_of` does; a release build takes `key` itself.
+#[cfg(any(windows, test))]
+pub(crate) fn mutex_key(ctx: &Ctx, key: &str) -> Res<String> {
+    let _ = ctx;
+    Ok(key.to_owned())
+}
+
+/// Whether a lock kept outside the lock root (the Windows goals record's own lock file, under its state root) may be
+/// taken: a test build refuses 1 `state` unless the run names its lock root, as every other lock is refused; a
+/// release build always may.
+#[cfg(any(windows, test))]
+pub(crate) fn lock_allowed(ctx: &Ctx) -> Res<()> {
+    let _ = ctx;
+    Ok(())
+}
+
 // Whether `path` is an existing folder of `uid` that no one else can write; `false` when nothing is there.
 #[cfg(unix)]
 fn owned_dir(steps: &dyn Steps, path: &Path, uid: u32) -> Res<bool> {
@@ -1304,6 +1322,33 @@ mod admission_tests {
             assert!(!Path::new("relative").exists());
             assert!(!named.exists());
         }
+    }
+
+    // A test build fails closed on Windows too: every mutex and the goals record's own file lock need the lock root, and a
+    // mutex is named under it; nothing is made by asking.
+    #[test]
+    fn a_test_build_names_every_mutex_and_file_lock_under_its_root() {
+        let mut ctx = Fakes::default().ctx();
+        for env in [
+            Env::default(),
+            Env::from_pairs([(TEST_LOCKS, "relative/locks")]),
+        ] {
+            ctx.env = env;
+            assert_eq!(
+                mutex_key(&ctx, "k").map_err(|e| (e.code, e.check)),
+                Err((1, "state"))
+            );
+            assert_eq!(
+                lock_allowed(&ctx).map_err(|e| (e.code, e.check)),
+                Err((1, "state"))
+            );
+        }
+        let tmp = TempDir::new();
+        let named = tmp.path().join("locks");
+        ctx.env = Env::from_pairs([(TEST_LOCKS, named.to_str().unwrap())]);
+        assert_eq!(mutex_key(&ctx, "k"), Ok(format!("{}|k", named.display())));
+        assert_eq!(lock_allowed(&ctx), Ok(()));
+        assert!(!named.exists());
     }
 
     // Why a test names its lock root by its real path: a root reached through a link (macOS /tmp is one) is refused.
