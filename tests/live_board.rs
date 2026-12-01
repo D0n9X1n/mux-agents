@@ -649,9 +649,26 @@ mod pty {
             assert!(Instant::now() < end, "the board never came back");
             std::thread::sleep(Duration::from_millis(50));
         }
-        board.wait("the board again", |f| {
-            f.contains("board") && f.contains("alpha")
-        });
+        // A frame the new board drew itself: one that starts after its own screen entry. The last frame on the screen
+        // can still be the old board's, drawn before the attach, while the new board has not read its terminal yet.
+        let end = Instant::now() + Duration::from_secs(40);
+        loop {
+            let screen = board.screen();
+            let since_entry = screen.rsplit("\u{1b}[?1049h").next().unwrap_or("");
+            let drawn = since_entry
+                .split("\u{1b}[?2026h")
+                .skip(1)
+                .any(|f| f.contains("board") && f.contains("alpha"));
+            if drawn {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the new board never drew\n{}",
+                board.frame().escape_debug()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let got: Value =
             serde_json::from_str(core.hc(&["get", "alpha", "--json"]).stdout.trim()).unwrap();
         assert_eq!(got["state"], "live", "the agent did not survive its attach");
