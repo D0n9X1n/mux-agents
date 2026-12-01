@@ -9084,17 +9084,18 @@ fn pty_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     (master, slave)
 }
 
-// Many threads open ptys at once, as parallel live tests do: every slave is its own master's, proven by a token
-// written to the slave and read back from that master.
+// Several threads open ptys at once, as parallel live tests do: every slave is its own master's, proven by a token
+// written to the slave and read back from that master. A few at a time: a CI runner's pty limit is shared with the other
+// live tests. (The race this guards is rare under this load; the lock in `pty_pair` is what prevents it.)
 #[cfg(unix)]
 #[test]
 fn parallel_ptys_each_open_their_own_slave() {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
-    let threads: Vec<_> = (0..8)
+    let threads: Vec<_> = (0..4)
         .map(|t| {
             std::thread::spawn(move || {
-                for n in 0..40 {
+                for n in 0..10 {
                     let (master, slave) = pty_pair();
                     let token = format!("pty-{t}-{n}\n");
                     // Held open until the master is read: macOS ends a master's read once its slave closes.
