@@ -125,21 +125,39 @@ fn crash_point_runs_only_when_named() {
 #[cfg(not(feature = "test-panic"))]
 #[test]
 fn a_featureless_test_binary_carries_the_test_build_marker() {
-    assert!(mux_agent::state::lock::TEST_BUILD);
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "release_root_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("MUX_AGENTS_RELEASE_ROOT_CHILD", "root_of")
-        .env_remove(mux_agent::state::lock::TEST_LOCKS)
-        .output()
-        .unwrap();
+    assert!(std::hint::black_box(mux_agent::state::lock::TEST_BUILD));
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args([
+        "--exact",
+        "release_root_child",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("MUX_AGENTS_RELEASE_ROOT_CHILD", "root_of")
+    .env_remove(mux_agent::state::lock::TEST_LOCKS);
+    let out = output_within(c);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\nROOT refused 1 state\n"), "{text}");
+}
+
+/// No hc at all: resolving a lock root runs none.
+#[cfg(not(feature = "test-panic"))]
+struct NoHc;
+
+#[cfg(not(feature = "test-panic"))]
+impl mux_agent::hc::Hc for NoHc {
+    fn find(&self, _: &str, _: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn captured(
+        &self,
+        _: &std::path::Path,
+        _: &[&str],
+        _: std::time::Duration,
+    ) -> mux_agent::error::Res<mux_agent::spawn::Out> {
+        Err(mux_agent::error::Refusal::internal("no hc here"))
+    }
 }
 
 /// The child of the release-root tests: prints what `MUX_AGENTS_RELEASE_ROOT_CHILD` names under this process's own
@@ -164,7 +182,7 @@ fn release_root_child() {
                 os: mux_agent::proc::host(),
                 mux: std::cell::RefCell::new(None),
                 member_mux: std::cell::RefCell::new(mux_agent::mux::MemberMux::Caller),
-                hc: Box::new(mux_agent::hc::NativeHc),
+                hc: Box::new(NoHc),
                 clock: Box::new(mux_agent::ctx::SystemClock),
                 admitted: false,
                 tty: false,
@@ -214,7 +232,7 @@ fn the_release_lock_root_follows_no_variable() {
             c.env_remove(name);
         }
         c.envs(vars.iter().map(|(k, v)| (*k, *v)));
-        let out = c.output().unwrap();
+        let out = output_within(c);
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.lines()
             .find_map(|l| l.strip_prefix("ROOT ").map(str::to_owned))
