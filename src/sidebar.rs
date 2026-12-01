@@ -15892,10 +15892,10 @@ mod tests {
 
     // The tick never opens a bar itself (the reviewer's repro): another view window without one, the sidebar lock
     // free, and a `split-window` that takes 350 ms. The walk hands that window to the worker, so the first frame is
-    // drawn within one poll interval, and the bar's split runs on a later pass.
+    // drawn before the bar's split even starts, and the split runs on a later pass. The order of the two is what is
+    // checked, not a wall-clock bound: a loaded machine slows the frame and the split alike.
     #[test]
     fn a_slow_split_for_another_window_never_delays_a_frame() {
-        use std::time::Instant;
         let (w, _) = keep_world(&["live", "live", "gone"], win("%1", in_place()));
         crate::agents::core_fixture::member(
             &w,
@@ -15914,34 +15914,35 @@ mod tests {
             ))
         });
         w.fakes.mux_first("#{==:#{@agent-role},sidebar}", 0, "", "");
-        let split_at = Rc::new(Cell::new(None::<Instant>));
-        let at = split_at.clone();
+        let events = Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let log = events.clone();
         w.fakes.mux_script("split-window", move |_| {
+            log.borrow_mut().push("split");
             std::thread::sleep(Duration::from_millis(350));
-            at.set(Some(Instant::now()));
             Ok(out(0, "", ""))
         });
         let caller = w.caller();
-        let start = Instant::now();
-        let mut first = None;
+        let log = events.clone();
         run_watch(
             &w.ctx,
             &caller,
             Origin::Hand,
             Box::new(NoInput),
             &mut |_: &str| {
-                first.get_or_insert_with(Instant::now);
+                log.borrow_mut().push("frame");
                 Ok(())
             },
         );
-        let first = first.expect("a frame");
-        let late = first - start;
-        assert!(
-            late < Duration::from_millis(200),
-            "the first frame came after {late:?}"
+        let events = events.borrow();
+        assert_eq!(
+            events.first(),
+            Some(&"frame"),
+            "the first frame waits for no split: {events:?}"
         );
-        let split = split_at.get().expect("the bar's split ran");
-        assert!(split > first, "the split ran on a later pass");
+        assert!(
+            events.contains(&"split"),
+            "the bar's split ran on a later pass: {events:?}"
+        );
     }
 
     // A watch never exits while its worker opens another window's bar: an open cut between its split and its mark

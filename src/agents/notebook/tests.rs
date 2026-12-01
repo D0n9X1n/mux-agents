@@ -106,10 +106,38 @@ fn a_crash_before_the_publish_leaves_the_line_invisible_and_the_next_append_cuts
         assert_eq!(state(&w, &s), before, "a reader changes nothing");
         add(&w, &s, "next").unwrap();
         assert_eq!(titles(&w, &s), ["kept", "next"]);
-        let log = std::fs::read_to_string(notes(&w, &s).join(LOG)).unwrap();
-        assert!(!log.contains("ffff"), "the unpublished tail is cut: {log}");
-        assert_eq!(log.lines().count(), 2);
+        assert_cut(&std::fs::read_to_string(notes(&w, &s).join(LOG)).unwrap());
     }
+}
+
+// The log holds exactly the two kept notes, judged line by line: a kept note's random id may itself contain `ffff`,
+// so no substring of the tail's id is searched for.
+fn assert_cut(log: &str) {
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("a whole line: {l:?} in {log}")))
+        .collect();
+    let kept: Vec<_> = lines.iter().map(|l| l["title"].as_str()).collect();
+    assert_eq!(
+        kept,
+        [Some("kept"), Some("next")],
+        "the unpublished tail is cut: {log}"
+    );
+    assert!(
+        lines.iter().all(|l| l["id"] != "ffffffffffffffff"),
+        "the tail's own line is gone: {log}"
+    );
+}
+
+// The log a CI run failed on: both lines are the kept ones, and the second id holds `ffff` by chance.
+#[test]
+fn a_kept_id_holding_the_tails_marker_still_reads_as_cut() {
+    assert_cut(concat!(
+        r#"{"id":"fff716f4b2724f23","title":"kept","body":"body"}"#,
+        "\n",
+        r#"{"id":"fac2e395ffff47f8","title":"next","body":"body"}"#,
+        "\n",
+    ));
 }
 
 #[test]
