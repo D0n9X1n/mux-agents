@@ -38,10 +38,11 @@ pub fn captured(path: &Path, args: &[&str], timeout: Duration) -> io::Result<Out
     }
     own_group(&mut command);
     let mut child = command.spawn()?;
-    let tree = Tree::new(&mut child);
+    let tree = Tree::new(&mut child)?;
     let deadline = Instant::now() + timeout;
     let [stdout, stderr] = collect(&mut child, &tree, deadline)?;
     let code = exit_code(child.wait()?);
+    tree.release();
     Ok(Out {
         code,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -303,49 +304,124 @@ struct Tree;
 
 #[cfg(unix)]
 impl Tree {
-    fn new(_: &mut Child) -> Tree {
-        Tree
+    fn new(_: &mut Child) -> io::Result<Tree> {
+        Ok(Tree)
     }
+
+    // What the child left running (its own group) outlives a call that ended in time.
+    fn release(self) {}
 }
 
-/// On Windows a job object holding the child, assigned right after the spawn; what the child starts joins it. A
-/// child that exits or already sits in a job that refuses nesting before the assignment leaves none, and a timeout
-/// then kills only the child. Kill-on-close, so nothing in the job outlives the call's handle to it.
+/// On Windows a job object holding the child. The child starts suspended (`own_group`) and is assigned before its one
+/// thread runs, so nothing it starts escapes the job. While the call runs the job is kill-on-close, so a timeout, an
+/// error or a mux-agent that dies mid-call ends the whole tree; a call that ends in time clears that limit
+/// (`release`), so what the child left running outlives the call, as its own process group does on Unix: a core an hc
+/// call starts on a socket that has none must keep running. A child already in a job that refuses nesting is not
+/// assigned, and a timeout then kills only the child.
 #[cfg(windows)]
 struct Tree(Option<std::os::windows::io::OwnedHandle>);
 
 #[cfg(windows)]
 impl Tree {
-    fn new(child: &mut Child) -> Tree {
+    fn new(child: &mut Child) -> io::Result<Tree> {
+        let tree = Tree(Self::assigned(child));
+        if let Err(error) = resume(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(tree)
+    }
+
+    fn assigned(child: &mut Child) -> Option<std::os::windows::io::OwnedHandle> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
         };
         // SAFETY: an anonymous job with default security; null on failure.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
-            return Tree(None);
+            return None;
         }
         // SAFETY: a fresh job handle nothing else owns.
         let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: one JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
-        let limited = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } != 0;
         // SAFETY: a live job and the child's live process handle.
-        let assigned = limited
+        let assigned = limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
             && unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } != 0;
-        Tree(assigned.then_some(job))
+        assigned.then_some(job)
     }
+
+    // The call ended in time: the job no longer kills on close, so closing it here leaves its processes running.
+    fn release(self) {
+        if let Some(job) = &self.0 {
+            limit(job, 0);
+        }
+    }
+}
+
+/// Sets the job's basic limit flags; whether it took.
+#[cfg(windows)]
+fn limit(job: &std::os::windows::io::OwnedHandle, flags: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = flags;
+    // SAFETY: one JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed, on a live job handle.
+    unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) != 0
+    }
+}
+
+/// Resumes the one thread of the suspended child `pid`, found in a thread snapshot (std keeps the child's thread
+/// handle to itself on stable Rust). A child made with CREATE_SUSPENDED has exactly that one thread until it runs.
+#[cfg(windows)]
+fn resume(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: a snapshot of every thread; INVALID_HANDLE_VALUE on failure.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh snapshot handle nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a live snapshot and an entry whose dwSize is set.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: plain open by thread id; null on failure.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a fresh thread handle nothing else owns.
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            // SAFETY: a live thread handle with THREAD_SUSPEND_RESUME.
+            return match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            };
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    Err(io::Error::other("the suspended child has no thread"))
 }
 
 #[cfg(unix)]
@@ -355,8 +431,12 @@ fn own_group(command: &mut Command) {
     command.process_group(0);
 }
 
+// Suspended, so the job takes the child before any of its code runs (`Tree::new` resumes it).
 #[cfg(windows)]
-fn own_group(_: &mut Command) {}
+fn own_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+}
 
 /// Whether the child exited, without reaping it: until `wait`, its pid and group id cannot be reused, so a kill
 /// after an exit still reaches only what it started.
@@ -713,6 +793,94 @@ mod tests {
                 println!("HELD {}", line.unwrap_or("none"));
             }
             Err(error) => println!("HELD error {error}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "a probe the spawn tests start"]
+    fn probe_detach() {
+        if !probing() {
+            return;
+        }
+        // A descendant with stdio of its own, left running when this probe exits: the core an hc call starts on a
+        // socket that has none. Its pid goes to the given folder.
+        let dir = probe_arg();
+        // Windows children inherit every inheritable handle, the call's pipes among them, whatever their own stdio:
+        // this probe's stdio is made non-inheritable first, as a core's start would leave no pipe of the call open.
+        #[cfg(windows)]
+        unsafe_no_inherit_stdio();
+        // Never waited on: it must outlive this probe, which exits at once.
+        #[allow(clippy::zombie_processes)]
+        let child = Std::new(me())
+            .args(probe_args("probe_sleep", &[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let temp = dir.join("pid.tmp");
+        std::fs::write(&temp, child.id().to_string()).unwrap();
+        std::fs::rename(&temp, dir.join("pid")).unwrap();
+    }
+
+    // The probe's own stdio handles, made non-inheritable.
+    #[cfg(windows)]
+    fn unsafe_no_inherit_stdio() {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: the process's own standard handles; clearing the inherit flag changes nothing else.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+
+    // A call that ends in time leaves what its child started running, on every OS: an hc call that finds no core starts
+    // one, and that core must outlive the call. Only a timeout kills the tree (below).
+    #[test]
+    fn captured_leaves_a_detached_descendant_running() {
+        let dir = TempDir::new();
+        let out = probe(
+            "probe_detach",
+            &[dir.path().to_str().unwrap()],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
+        let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
+            .expect("the probe started its descendant")
+            .trim()
+            .parse()
+            .unwrap();
+        // Ended by the call's job, it would be gone within moments.
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = alive(pid);
+        end(pid);
+        assert!(survived, "descendant {pid} ended with the call");
+    }
+
+    // Ends a probe this test started, by its pid: a 30 s sleeper of this binary that nothing else knows.
+    #[cfg(unix)]
+    fn end(pid: u32) {
+        // SAFETY: a plain signal to the probe this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[cfg(windows)]
+    fn end(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: plain open of the probe this test started; null when it is gone.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            // SAFETY: a live handle, closed once.
+            unsafe {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
         }
     }
 
