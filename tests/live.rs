@@ -4948,34 +4948,11 @@ hc {}:
     impl Client {
         fn attach(live: &Live, session: &str) -> Client {
             use std::io::Read;
-            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::os::fd::AsRawFd;
             use std::os::unix::process::CommandExt;
             use std::process::Stdio;
 
-            // SAFETY: each call takes the descriptor `posix_openpt` just returned, or the name `ptsname` returned
-            // for it, read before any other call (no other thread of this binary calls `ptsname`).
-            let (master, slave) = unsafe {
-                let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-                assert!(
-                    master >= 0,
-                    "posix_openpt: {}",
-                    std::io::Error::last_os_error()
-                );
-                let master = OwnedFd::from_raw_fd(master);
-                let fd = master.as_raw_fd();
-                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-                assert_eq!(libc::grantpt(fd), 0, "grantpt");
-                assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
-                let name = libc::ptsname(fd);
-                assert!(!name.is_null(), "ptsname");
-                let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-                assert!(
-                    slave >= 0,
-                    "open slave: {}",
-                    std::io::Error::last_os_error()
-                );
-                (master, OwnedFd::from_raw_fd(slave))
-            };
+            let (master, slave) = crate::pty_pair();
             let size = libc::winsize {
                 ws_row: 40,
                 ws_col: 120,
@@ -9055,6 +9032,96 @@ fn only_the_harness_command_panes_leave_the_screen_comparison() {
         s(&["%0", "%1", "%2", "%3", "%4", "%6", "%7"]),
         "members and quiet shells compared, command panes not"
     );
+}
+
+/// A fresh pty, (master, slave), both close-on-exec. `ptsname` answers in one static buffer, so its call and the copy of
+/// its answer run under `PTSNAME`: live tests attach clients in parallel, and an unguarded call could read another
+/// thread's name and open that thread's slave.
+#[cfg(unix)]
+fn pty_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // SAFETY: each call takes the descriptor `posix_openpt` just returned.
+    let master = unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(
+            master >= 0,
+            "posix_openpt: {}",
+            std::io::Error::last_os_error()
+        );
+        OwnedFd::from_raw_fd(master)
+    };
+    let fd = master.as_raw_fd();
+    // SAFETY: a live descriptor this function owns.
+    unsafe {
+        assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::grantpt(fd), 0, "grantpt");
+        assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+    }
+    let name = {
+        let _only = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the one `ptsname` call of this binary, under `PTSNAME`; its static answer is copied before the lock
+        // is released.
+        unsafe {
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null(), "ptsname");
+            std::ffi::CStr::from_ptr(name).to_owned()
+        }
+    };
+    // SAFETY: `name` is a NUL-terminated copy; the descriptor `open` returns is owned at once.
+    let slave = unsafe {
+        let slave = libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        assert!(
+            slave >= 0,
+            "open slave: {}",
+            std::io::Error::last_os_error()
+        );
+        OwnedFd::from_raw_fd(slave)
+    };
+    (master, slave)
+}
+
+// Many threads open ptys at once, as parallel live tests do: every slave is its own master's, proven by a token
+// written to the slave and read back from that master.
+#[cfg(unix)]
+#[test]
+fn parallel_ptys_each_open_their_own_slave() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    let (master, slave) = pty_pair();
+                    let token = format!("pty-{t}-{n}\n");
+                    // Held open until the master is read: macOS ends a master's read once its slave closes.
+                    let mut slave = std::fs::File::from(slave);
+                    slave.write_all(token.as_bytes()).unwrap();
+                    let mut poll = libc::pollfd {
+                        fd: master.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one live pollfd.
+                    let ready = unsafe { libc::poll(&mut poll, 1, 5000) };
+                    assert_eq!(ready, 1, "thread {t} open {n}: its master got nothing");
+                    let mut got = [0u8; 64];
+                    let read = std::fs::File::from(master).read(&mut got).unwrap();
+                    let got = String::from_utf8_lossy(&got[..read]);
+                    assert!(
+                        got.starts_with(token.trim_end()),
+                        "thread {t} open {n}: read {got:?}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
 }
 
 #[cfg(unix)]
