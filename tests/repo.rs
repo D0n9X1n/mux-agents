@@ -6812,6 +6812,10 @@ fn the_real_lock_root_pin_sees_a_write_through_the_reader_and_a_split_path() {
         user("    let real = real_lock_root();\n    assert!(!lock(&real, &key).exists());\n");
     assert_eq!(real_lock_root_findings(file, &read), Vec::<String>::new());
     for bad in [
+        // The reviewer's two-statement deletion: a path derived from the real root, then removed.
+        user("    let real = real_lock_root();\n    let target = lock(&real, &key);\n    std::fs::remove_file(target).unwrap();\n"),
+        // Derived twice over.
+        user("    let real = real_lock_root();\n    let dir = real.clone();\n    let target = dir.join(\"x.lock\");\n    std::fs::write(&target, \"\").unwrap();\n"),
         // The one user writes or deletes through the real root.
         user("    let real = real_lock_root();\n    std::fs::remove_file(lock(&real, &key)).unwrap();\n"),
         user("    let real = real_lock_root();\n    std::fs::create_dir_all(&real).unwrap();\n"),
