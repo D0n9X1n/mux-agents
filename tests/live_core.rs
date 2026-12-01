@@ -461,3 +461,65 @@ fn wait_gone_returns_once_a_real_child_left_the_table() {
     );
     std::fs::remove_dir_all(d).unwrap();
 }
+
+// A PrivateCore dropped while its test panics, whose stop fails, writes its note to a stderr that cannot be written
+// (a pipe whose reader is gone): the note's failure is ignored, so the test ends as a failed test, never as an abort
+// of the whole binary (a panic while unwinding aborts it). Run as a child of this binary.
+#[cfg(unix)]
+#[test]
+fn a_drop_note_on_a_broken_stderr_never_aborts() {
+    let me = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(me);
+    child.args([
+        "a_drop_note_probe",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    child.env("MUX_DROP_NOTE_PROBE", "1");
+    let dir = root();
+    child.env("MUX_DROP_NOTE_DIR", &dir);
+    let out = bounded::output(&mut child, bounded::LIMIT).unwrap();
+    // The probe's core never ran (a fake binary), so its folder holds nothing alive.
+    let _ = std::fs::remove_dir_all(&dir);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        out.status.signal(),
+        None,
+        "the probe was killed by a signal (an abort): {out:?}"
+    );
+    assert_eq!(out.status.code(), Some(101), "a failed test: {out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "a child of a_drop_note_on_a_broken_stderr_never_aborts"]
+fn a_drop_note_probe() {
+    if std::env::var_os("MUX_DROP_NOTE_PROBE").is_none() {
+        return;
+    }
+    let d = std::path::PathBuf::from(std::env::var_os("MUX_DROP_NOTE_DIR").unwrap());
+    std::fs::create_dir(&d).unwrap();
+    // A fake hc: `server start` answers, every other call (the stop) fails.
+    let fake = d.join("fake-hc");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n[ \"$1 $2\" = \"server start\" ] && { echo '{}'; exit 0; }\necho no >&2; exit 1\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = PrivateCore::new(fake, &d.join("core"), "/usr/bin:/bin".as_ref());
+    core.start();
+    // stderr is a pipe whose read end is closed: every write fails with EPIPE (Rust ignores SIGPIPE).
+    let mut fds = [0; 2];
+    // SAFETY: a fresh pipe; its read end is closed at once and its write end replaces fd 2.
+    unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        libc::close(fds[0]);
+        assert!(libc::dup2(fds[1], 2) >= 0);
+    }
+    let _guard = core;
+    panic!("the test fails while its core is held");
+}

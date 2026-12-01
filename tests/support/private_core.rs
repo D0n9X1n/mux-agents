@@ -229,7 +229,7 @@ impl PrivateCore {
             }
             Err(e) => {
                 let _ = fs::write(self.dir.join("core-stop-failed"), e.to_string());
-                eprintln!("private core retained: {e}");
+                note(&format!("private core retained: {e}"));
                 false
             }
         }
@@ -295,13 +295,20 @@ impl Drop for PrivateCore {
             let message = format!("private core processes still running: {left:?}");
             let _ = fs::write(self.dir.join("core-stop-failed"), &message);
             if std::thread::panicking() {
-                eprintln!("{message}");
+                note(&message);
             } else {
                 panic!("{message}");
             }
         }
     }
 }
+/// A line on stderr from a fixture's teardown, which may run while a test unwinds: a write that fails (stderr closed or
+/// a broken pipe) is ignored, since `eprintln!` would panic, and a panic while unwinding aborts the whole test binary.
+pub fn note(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
 pub fn run(mut c: Command, dir: &Path) -> io::Result<Value> {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);

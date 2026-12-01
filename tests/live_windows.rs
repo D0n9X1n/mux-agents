@@ -443,7 +443,7 @@ impl Drop for Live {
                 self.dir.display()
             );
             if std::thread::panicking() {
-                eprintln!("{message}");
+                private_core::note(&message);
                 return;
             }
             panic!("{message}");

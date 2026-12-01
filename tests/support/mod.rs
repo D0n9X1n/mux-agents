@@ -699,7 +699,7 @@ impl Server {
                 self.dir.display()
             );
             if std::thread::panicking() {
-                eprintln!("{message}");
+                private_core::note(&message);
             } else {
                 panic!("{message}");
             }
@@ -756,10 +756,10 @@ impl Server {
                 removed += 1;
             }
         }
-        eprintln!(
+        private_core::note(&format!(
             "{:?}: removed {removed} lock file(s) of server key(s) {keys:?}",
             self.mux
-        );
+        ));
         paths.into_iter().filter(|p| p.exists()).collect()
     }
 }
