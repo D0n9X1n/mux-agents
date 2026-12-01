@@ -72,6 +72,11 @@ pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {
     Ok(path)
 }
 
+/// Whether this binary is a build tests use: a debug build (every `cargo test` without `--release`, the crate's own
+/// tests and each integration test's `CARGO_BIN_EXE_mux-agent` included) or one with a test feature. The release build
+/// (`cargo build --release`, no feature) is the only one that is not.
+pub const TEST_BUILD: bool = cfg!(any(test, feature = "test-panic", feature = "live"));
+
 /// The variable naming the lock root of a test build: the crate's own tests and the test-only `test-panic` and `live`
 /// features. A release build never reads it.
 pub const TEST_LOCKS: &str = "MUX_AGENTS_TEST_LOCKS";
@@ -1371,6 +1376,53 @@ mod admission_tests {
         assert_eq!(mutex_key(&ctx, "k"), Ok(format!("{}|k", named.display())));
         assert_eq!(lock_allowed(&ctx), Ok(()));
         assert!(!named.exists());
+    }
+
+    // A test root is accepted only when it is private to this run: absolute, with no link on its path, a folder of this
+    // user at 0700 once it exists, and never under the account's real state folder. Each planted root is refused 1
+    // `state`, and asking makes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_root_is_accepted_only_when_it_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let mut ctx = Fakes::default().ctx();
+        let mut root_for = |root: &Path| {
+            ctx.env = Env::from_pairs([(TEST_LOCKS, root.to_str().unwrap())]);
+            root_of(&ctx).map_err(|e| (e.code, e.check))
+        };
+        // Accepted: a missing root under a private folder, and an existing one of this user at 0700.
+        let fresh = tmp.path().join("fresh").join("locks");
+        std::fs::create_dir(tmp.path().join("fresh")).unwrap();
+        assert_eq!(root_for(&fresh), Ok(fresh.clone()));
+        assert!(!fresh.exists(), "asking made the root");
+        let made = tmp.path().join("made");
+        std::fs::create_dir(&made).unwrap();
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(root_for(&made), Ok(made.clone()));
+        // A link on the path: at the root, or above it.
+        std::os::unix::fs::symlink(&made, tmp.path().join("to-made")).unwrap();
+        assert_eq!(root_for(&tmp.path().join("to-made")), Err((1, "state")));
+        assert_eq!(
+            root_for(&tmp.path().join("to-made").join("locks")),
+            Err((1, "state"))
+        );
+        // An existing root that is not 0700.
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(root_for(&open), Err((1, "state")));
+        // A file.
+        std::fs::write(tmp.path().join("file"), "").unwrap();
+        assert_eq!(root_for(&tmp.path().join("file")), Err((1, "state")));
+        // Under the account's real state folder (the path only: nothing is made there, the refusal comes first).
+        let real = std::fs::canonicalize(passwd_home().unwrap())
+            .unwrap()
+            .join(".local/state/mux-agents");
+        for under in [real.join("locks"), real.join("test-locks-planted")] {
+            assert_eq!(root_for(&under), Err((1, "state")), "{under:?}");
+        }
+        assert!(!real.join("test-locks-planted").exists());
     }
 
     // Why a test names its lock root by its real path: a root reached through a link (macOS /tmp is one) is refused.
