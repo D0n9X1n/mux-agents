@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 mod native;
 #[path = "support/private_env.rs"]
 mod private_env;
+use private_env::private_env;
 
 use mux_agent::parse::Client;
 use mux_agent::state::live;
@@ -62,23 +63,14 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
         let state = dir.join("state");
         native::private_root(&state); // PM call 16: 0700 on Unix before the binary sees it
         let mut cmd = std::process::Command::new(&client);
-        for v in [
-            "TMUX",
-            "RMUX",
-            "TMUX_PANE",
-            "HC_TERMINAL_ID",
-            "SANDBOX_RUNTIME",
-        ] {
-            cmd.env_remove(v);
-        }
+        // Its startup hook runs mux-agent: a private HOME, XDG_RUNTIME_DIR, HC_SESSION and lock root (the one
+        // `native::ctx` below takes from this folder), no HC_* or multiplexer variable of this process.
+        private_env(&mut cmd, &dir);
+        cmd.env_remove("SANDBOX_RUNTIME");
         let mut child = cmd
             .env("MUX_IT_DIR", &dir)
             .env("MUX_IT_ENTRY", entry(&bin))
             .env("MUX_AGENTS_STATE", &state)
-            .env(
-                mux_agent::state::lock::TEST_LOCKS,
-                private_env::test_locks(&dir),
-            )
             .stdin(std::process::Stdio::null())
             .spawn()
             .unwrap();

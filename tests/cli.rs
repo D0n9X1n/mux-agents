@@ -425,12 +425,10 @@ fn watch_dispatches_to_watch_handler() {
 // outside a multiplexer where report refuses.
 #[test]
 fn report_quiet_prints_no_byte() {
-    let out = Command::new(env!("CARGO_BIN_EXE_mux-agent"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
+    private_env(&mut c, &fixture_dir("mxit-"));
+    let out = c
         .args(["report", "working", "-Quiet"])
-        .env_remove("TMUX")
-        .env_remove("RMUX")
-        .env_remove("TMUX_PANE")
-        .env_remove("HC_TERMINAL_ID")
         .output()
         .unwrap();
     assert_eq!(

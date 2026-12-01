@@ -4,6 +4,10 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bounded.rs"]
 mod bounded;
+// A fake client runs `mux-agent report` from PATH (or its MUX_IT_ENTRY): every one gets the private env.
+#[path = "support/private_env.rs"]
+mod private_env;
+use private_env::{fixture_dir, private_env};
 
 fn wait_for(p: &std::path::Path) {
     let end = Instant::now() + Duration::from_secs(20);
@@ -21,7 +25,9 @@ fn the_fake_client_runs_a_bg_line_without_blocking() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("fake-bg-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"));
+    private_env(&mut c, &fixture_dir("mxit-"));
+    let mut child = c
         .env("MUX_IT_DIR", &dir)
         .stdin(std::process::Stdio::null())
         .spawn()
@@ -102,8 +108,11 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
 
 /// Starts the copy; a copy just written can be refused "text file busy" on Linux: retried 20 ms apart.
 fn start(exe: &std::path::Path, dir: &std::path::Path, id: &str) -> std::process::Child {
+    let private = fixture_dir("mxit-");
     for _ in 0..50 {
-        let spawned = std::process::Command::new(exe)
+        let mut c = std::process::Command::new(exe);
+        private_env(&mut c, &private);
+        let spawned = c
             .args(["--resume", id])
             .env("MUX_IT_DIR", dir)
             .stdin(std::process::Stdio::null())
@@ -128,7 +137,9 @@ fn piped(name: &str, raw: bool) -> (std::path::PathBuf, std::process::Child) {
     if raw {
         std::fs::write(dir.join("raw-input"), "").unwrap();
     }
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"));
+    private_env(&mut c, &fixture_dir("mxit-"));
+    let child = c
         .env("MUX_IT_DIR", &dir)
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -221,6 +232,7 @@ fn a_resumed_client_recalls_its_first_conversation() {
     let sid = "3e33fc2f-2032-48ef-a920-4af2a8e5af53";
     let start = |args: &[&str]| -> serde_json::Value {
         let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"));
+        private_env(&mut c, &fixture_dir("mxit-"));
         // The startup report runs no real mux-agent: its entry does not exist.
         c.args(args)
             .env("MUX_IT_DIR", &dir)

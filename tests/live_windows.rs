@@ -1053,6 +1053,10 @@ fn an_unreadable_claude_exe_blocks_resume() {
     let exe = elevated.join("claude.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_fake-client"), &exe).unwrap();
     let mut copy = std::process::Command::new(&exe);
+    private_core::private_env::private_env(
+        &mut copy,
+        &private_core::private_env::fixture_dir("mxit-"),
+    );
     copy.env("MUX_IT_DIR", elevated.join("it"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -250,6 +250,7 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     // As Copilot runs it: quiet, and success whatever happens.
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&cmd);
+    private_env(&mut sh, &fixture_dir("mxit-"));
     let dir = std::env::temp_dir().join(format!("session-stdin-{}-quiet", std::process::id()));
     let out = sh
         .current_dir(env!("CARGO_MANIFEST_DIR"))

@@ -10360,14 +10360,9 @@ hc {}:
         let base = ws.live.server.core.as_ref().unwrap().env.clone();
         let mut sh = Command::new("/bin/sh");
         sh.arg("-c").arg(ORPHAN);
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("HC_") {
-                sh.env_remove(&k);
-            }
-        }
-        for k in ["TMUX", "TMUX_PANE", "RMUX", "MUX_AGENTS_STATE"] {
-            sh.env_remove(k);
-        }
+        // Every HC_* and multiplexer variable of this process removed in any case; no HC_SESSION, as before.
+        support::private_core::private_env::private_env(&mut sh, &dir);
+        sh.env_remove("HC_SESSION");
         let private = [
             "HOME",
             "XDG_RUNTIME_DIR",
