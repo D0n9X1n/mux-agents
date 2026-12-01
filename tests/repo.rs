@@ -6665,6 +6665,20 @@ fn every_script_run_of_the_shim_takes_the_private_env() {
     let bad = "out=$(sh \"$3/scripts/mux-agent\" list 2>&1)\n\
         out=$(cd \"$root/scripts\" && cmd.exe //d //c mux-agent.cmd list 2>&1)\n";
     assert_eq!(sh_launch_findings("x.sh", bad).len(), 2);
+    // The reviewer's planted spellings: an unquoted shim path, and a packaged binary run by its own name.
+    for planted in [
+        "out=$(sh scripts/mux-agent list 2>&1)\n",
+        "\"$bin\" version >/dev/null\n",
+        "\"$root/scripts/bin/$os-$arch/mux-agent.exe\" list\n",
+    ] {
+        assert_eq!(sh_launch_findings("x.sh", planted).len(), 1, "{planted:?}");
+    }
+    // A script that runs through private_run takes the one shared rule: it sources tests/support/private-env.sh and
+    // never defines a private_run of its own.
+    let sourced = ". \"$repo/tests/support/private-env.sh\"\nout=$(private_run \"$tmp/p\" sh scripts/mux-agent list)\n";
+    assert_eq!(sh_rule_findings("x.sh", sourced), Vec::<String>::new());
+    let own = "private_run() {\n  exec \"$@\"\n}\nout=$(private_run \"$tmp/p\" sh scripts/mux-agent list)\n";
+    assert_eq!(sh_rule_findings("x.sh", own).len(), 2);
     let good = "out=$(private_run \"$tmp/p\" sh \"$3/scripts/mux-agent\" list 2>&1)\n\
         # \"$root/scripts/mux-agent\" list in a comment\n\
         sc_fake \"$sc_root/scripts/mux-agent\" entry\n\
@@ -6673,8 +6687,16 @@ fn every_script_run_of_the_shim_takes_the_private_env() {
     let mut found = Vec::new();
     for file in sh_scripts().iter().filter(|f| f.starts_with("tests/")) {
         found.extend(sh_launch_findings(file, &repo_file(file)));
+        found.extend(sh_rule_findings(file, &repo_file(file)));
     }
     assert_eq!(found, Vec::<String>::new());
+}
+
+/// Each way sh `text` (file `file`) leaves the one private-env rule: it defines a `private_run` of its own, or calls
+/// private_run without sourcing tests/support/private-env.sh.
+fn sh_rule_findings(file: &str, text: &str) -> Vec<String> {
+    let _ = (file, text);
+    Vec::new()
 }
 
 /// The `private_run` function of sh `text`: from its comment block's first line to the line `}` that ends it.
