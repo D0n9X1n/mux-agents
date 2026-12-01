@@ -6247,16 +6247,157 @@ fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
 /// (its callees, followed to the end) names `env`, `getenv`, `var_os`, `vars_os`, `home_dir` or `TEST_LOCKS`: no
 /// variable (HOME, XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks.
 fn release_lock_root_findings(src: &str) -> Vec<String> {
-    let _ = src;
-    Vec::new()
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+    let mut found = Vec::new();
+    // The marker, exactly.
+    const MARKER: &str = "pub const TEST_BUILD: bool = ";
+    match kept.find(MARKER) {
+        Some(at) => {
+            let value = &kept[at + MARKER.len()..];
+            let value = squeeze(&value[..value.find(';').unwrap_or(value.len())]);
+            if value != r#"cfg!(any(debug_assertions,feature="test-panic",feature="live"))"# {
+                found.push(format!("TEST_BUILD is {value}, not the test-build marker"));
+            }
+        }
+        None => found.push("no TEST_BUILD marker".to_string()),
+    }
+    // Each function: name, attributes (strings kept, no whitespace), body (masked).
+    let items: Vec<(String, String, String)> = fn_bodies(&code)
+        .into_iter()
+        .filter_map(|(name, open, close)| {
+            let at = code[..open].rfind(&format!("fn {name}"))?;
+            let from = code[..at].rfind([';', '}']).map_or(0, |k| k + 1);
+            Some((
+                name,
+                squeeze(&kept[from..at]),
+                code[open..close].to_string(),
+            ))
+        })
+        .collect();
+    let named = |name: &str| items.iter().filter(|i| i.0 == name).collect::<Vec<_>>();
+    // root_of: one, in every build, exactly the selection.
+    let roots = named("root_of");
+    if roots.len() != 1 {
+        found.push(format!("{} root_of functions, not 1", roots.len()));
+    }
+    for (_, attributes, body) in &roots {
+        if attributes.contains("#[cfg(") {
+            found.push("root_of is compiled for some builds only".to_string());
+        }
+        if squeeze(body) != "{ifTEST_BUILD{test_root(ctx)}else{admission_root()}}" {
+            found.push(format!(
+                "root_of is not exactly the selection: {}",
+                squeeze(body)
+            ));
+        }
+    }
+    // The Unix release root: the passwd home's lock root.
+    let unix: Vec<_> = named("admission_root")
+        .into_iter()
+        .filter(|i| i.1.contains("#[cfg(unix)]"))
+        .collect();
+    if unix.len() != 1 {
+        found.push(format!(
+            "{} Unix admission_root functions, not 1",
+            unix.len()
+        ));
+    }
+    for (_, _, body) in &unix {
+        if !body.contains("passwd_home()") || !body.contains("lock_root(") {
+            found.push(
+                "the Unix admission_root does not take lock_root of passwd_home()".to_string(),
+            );
+        }
+    }
+    // Everything admission_root reaches in this file, followed to the end: no variable is read.
+    let word = |body: &str, token: &str| {
+        let b = body.as_bytes();
+        body.match_indices(token).any(|(k, _)| {
+            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
+        })
+    };
+    let calls = |body: &str| -> Vec<String> {
+        let b = body.as_bytes();
+        items
+            .iter()
+            .map(|i| i.0.clone())
+            .filter(|name| {
+                body.match_indices(&format!("{name}("))
+                    .any(|(k, _)| k == 0 || !(ident(b[k - 1]) || b[k - 1] == b'.'))
+            })
+            .collect()
+    };
+    let mut reached = vec!["admission_root".to_string()];
+    let mut n = 0;
+    while n < reached.len() {
+        for (_, _, body) in named(&reached[n]) {
+            for callee in calls(body) {
+                if !reached.contains(&callee) {
+                    reached.push(callee);
+                }
+            }
+        }
+        n += 1;
+    }
+    for name in &reached {
+        for (_, _, body) in named(name) {
+            for token in [
+                "env",
+                "getenv",
+                "var_os",
+                "vars_os",
+                "home_dir",
+                "TEST_LOCKS",
+            ] {
+                if word(body, token) {
+                    found.push(format!(
+                        "fn {name}, reached by the release root, names `{token}`"
+                    ));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// What builds the shipped binary, in Cargo.toml `cargo` and package.sh `package`, as findings: no `[profile.release]`
 /// section (or a section below it) sets `debug-assertions`, and every `cargo build` line of package.sh builds
 /// `--release` with no feature flag.
 fn release_build_findings(cargo: &str, package: &str) -> Vec<String> {
-    let _ = (cargo, package);
-    Vec::new()
+    let mut found = Vec::new();
+    let mut section = String::new();
+    for line in cargo.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        let release = section == "profile.release" || section.starts_with("profile.release.");
+        let key = line.split('=').next().unwrap_or("").trim();
+        if release && matches!(key, "debug-assertions" | "inherits") {
+            found.push(format!("[{section}] sets {key}"));
+        }
+    }
+    for line in package.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        if !line.contains("cargo build") {
+            continue;
+        }
+        if !line.contains("--release") {
+            found.push(format!(
+                "package.sh builds without --release: {}",
+                line.trim()
+            ));
+        }
+        if ["--features", "--all-features", " -F "]
+            .iter()
+            .any(|f| line.contains(f))
+        {
+            found.push(format!("package.sh builds with a feature: {}", line.trim()));
+        }
+    }
+    found
 }
 
 #[test]
