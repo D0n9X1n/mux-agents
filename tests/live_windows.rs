@@ -434,8 +434,8 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        let core_stopped = self.core.stop();
-        // The fake clients quit when this file appears; then the server and its panes go.
+        // The fake clients quit when this file appears; then the server and its panes go, and only then the core:
+        // nothing of the server is left to run hc, and every hc verb may start a core again.
         let _ = std::fs::write(self.dir.join("quit"), "");
         let ended = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
         // Gone once its own name answers no call; nothing is signalled. One still answering keeps the folder.
@@ -447,7 +447,9 @@ impl Drop for Live {
         while answers() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(250));
         }
-        if answers() {
+        let still = answers();
+        let core_stopped = self.core.stop();
+        if still {
             self.folder.handle().fault(format!(
                 "rmux -L {} still answers after kill-server ({:?}); nothing was signalled",
                 self.socket,

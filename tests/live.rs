@@ -2957,7 +2957,15 @@ exec claude --dangerously-skip-permissions
         let Some(mut live) = Live::human(mux) else {
             return;
         };
-        let socket = live.dir.join("h.sock");
+        // The core's own endpoint (its private XDG_RUNTIME_DIR and session): no HC_SOCKET names it.
+        let link = live
+            .server
+            .core
+            .as_ref()
+            .unwrap()
+            .link()
+            .expect("a started core");
+        let socket = crate::support::teardown::CoreLink::endpoint(link.as_ref());
         assert!(
             live.server.core.as_mut().unwrap().stop(),
             "{mux:?}: core stop"

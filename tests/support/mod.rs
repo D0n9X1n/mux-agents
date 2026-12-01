@@ -661,7 +661,6 @@ impl Server {
         if self.killed {
             return;
         }
-        let core_stopped = self.core.as_mut().is_none_or(|core| core.stop());
         self.killed = true;
         let sessions = self.sessions();
         let descendants = if self.start.is_some() && start_of(self.pid) == self.start {
@@ -683,6 +682,8 @@ impl Server {
             }
             std::thread::sleep(POLL);
         };
+        // Only now the core: nothing of the server is left to run hc, and every hc verb may start a core again.
+        let core_stopped = self.core.as_mut().is_none_or(|core| core.stop());
         let refused = teardown::reach(&self.socket) == teardown::Reach::Refused;
         if !left.is_empty() || !refused {
             let why = format!(
