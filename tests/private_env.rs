@@ -22,6 +22,20 @@ fn the_native_context_locks_under_the_root_its_children_get() {
             .map(std::path::PathBuf::from),
         Some(private_env::test_locks(&dir))
     );
+    // The rest of its environment is the private one too: no profile, XDG, hc, multiplexer or state variable of the
+    // runner, a private HOME and XDG_RUNTIME_DIR, and its home is the private HOME.
+    let home = dir.join("home");
+    assert_eq!(ctx.home, home);
+    assert_eq!(ctx.env.get("HOME"), home.to_str());
+    assert_eq!(ctx.env.get("XDG_RUNTIME_DIR"), dir.join("run").to_str());
+    let kept: Vec<&str> = ctx
+        .env
+        .iter()
+        .map(|(k, _)| k)
+        .filter(|k| private_env::ruled_out(k))
+        .filter(|k| !["HOME", "XDG_RUNTIME_DIR", "HC_SESSION"].contains(k))
+        .collect();
+    assert_eq!(kept, Vec::<&str>::new());
 }
 
 /// Set only on the copy of a test `rerun` starts: that copy runs the test's body.
