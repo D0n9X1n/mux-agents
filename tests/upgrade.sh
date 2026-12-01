@@ -38,6 +38,24 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
+
+# private_run <folder> <command...>: runs <command> with a private HOME, XDG_RUNTIME_DIR and a random HC_SESSION under
+# <folder>, and without any HC_*, TMUX, TMUX_PANE, RMUX, MUX_AGENTS_STATE, CLAUDE_JOB_DIR or MUX_AGENTS_BIN of this
+# shell in any case (mux-agent reads them so), so the run never reaches the caller's hc core or multiplexer.
+private_run() {
+  pr_dir=$1
+  shift
+  mkdir -p "$pr_dir/home" "$pr_dir/run" && chmod 700 "$pr_dir/run" || return 2
+  pr_hex=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+  pr_names=$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' \
+    | grep -i -E '^(HC_[A-Za-z0-9_]*|TMUX|TMUX_PANE|RMUX|MUX_AGENTS_STATE|CLAUDE_JOB_DIR|MUX_AGENTS_BIN)$')
+  (
+    for pr_name in $pr_names; do unset "$pr_name"; done
+    HOME="$pr_dir/home" XDG_RUNTIME_DIR="$pr_dir/run" HC_SESSION="mt-$pr_hex"
+    export HOME XDG_RUNTIME_DIR HC_SESSION
+    exec "$@"
+  )
+}
 skip() { pass=$((pass + 1)); echo "skip $1: $2"; }
 
 # The host binary, built with the real HOME (cargo and rustup live there).
@@ -120,7 +138,7 @@ claude_installed() { jq -r ".plugins[\"mux-agents@mux-agents\"][0].$1" "$plugins
 check_copy() {
   manifest=$(jq -r .version "$3/.claude-plugin/plugin.json" 2>/dev/null)
   got_sha=$(sha "$3/scripts/bin/$os-$arch/mux-agent" 2>/dev/null)
-  out=$(sh "$3/scripts/mux-agent" list 2>&1)
+  out=$(private_run "$tmp/private" sh "$3/scripts/mux-agent" list 2>&1)
   rc=$?
   case $out in '{"ok":false,'*'"check":"endpoint"'*) shape=endpoint ;; *) shape=other ;; esac
   if [ "$4" = "$2" ] && [ "$manifest" = "$2" ] && [ "$got_sha" = "$want_sha" ] && [ ! -e "$3/target" ] \

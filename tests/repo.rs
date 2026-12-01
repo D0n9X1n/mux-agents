@@ -6458,3 +6458,67 @@ fn every_script_run_of_the_shim_takes_the_private_env() {
     }
     assert_eq!(found, Vec::<String>::new());
 }
+
+/// The `private_run` function of sh `text`: from its comment block's first line to the line `}` that ends it.
+fn private_run_fn(text: &str) -> String {
+    let start = text
+        .find("# private_run <folder>")
+        .expect("the script defines private_run");
+    let end = text[start..].find("\n}\n").expect("private_run ends") + start + 3;
+    text[start..end].to_string()
+}
+
+// The scripts' runner, run around `env` only (no mux-agent, no hc): no HC_* or multiplexer variable of the caller
+// survives in any case, and HOME, XDG_RUNTIME_DIR and HC_SESSION are private. Both scripts define the same one.
+#[cfg(unix)]
+#[test]
+fn the_scripts_private_runner_drops_the_callers_hc_and_mux_variables() {
+    let release = private_run_fn(&repo_file("tests/release.sh"));
+    assert_eq!(release, private_run_fn(&repo_file("tests/upgrade.sh")));
+    let dir = std::env::temp_dir().join(mux_agent::util::fixture_name("mxr-"));
+    std::fs::create_dir(&dir).unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("{release}\nprivate_run \"$1\" /usr/bin/env"))
+        .arg("sh")
+        .arg(&dir)
+        .env("HC_SOCKET", "/elsewhere/h.sock")
+        .env("HC_SESSION", "planted")
+        .env("hc_terminal_id", "lower")
+        .env("tmux", "/elsewhere/t,1,0")
+        .env("TMUX_PANE", "%1")
+        .env("Rmux", "/elsewhere/r")
+        .env("MUX_AGENTS_BIN", "/elsewhere/bin")
+        .env("Claude_Job_Dir", "/elsewhere/job")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{out:?}");
+    let vars: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let get = |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+    let leaked: Vec<_> = vars
+        .iter()
+        .filter(|(k, _)| {
+            let up = k.to_ascii_uppercase();
+            (up.starts_with("HC_") && *k != "HC_SESSION")
+                || [
+                    "TMUX",
+                    "TMUX_PANE",
+                    "RMUX",
+                    "MUX_AGENTS_BIN",
+                    "CLAUDE_JOB_DIR",
+                ]
+                .contains(&up.as_str())
+        })
+        .collect();
+    assert_eq!(leaked, Vec::<&(&str, &str)>::new());
+    let session = get("HC_SESSION").unwrap_or_default();
+    assert!(
+        session.len() == 15 && session.starts_with("mt-"),
+        "{session}"
+    );
+    let under = |sub: &str| dir.join(sub).display().to_string();
+    assert_eq!(get("HOME"), Some(under("home").as_str()));
+    assert_eq!(get("XDG_RUNTIME_DIR"), Some(under("run").as_str()));
+}
