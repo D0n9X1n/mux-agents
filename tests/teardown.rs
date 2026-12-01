@@ -924,7 +924,7 @@ fn a_core_that_starts_again_after_its_stop_keeps_the_folder_naming_it() {
     // The proof's two reads see pid 7; every read after its stop sees pid 9, a core started again.
     let core = FakeCore::new(&w.log, vec![status(7)]);
     *core.after_stop.lock().unwrap() = status(9);
-    root.handle().core(core);
+    root.handle().core(core.clone());
     let why = kept(&root.release());
     assert!(why.contains("pid 9") && why.contains("h.sock"), "{why}");
     assert!(root.path().is_dir());
@@ -942,5 +942,7 @@ fn a_core_that_starts_again_after_its_stop_keeps_the_folder_naming_it() {
         seen[stops[1]..].contains(&"exited 9".to_string()),
         "{seen:?}"
     );
-    std::mem::forget(root);
+    // Once nothing answers there any more, the folder goes: this test leaves nothing behind.
+    *core.after_stop.lock().unwrap() = Ok(None);
+    assert_eq!(root.release(), Verdict::Gone);
 }
