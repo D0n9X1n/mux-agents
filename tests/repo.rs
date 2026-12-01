@@ -6880,3 +6880,36 @@ fn package_refuses_a_binary_not_built_for_release() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(got, [true, false, false, false]);
 }
+
+/// In release workflow `text`: each place a shipped binary must be checked for the release build marker that is not.
+/// The build job checks its package right after packaging it, and publish checks every binary before assembling them.
+fn release_check_findings(text: &str) -> Vec<String> {
+    let _ = text;
+    Vec::new()
+}
+
+#[test]
+fn every_shipped_binary_is_checked_for_the_release_build_marker() {
+    let build = "      - name: Package\n        run: sh scripts/release/package.sh --target \"$TARGET\" --out package\n\
+        \x20     - name: Release build marker\n        run: MUX_PACKAGE_LIB=1 . scripts/release/package.sh && check_build package/$OS-$ARCH/mux-agent*\n";
+    let publish = "          chmod 0755 scripts/bin/*/mux-agent*\n          for f in scripts/bin/*/mux-agent*; do (MUX_PACKAGE_LIB=1 . scripts/release/package.sh && check_build \"$f\") || exit 1; done\n          sh scripts/release/package.sh --assemble scripts/bin\n";
+    assert_eq!(
+        release_check_findings(&format!("{build}{publish}")),
+        Vec::<String>::new()
+    );
+    // Planted: no check after packaging, and none before assembling.
+    let unchecked_build = "      - name: Package\n        run: sh scripts/release/package.sh --target \"$TARGET\" --out package\n";
+    let unchecked_publish = "          chmod 0755 scripts/bin/*/mux-agent*\n          sh scripts/release/package.sh --assemble scripts/bin\n";
+    assert_eq!(
+        release_check_findings(&format!("{unchecked_build}{publish}")).len(),
+        1
+    );
+    assert_eq!(
+        release_check_findings(&format!("{build}{unchecked_publish}")).len(),
+        1
+    );
+    assert_eq!(
+        release_check_findings(&repo_file(".github/workflows/release.yml")),
+        Vec::<String>::new()
+    );
+}
