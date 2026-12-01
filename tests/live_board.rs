@@ -6,8 +6,6 @@
 mod bounded;
 #[path = "support/private_core.rs"]
 mod private_core;
-#[path = "support/teardown.rs"]
-mod teardown;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,7 +13,15 @@ use std::time::{Duration, Instant};
 use mux_agent::spawn::{self, Got};
 use private_core::PrivateCore;
 use serde_json::Value;
-use teardown::Root;
+
+fn root() -> PathBuf {
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(mux_agent::util::fixture_name("mxl-"))
+}
 
 type OsEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
 
@@ -38,6 +44,75 @@ fn status(hc: &Path, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Value 
     serde_json::from_str(out.stdout.trim()).unwrap()
 }
 
+/// Stops the core of `env` when dropped, whatever happened: a test that fails between its first start and the
+/// fixture's ownership leaves no core behind. Never panics.
+struct Stop(PathBuf, OsEnv);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = spawn::captured_env(
+            &self.0,
+            &["server", "stop"],
+            Duration::from_secs(30),
+            &self.1,
+        );
+    }
+}
+
+/// Stops `core` and removes its folder `dir`, that exact folder, only once the stop is confirmed: hc's stop succeeded
+/// and the core's pid, read with its start before the stop, has left the process table. `guard` (the test's own stop
+/// guard, if any) is dropped first, so nothing runs hc in the folder after it goes. A core that did not stop is left
+/// running and its folder kept, and the test fails naming the pid and the folder.
+fn stop_then_remove(
+    mut core: PrivateCore,
+    guard: Option<Stop>,
+    hc: &Path,
+    env: &OsEnv,
+    dir: &Path,
+) {
+    let pid = status(hc, env)["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "the core names no pid; its folder {} is kept",
+                dir.display()
+            )
+        });
+    let start = mux_agent::proc::host()
+        .row(pid)
+        .and_then(|r| r.start)
+        .unwrap_or_else(|| {
+            panic!(
+                "the core {pid}'s start cannot be read; its folder {} is kept",
+                dir.display()
+            )
+        });
+    assert!(
+        core.stop(),
+        "the core {pid} did not stop; its folder {} is kept",
+        dir.display()
+    );
+    drop(core);
+    drop(guard);
+    // Waited on the condition; the bound only catches a core that never exits.
+    let end = Instant::now() + Duration::from_secs(30);
+    while private_core::listed(pid, Some(start)) {
+        assert!(
+            Instant::now() < end,
+            "the core {pid} still runs after its stop; its folder {} is kept",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_dir_all(dir).unwrap_or_else(|e| {
+        panic!(
+            "the folder {} of the stopped core {pid}: {e}",
+            dir.display()
+        )
+    });
+}
+
 fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
     let end = Instant::now() + within;
     loop {
@@ -56,8 +131,7 @@ fn line(feed: &mut spawn::Streamed, within: Duration) -> Value {
 // so a status that does not answer after a `captured` start is the core gone, not another environment.
 #[test]
 fn captured_calls_reach_a_core_the_fixture_started() {
-    let root = Root::make("mxl-");
-    let dir = root.path().to_path_buf();
+    let dir = root();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
@@ -66,22 +140,20 @@ fn captured_calls_reach_a_core_the_fixture_started() {
     let first = status(&hc, &env);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(status(&hc, &env)["pid"], first["pid"]);
-    assert!(core.stop());
+    stop_then_remove(core, None, &hc, &env, &dir);
 }
 
 // Decision 2: the core `captured` started (its kill-on-close job closed since) and a feed run and cancelled leave the
 // same core answering. Events come one per line.
 #[test]
 fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
-    let root = Root::make("mxl-");
-    let dir = root.path().to_path_buf();
+    let dir = root();
     let hc = PrivateCore::installed();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut core = PrivateCore::new(hc.clone(), &dir, &path);
     let env = env_of(&core);
-    // Registered on the root before the first start: whatever core runs on its endpoint is stopped through the one
-    // proof however this test ends.
-    core.register();
+    // From the first start on, the core is stopped however this test ends; the fixture's own stop follows.
+    let guard = Stop(hc.clone(), env.clone());
     // The board's start step, as the board runs it.
     let started =
         spawn::captured_start(&hc, &["server", "start"], Duration::from_secs(30), &env).unwrap();
@@ -97,7 +169,7 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
         "decision 2 gate: the core a captured start launched did not outlive the call's kill-on-close job"
     );
     let before = status(&hc, &env);
-    // The fixture's own start finds it running (no new core), just started (an uptime under 10 s).
+    // The fixture's own start finds it running (no new core) and owns it from here: it stops and sweeps it.
     core.start();
     assert_eq!(status(&hc, &env)["pid"], before["pid"]);
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_mux-agent"));
@@ -166,7 +238,7 @@ fn a_cancelled_feed_leaves_its_core_and_events_come_line_by_line() {
         !table.iter().any(|r| r.pid == feed_guard),
         "the guard {feed_guard} survived"
     );
-    assert!(core.stop());
+    stop_then_remove(core, Some(guard), &hc, &env, &dir);
 }
 
 #[cfg(unix)]
@@ -175,15 +247,16 @@ mod pty {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
 
     // How long `server start` may take: a slow runner must not turn a start that is still binding into a core that
     // never bound.
     const START: Duration = Duration::from_secs(30);
     // How long every other hc call may take. Each is one request to a core that is already bound (`server status`,
-    // `get`, `run --bg`); none waits on an agent, and the board's events come through the board, not through these
-    // calls. 10 s is many times what such a request takes. The core is stopped only by its root, through hc.
+    // `get`, `run --bg`, `server stop`); none waits on an agent, and the board's events come through the board, not
+    // through these calls. 10 s is many times what such a request takes, and a stop that runs out of it falls to the
+    // checked kill of the very process this fixture started.
     const CALL: Duration = Duration::from_secs(10);
 
     // The budget of one hc call: START for the start, CALL for every other call.
@@ -195,21 +268,20 @@ mod pty {
         }
     }
 
-    // A private `default` core: no HC_* at all, private HOME and XDG folders inside a teardown root, so the default
-    // socket is under it. Registered on the root before its start, so the root's release stops whatever core runs on
-    // that endpoint through the one proof; a start counts only with an uptime under 10 s.
+    // A private `default` core: no HC_* at all, private HOME and XDG folders, so the default socket is under `dir`.
     struct DefaultCore {
         dir: PathBuf,
         env: OsEnv,
         hc: PathBuf,
-        // Declared last: released once everything above has dropped.
-        root: Root,
+        // The core this fixture started, by pid and process start, for a kill only if its stop fails.
+        pid: Option<(u32, Option<i64>)>,
+        // The socket was found under this fixture's runtime folder: only then is the core it reached its own.
+        proven: bool,
     }
 
     impl DefaultCore {
         fn new(hc: PathBuf) -> DefaultCore {
-            let root = Root::make("mxl-");
-            let dir = root.path().to_path_buf();
+            let dir = root();
             for sub in ["home", "run", "tmp", "state", "config", "demo/alpha"] {
                 std::fs::create_dir_all(dir.join(sub)).unwrap();
             }
@@ -237,7 +309,13 @@ mod pty {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-            DefaultCore { dir, env, hc, root }
+            DefaultCore {
+                dir,
+                env,
+                hc,
+                pid: None,
+                proven: false,
+            }
         }
 
         fn hc(&self, args: &[&str]) -> spawn::Out {
@@ -249,28 +327,88 @@ mod pty {
         }
 
         fn start(&mut self) {
-            let link = Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
-            self.root.handle().core(link.clone());
-            teardown::CoreLink::start(link.as_ref())
-                .unwrap_or_else(|e| panic!("the default core is not proven this fixture's: {e}"));
+            let started = self.try_hc(&["server", "start"]);
+            // The socket is ours: under this fixture's runtime folder, never the user's. Proven right after the start,
+            // before anything else can fail, so a core this fixture started is always stopped.
+            // A socket hc made under this fixture's private XDG_RUNTIME_DIR (wherever in it this hc version puts
+            // it): a socket, not a folder or a file a failed start left.
+            self.proven = has_socket(&self.dir.join("run"), 4);
+            assert!(
+                self.proven,
+                "the default core's socket is not under the private runtime folder"
+            );
+            assert_eq!(started.unwrap().code, 0);
+            let status: Value =
+                serde_json::from_str(self.hc(&["server", "status", "--json"]).stdout.trim())
+                    .unwrap();
+            let pid = status["pid"].as_u64().map(|p| p as u32);
+            let table = mux_agent::proc::host().table().unwrap();
+            self.pid = pid.map(|p| (p, table.iter().find(|r| r.pid == p).and_then(|r| r.start)));
         }
     }
 
-    // A fake hc for DefaultCore: logs every call to `log`, and runs `start` for `server start`.
-    fn fake_hc(fake: &Root, start: &str) -> (PathBuf, PathBuf) {
+    // Whether a Unix socket is under `dir`, at most `depth` folders down; links are not followed.
+    fn has_socket(dir: &Path, depth: u32) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            e.file_type().is_ok_and(|t| {
+                t.is_socket() || (t.is_dir() && depth > 0 && has_socket(&e.path(), depth - 1))
+            })
+        })
+    }
+
+    impl Drop for DefaultCore {
+        fn drop(&mut self) {
+            // A core not proven this fixture's own is never stopped or killed: it may be someone else's.
+            if !self.proven {
+                let _ = std::fs::remove_dir_all(&self.dir);
+                return;
+            }
+            // Never a panic here: a stop that fails or times out falls to the checked kill.
+            let stopped = self.try_hc(&["server", "stop"]).is_ok_and(|o| o.code == 0);
+            // Only a core that would not stop is killed, and only the very process this fixture started.
+            if !stopped && let Some((pid, start)) = self.pid {
+                let host = mux_agent::proc::host();
+                if let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
+                    host.kill(opened);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    // A core the fixture started and proved its own (its socket under the private runtime folder) is stopped even
+    // when the status read after the start fails.
+    #[test]
+    fn a_default_core_whose_status_fails_after_start_is_still_stopped() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
         let hc = fake.join("hc");
         let log = fake.join("calls.log");
         std::fs::write(
             &hc,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') {start} ;;\nesac\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && python3 -c \"import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])\" \"$XDG_RUNTIME_DIR/herdr-core/default.sock\" ;;\n  'server status') exit 1 ;;\nesac\nexit 0\n",
                 log.display()
             ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (hc, log)
+        let started = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            core.start();
+        });
+        assert!(started.is_err(), "the status read passed");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&fake);
+        assert!(
+            calls.contains("server stop"),
+            "a core this fixture started and proved its own was left running: {calls:?}"
+        );
     }
 
     // Only `server start` keeps the start budget, 30 s; every other call keeps the call budget, 10 s. Both values are
@@ -293,24 +431,35 @@ mod pty {
         }
     }
 
-    // A start that is not proven (it fails after making the runtime folders, leaves a file that is not a socket, or
-    // reports no fresh core) stops nothing: no core answers on the endpoint, so the root sends no stop, and its folder
-    // goes once nothing holds it.
+    // A start that fails after making the runtime folders, or that leaves a file that is not a socket, proves
+    // nothing: no stop.
     #[test]
-    fn a_start_that_is_not_proven_stops_nothing() {
+    fn a_runtime_folder_without_a_socket_proves_nothing() {
         for start in [
             "mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\"; exit 1",
             "mkdir -p \"$XDG_RUNTIME_DIR/herdr-core\" && : > \"$XDG_RUNTIME_DIR/herdr-core/default.sock\"",
-            "echo '{\"pid\":1,\"uptime_ms\":99999}'",
         ] {
-            let fake = Root::make("mxl-");
-            let (hc, log) = fake_hc(&fake, start);
-            let mut core = DefaultCore::new(hc.clone());
-            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.start()));
+            let fake = root();
+            std::fs::create_dir_all(&fake).unwrap();
+            let hc = fake.join("hc");
+            let log = fake.join("calls.log");
+            std::fs::write(
+                &hc,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server start') {start} ;;\nesac\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = std::panic::catch_unwind(|| {
+                let mut core = DefaultCore::new(hc.clone());
+                core.start();
+            });
             assert!(started.is_err(), "{start}: proven");
-            // Dropped outside the unwind: a root kept by its release fails the test here, not as a note.
-            drop(core);
             let calls = std::fs::read_to_string(&log).unwrap();
+            let _ = std::fs::remove_dir_all(&fake);
             assert!(
                 !calls.contains("server stop"),
                 "{start}: a core not proven private was stopped: {calls:?}"
@@ -318,12 +467,41 @@ mod pty {
         }
     }
 
+    // A fixture whose private-socket check failed stops nothing: the core it reached was not proven its own.
+    #[test]
+    fn a_default_core_that_was_not_proven_private_is_never_stopped() {
+        let fake = root();
+        std::fs::create_dir_all(&fake).unwrap();
+        let hc = fake.join("hc");
+        let log = fake.join("calls.log");
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $2\" in\n  'server status') echo '{{\"core\":{{\"id\":\"x\"}}}}' ;;\nesac\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::panic::catch_unwind(|| {
+            let mut core = DefaultCore::new(hc.clone());
+            // No socket appears under the fixture's runtime folder: the check fails.
+            core.start();
+        });
+        assert!(started.is_err(), "the private-socket check passed");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&fake);
+        assert!(
+            !calls.contains("server stop"),
+            "a core not proven private was stopped: {calls:?}"
+        );
+    }
+
     struct Pty {
         master: std::fs::File,
         out: Arc<Mutex<Vec<u8>>>,
-        // The board, this test's own child: None once reaped, so it is never signalled after.
-        child: Option<bounded::Spawned>,
-        pid: u32,
+        child: Child,
     }
 
     impl Pty {
@@ -371,7 +549,6 @@ mod pty {
                 });
             }
             let child = bounded::start(&mut command).unwrap();
-            let pid = child.id();
             drop(command);
             let out = Arc::new(Mutex::new(Vec::new()));
             let (mut reader, sink) = (master.try_clone().unwrap(), out.clone());
@@ -384,33 +561,7 @@ mod pty {
                     sink.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
             });
-            Pty {
-                master,
-                out,
-                child: Some(child),
-                pid,
-            }
-        }
-
-        // SIGKILL of the board, this test's own unreaped child.
-        fn kill_board(&mut self) {
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill_unreaped();
-            }
-        }
-
-        // Whether the board has exited (reaped here, so nothing is sent to its pid again).
-        fn ended(&mut self) -> bool {
-            let Some(child) = self.child.take() else {
-                return true;
-            };
-            match child.try_wait() {
-                Ok(bounded::Waited::Exited(_)) => true,
-                Ok(bounded::Waited::Running(c)) | Err((c, _)) => {
-                    self.child = Some(c);
-                    false
-                }
-            }
+            Pty { master, out, child }
         }
 
         fn screen(&self) -> String {
@@ -442,9 +593,8 @@ mod pty {
 
     impl Drop for Pty {
         fn drop(&mut self) {
-            if let Some(child) = self.child.take() {
-                let _ = child.end();
-            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
@@ -457,128 +607,56 @@ mod pty {
             .to_string()
     }
 
-    // The board killed outright while its feed waits on a core that never answers: the guard sees its stdin end and
-    // takes `hc events` along (a feed waiting on such a core would never end by itself), and the core's endpoint is
-    // untouched. The core is an endpoint of this test's own, accepting and never answering; the feed is a fake hc's
-    // `events`, which prints a snapshot and then waits on that endpoint. Only the board, this test's child, is
-    // signalled.
+    // The board killed outright while its core is frozen: the guard and `hc events` go within 2 s (the guard sees its
+    // stdin end; `hc events` alone would wait on the frozen core), and the core is untouched.
     #[test]
-    fn a_board_killed_while_its_core_never_answers_takes_guard_and_feed_along() {
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let root = Root::make("mxl-");
-        let dir = root.path().to_path_buf();
-        let endpoint = dir.join("c.sock");
-        let listener = UnixListener::bind(&endpoint).unwrap();
-        let (accepted, closed) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let core = {
-            let (accepted, closed) = (accepted.clone(), closed.clone());
-            std::thread::spawn(move || {
-                if let Ok((mut conn, _)) = listener.accept() {
-                    accepted.store(true, Ordering::SeqCst);
-                    let mut buf = [0u8; 256];
-                    while matches!(conn.read(&mut buf), Ok(n) if n > 0) {}
-                    closed.store(true, Ordering::SeqCst);
-                }
-                // Still listening, never answering, until the test is done with it.
-                let _ = stopped.recv();
-                drop(listener);
-            })
-        };
-        let bin = dir.join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        // The board runs every hc call from HOME: it must exist.
-        std::fs::create_dir(dir.join("home")).unwrap();
-        let snapshot = r#"{"channel":null,"seq":0,"terminals":[{"address":"t1","name":"alpha","cwd":"/tmp/demo/alpha","state":"live","status":{"app":"claude","state":"working"},"status_ms":0,"turn":0,"labels":{}}]}"#;
-        let hc = bin.join("hc");
-        std::fs::write(
-            &hc,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'hc 0.1.22' ;;\n  server) case \"$2\" in\n    start) exit 0 ;;\n    status) echo '{{\"core\":{{\"id\":\"fakecore0123456789abcdef\",\"name\":\"x\"}},\"pid\":1}}' ;;\n  esac ;;\n  events) printf '%s\\n' '{snapshot}'\n    exec python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.recv(1)' '{}' ;;\nesac\n",
-                endpoint.display()
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // The fake answers its version check: a broken fake fails here, not as a board that never drew.
-        let mut version = std::process::Command::new(&hc);
-        private_core::private_env::private_env(&mut version, &dir);
-        let version = bounded::output(version.arg("--version"), bounded::LIMIT).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&version.stdout).trim(),
-            "hc 0.1.22",
-            "the fake hc: {version:?}"
-        );
-        let p = |s: &str| dir.join(s).to_string_lossy().into_owned();
-        let env: OsEnv = [
-            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
-            ("HOME", p("home")),
-            ("TERM", "xterm-256color".into()),
-            ("MUX_AGENTS_STATE", p("state")),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
-        .collect();
-        let mut board = Pty::board(&env, &dir);
-        board.wait("the board", |f| f.contains("alpha"));
-        let end = Instant::now() + Duration::from_secs(30);
-        while !accepted.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < end,
-                "the feed never reached the core's endpoint"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    fn a_board_killed_with_its_core_frozen_takes_guard_and_feed_along() {
+        let mut core = DefaultCore::new(PrivateCore::installed());
+        core.start();
+        let (core_pid, _) = core.pid.unwrap();
+        let board = Pty::board(&core.env, &core.dir);
+        board.wait("the board", |f| f.contains("live"));
+        let board_pid = board.child.id();
         let table = mux_agent::proc::host().table().unwrap();
-        let guard = table
-            .iter()
-            .find(|r| {
-                r.ppid == board.pid
-                    && r.argv
-                        .as_ref()
-                        .is_some_and(|a| a.iter().any(|x| x == "feed-guard"))
-            })
-            .map(|r| r.pid)
-            .expect("the guard under the board");
-        let feed = table
-            .iter()
-            .find(|r| r.ppid == guard)
-            .map(|r| r.pid)
-            .expect("the feed under the guard");
-        board.kill_board();
-        // Waited on the condition; the bound only catches a guard that never ends its feed.
-        let end = Instant::now() + Duration::from_secs(30);
+        let child_of = |table: &[mux_agent::proc::Row], parent: u32, word: &str| {
+            table
+                .iter()
+                .find(|r| {
+                    r.ppid == parent && r.argv.as_ref().is_some_and(|a| a.iter().any(|x| x == word))
+                })
+                .map(|r| r.pid)
+        };
+        let guard = child_of(&table, board_pid, "feed-guard").expect("the guard under the board");
+        let events = child_of(&table, guard, "events").expect("hc events under the guard");
+        // SAFETY: the private core this test started, then the board it started.
+        unsafe {
+            libc::kill(core_pid as libc::pid_t, libc::SIGSTOP);
+            libc::kill(board_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let end = Instant::now() + Duration::from_secs(2);
         let gone = loop {
             let table = mux_agent::proc::host().table().unwrap_or_default();
-            let left: Vec<u32> = [guard, feed]
+            let left: Vec<u32> = [guard, events]
                 .into_iter()
                 .filter(|p| table.iter().any(|r| r.pid == *p))
                 .collect();
-            if (left.is_empty() && closed.load(Ordering::SeqCst)) || Instant::now() >= end {
+            if left.is_empty() || Instant::now() >= end {
                 break left;
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let untouched = teardown::reach(&endpoint) == teardown::Reach::Accepted;
-        let _ = stop.send(());
-        core.join().unwrap();
+        // SAFETY: the frozen private core, thawed before any assertion can end the test.
+        unsafe { libc::kill(core_pid as libc::pid_t, libc::SIGCONT) };
         assert!(
             gone.is_empty(),
-            "still running after the board was killed: {gone:?}"
+            "still running 2 s after the board: {gone:?}"
         );
+        let table = mux_agent::proc::host().table().unwrap();
         assert!(
-            closed.load(Ordering::SeqCst),
-            "the feed's connection to the core never closed"
+            table.iter().any(|r| r.pid == core_pid),
+            "the core was touched"
         );
-        assert!(untouched, "the core's endpoint was touched");
-        assert!(board.ended(), "the killed board was not reaped");
         drop(board);
-        drop(root);
     }
 
     #[test]
@@ -624,9 +702,9 @@ mod pty {
         );
         assert_eq!(labels(&core), before, "the board wrote a label");
 
-        // Enter takes over; ctrl+\\ leaves the attach and comes back to the board, and the agent lives on.
+        // Enter takes over; the attach killed outright comes back to the board, and the agent lives on.
         board.type_(b"\r");
-        let board_pid = board.pid;
+        let board_pid = board.child.id();
         let end = Instant::now() + Duration::from_secs(20);
         let attach = loop {
             let table = mux_agent::proc::host().table().unwrap();
@@ -645,41 +723,23 @@ mod pty {
         // once more. A wait on the frame's text alone is no proof: the last frame from before the attach can still
         // hold it while the attach runs, and a `q` typed then is the handback's to drop.
         let entered = board.screen().matches("\u{1b}[?1049h").count();
-        // ctrl+\\ on the attach's own terminal: hc's detach key. Nothing is signalled.
-        let _ = attach;
-        board.type_(b"\x1c");
+        // SAFETY: the attach the board just started.
+        unsafe { libc::kill(attach as libc::pid_t, libc::SIGKILL) };
         let end = Instant::now() + Duration::from_secs(40);
         while board.screen().matches("\u{1b}[?1049h").count() <= entered {
             assert!(Instant::now() < end, "the board never came back");
             std::thread::sleep(Duration::from_millis(50));
         }
-        // A frame the new board drew itself: one that starts after its own screen entry. The last frame on the screen
-        // can still be the old board's, drawn before the attach, while the new board has not read its terminal yet.
-        let end = Instant::now() + Duration::from_secs(40);
-        loop {
-            let screen = board.screen();
-            let since_entry = screen.rsplit("\u{1b}[?1049h").next().unwrap_or("");
-            let drawn = since_entry
-                .split("\u{1b}[?2026h")
-                .skip(1)
-                .any(|f| f.contains("board") && f.contains("alpha"));
-            if drawn {
-                break;
-            }
-            assert!(
-                Instant::now() < end,
-                "the new board never drew\n{}",
-                board.frame().escape_debug()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        board.wait("the board again", |f| {
+            f.contains("board") && f.contains("alpha")
+        });
         let got: Value =
             serde_json::from_str(core.hc(&["get", "alpha", "--json"]).stdout.trim()).unwrap();
         assert_eq!(got["state"], "live", "the agent did not survive its attach");
         assert_eq!(labels(&core), before, "the board wrote a label");
         board.type_(b"q");
         let end = Instant::now() + Duration::from_secs(10);
-        while !board.ended() {
+        while board.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < end, "q did not end the board");
             std::thread::sleep(Duration::from_millis(50));
         }

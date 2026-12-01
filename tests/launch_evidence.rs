@@ -1,24 +1,28 @@
 //! Launch artifacts accompany a failed live view read.
 
-#[path = "support/bounded.rs"]
-mod bounded;
 #[path = "support/launch_evidence.rs"]
 mod launch_evidence;
-#[path = "support/teardown.rs"]
-mod teardown;
 
 #[test]
 fn failure_contains_launch_artifacts() {
-    use std::fs;
-    let root = teardown::Root::make("mxv-");
-    let base = root.path().to_path_buf();
-    let folder = base.join("agent");
+    use std::{fs, path::PathBuf};
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let t = Temp(std::env::temp_dir().join(format!(
+        "mux-evidence-{}",
+        mux_agent::util::hex_id().unwrap()
+    )));
+    let folder = t.0.join("agent");
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("launcher.json"), "launcher-exit-1").unwrap();
     fs::write(folder.join("abort.json"), "abort-reason").unwrap();
-    fs::write(base.join("client.12.json"), "client-session").unwrap();
-    fs::write(base.join("exited.12"), "exit-code-73").unwrap();
-    let err = launch_evidence::checked(&folder, &base, || panic!("missing-view")).unwrap_err();
+    fs::write(t.0.join("client.12.json"), "client-session").unwrap();
+    fs::write(t.0.join("exited.12"), "exit-code-73").unwrap();
+    let err = launch_evidence::checked(&folder, &t.0, || panic!("missing-view")).unwrap_err();
     for token in [
         "missing-view",
         "launcher.json",
@@ -35,8 +39,8 @@ fn failure_contains_launch_artifacts() {
     for file in [
         folder.join("launcher.json"),
         folder.join("abort.json"),
-        base.join("client.12.json"),
-        base.join("exited.12"),
+        t.0.join("client.12.json"),
+        t.0.join("exited.12"),
     ] {
         assert!(
             err.contains(&format!("\n{}\n", file.display())),
@@ -45,12 +49,12 @@ fn failure_contains_launch_artifacts() {
         );
     }
     let pane = 4;
-    let err = launch_evidence::checked(&folder, &base, || panic!("pane {pane} gone")).unwrap_err();
+    let err = launch_evidence::checked(&folder, &t.0, || panic!("pane {pane} gone")).unwrap_err();
     assert!(err.contains("pane 4 gone"), "formatted panic lost: {err}");
     fs::remove_file(folder.join("abort.json")).unwrap();
-    let err = launch_evidence::checked(&folder, &base, || panic!("gone")).unwrap_err();
+    let err = launch_evidence::checked(&folder, &t.0, || panic!("gone")).unwrap_err();
     assert!(err.contains("unavailable"));
-    assert_eq!(launch_evidence::checked(&folder, &base, || 23).unwrap(), 23);
+    assert_eq!(launch_evidence::checked(&folder, &t.0, || 23).unwrap(), 23);
 }
 
 #[test]

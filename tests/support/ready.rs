@@ -6,7 +6,7 @@
 #[path = "private_env.rs"]
 mod private_env;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -119,15 +119,17 @@ fn exit_code(c: &mut Command, limit: Duration) -> Option<i32> {
     crate::bounded::output(c, limit).ok()?.status.code()
 }
 
-/// A fresh folder for one test: a teardown root, made new and released by the one authority.
-fn fresh() -> crate::teardown::Root {
-    crate::teardown::Root::make("mxr-")
+/// A fresh folder for one test, under the temp dir.
+fn fresh(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mux-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 /// A fresh folder holding `bin/claude` (the fake client, named so it applies claude's rules), and its command.
-fn fake_claude() -> (crate::teardown::Root, Command) {
-    let root = fresh();
-    let dir = root.path().to_path_buf();
+fn fake_claude(tag: &str) -> (PathBuf, Command) {
+    let dir = fresh(&format!("fake-{tag}"));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     let exe = dir.join("bin").join(if cfg!(windows) {
         "claude.exe"
@@ -140,7 +142,7 @@ fn fake_claude() -> (crate::teardown::Root, Command) {
     c.current_dir(&dir)
         .env("MUX_IT_DIR", &dir)
         .env_remove("CLAUDE_CODE_SESSION_ID");
-    (root, c)
+    (dir, c)
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -157,8 +159,7 @@ fn names(dir: &Path) -> Vec<String> {
 // guard moved after publication leaves the fake running; it is killed at 10 s and the first assertion names it.
 #[test]
 fn the_fake_refuses_an_unknown_resume_before_publishing() {
-    let (root, mut c) = fake_claude();
-    let dir = root.path().to_path_buf();
+    let (dir, mut c) = fake_claude("unknown");
     // The fake refuses before any wait, so this bound only catches a hang; it is wide because a loaded CI runner can
     // take seconds to start a freshly copied binary. "At once" is what publishing nothing proves, below.
     let code = exit_code(
@@ -171,14 +172,13 @@ fn the_fake_refuses_an_unknown_resume_before_publishing() {
         "nothing published: no client record, clients.log or conversation"
     );
     assert_eq!(code, Some(1), "refused at once");
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // 4to7re item 11: a root client with no selector starts CLAUDE_CODE_SESSION_ID's conversation (Live::agent's root).
 #[test]
 fn the_fake_root_starts_its_session_conversation() {
-    let (root, mut c) = fake_claude();
-    let dir = root.path().to_path_buf();
+    let (dir, mut c) = fake_claude("root");
     std::fs::write(dir.join("quit"), "").unwrap();
     let code = exit_code(
         c.env("CLAUDE_CODE_SESSION_ID", "root-sid"),
@@ -195,14 +195,13 @@ fn the_fake_root_starts_its_session_conversation() {
         .map(|l| l.split(' ').nth(1).unwrap_or(""))
         .collect();
     assert_eq!(words, ["start"], "{text}");
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // final item 7, PM call 26: a conversation counts only with a whole line; a created, unwritten file or a torn line does not.
 #[test]
 fn a_conversation_is_recorded_only_by_a_whole_line() {
-    let root = fresh();
-    let dir = root.path().to_path_buf();
+    let dir = fresh("ready-conv");
     let at = dir.join("conversation.s1.log");
     assert!(!recorded(&dir, "s1"), "no file");
     std::fs::write(&at, "").unwrap();
@@ -211,15 +210,14 @@ fn a_conversation_is_recorded_only_by_a_whole_line() {
     assert!(!recorded(&dir, "s1"), "a torn line");
     std::fs::write(&at, "41 start\n").unwrap();
     assert!(recorded(&dir, "s1"), "a whole line");
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // PM call 26: a member is commandable only with a whole client.json of its generation; a pre-lifecycle record waits
 // for none.
 #[test]
 fn a_member_is_proven_only_by_a_whole_client_record() {
-    let root = fresh();
-    let member = root.path().to_path_buf();
+    let member = fresh("ready-proof");
     let gen0 = member.join("gens").join("0");
     std::fs::create_dir_all(&gen0).unwrap();
     assert!(proven(&member, 0).is_none(), "no file");
@@ -243,15 +241,14 @@ fn a_member_is_proven_only_by_a_whole_client_record() {
         None,
         "a pre-lifecycle record waits for none"
     );
-    drop(root);
+    let _ = std::fs::remove_dir_all(&member);
 }
 
 // Checklist 11: a member folder with no record, a torn record, or a lifecycle record without its client.json keeps
 // `wait_member` waiting; it returns the proof once both are whole, and returns at once for a pre-lifecycle record.
 #[test]
 fn a_member_waits_for_a_whole_record_and_its_proof() {
-    let root = fresh();
-    let member = root.path().to_path_buf();
+    let member = fresh("ready-wait");
     assert_eq!(look(&member), Look::Waiting, "no record");
     std::fs::write(member.join("record.json"), r#"{"lifecycle":1,"gen"#).unwrap();
     assert_eq!(look(&member), Look::Waiting, "a torn record");
@@ -287,5 +284,5 @@ fn a_member_waits_for_a_whole_record_and_its_proof() {
         None,
         "a pre-lifecycle record waits for none"
     );
-    drop(root);
+    let _ = std::fs::remove_dir_all(&member);
 }

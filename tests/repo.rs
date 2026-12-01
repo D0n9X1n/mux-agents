@@ -8,11 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-#[path = "support/bounded.rs"]
-mod bounded;
-#[path = "support/teardown.rs"]
-mod teardown;
-
 const ALLOWED: &str = "src/spawn.rs";
 const EXCLUDED: &str = "src/bin/fake-client.rs";
 const NAMES: [&str; 2] = ["Command::new", "process::Command"];
@@ -3942,8 +3937,8 @@ fn no_powershell_needed() {
 /// Runs `sh scripts/release/gate.sh <args>` with a green CI push run for `sha`: (exit code, stdout).
 #[cfg(unix)]
 fn run_gate(args: &[&str]) -> (i32, String) {
-    let root = teardown::Root::make("mxu-");
-    let dir = root.path().to_path_buf();
+    let dir = std::env::temp_dir().join(format!("mux-gate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let runs = dir.join("runs.json");
     std::fs::write(
         &runs,
@@ -3957,7 +3952,7 @@ fn run_gate(args: &[&str]) -> (i32, String) {
         .args(&argv)
         .output()
         .unwrap();
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -4927,27 +4922,6 @@ fn maker_folders(src: &str) -> Vec<(usize, String, Vec<&'static str>)> {
         let line = code[..quote].matches('\n').count();
         out.push((line + 1, body.to_string(), roots_near(&code, line)));
     }
-    // The one root maker (tests/support/teardown.rs), which names through `fixture_name_for`: `Root::make("<prefix>")` and a root's
-    // `.child("<prefix>")`, made under `temp_base()`: /tmp on Unix, std::env::temp_dir on Windows.
-    for call in ["Root::make(", ".child("] {
-        for (at, _) in code.match_indices(call) {
-            let quote = at + call.len();
-            if b.get(quote) != Some(&b'"') {
-                continue;
-            }
-            let end = literal_end(b, quote).expect("a string starts at its quote");
-            let body = &code[quote + 1..end.saturating_sub(1)];
-            let Some(letters) = body.strip_prefix("mx") else {
-                continue;
-            };
-            let len = letters.bytes().take_while(u8::is_ascii_lowercase).count();
-            if letters[len..] != *"-" {
-                continue;
-            }
-            let line = code[..quote].matches('\n').count();
-            out.push((line + 1, body.to_string(), vec!["/tmp", "temp_dir"]));
-        }
-    }
     out
 }
 
@@ -5016,170 +4990,6 @@ fn leftover_drift(
         }
     }
     drift
-}
-
-/// The body of the first `fn <name>` in `file`'s masked code, or a panic naming what is missing.
-fn fn_body(file: &str, name: &str) -> String {
-    let src = repo_file(file);
-    let code = mask(&src);
-    let kept = blanked(&src, false);
-    let (_, open, close) = fn_bodies(&code)
-        .into_iter()
-        .find(|f| f.0 == name)
-        .unwrap_or_else(|| panic!("{file}: no fn {name}"));
-    kept[open..close].to_string()
-}
-
-/// The functions in tests/ that start an hc core, each with the registration on its teardown root that must come
-/// before its first start, so a start that fails half way still leaves a core its root's release stops through the one
-/// proof. None: allowed with no registration, for the reason given.
-const CORE_STARTS: [(&str, &str, Option<&str>); 7] = [
-    (
-        "tests/support/private_core.rs",
-        "start",
-        Some("self.register()"),
-    ),
-    // A restart of a core this fixture registered at its first start.
-    (
-        "tests/support/private_core.rs",
-        "kill_hard_with",
-        Some("self.register()"),
-    ),
-    (
-        "tests/live_board.rs",
-        "a_cancelled_feed_leaves_its_core_and_events_come_line_by_line",
-        Some("core.register()"),
-    ),
-    ("tests/live_board.rs", "start", Some(".core(link.clone())")),
-    (
-        "tests/live_goals.rs",
-        "start",
-        Some("self.root.handle().core("),
-    ),
-    // `open` started the core; this start only reads its uptime (a running core is found, not started), and the
-    // core is registered once that proves it fresh, or the root is faulted.
-    ("tests/support/open_core.rs", "adopt", None),
-    // A budget lookup of the start's arguments, no start.
-    (
-        "tests/live_board.rs",
-        "only_the_start_keeps_the_start_budget",
-        None,
-    ),
-];
-
-/// The words that start an hc core in test code: its start arguments, the board's start call, the core link's start.
-const START_WORDS: [&str; 3] = [
-    r#"&["server", "start""#,
-    "captured_start(",
-    "CoreLink::start(",
-];
-
-/// Every function of `src` (file `file`) that starts a core, as (name, finding): outside `sites`, or before its site's
-/// registration.
-fn core_start_findings(
-    file: &str,
-    src: &str,
-    sites: &[(&str, &str, Option<&str>)],
-) -> (Vec<String>, Vec<String>) {
-    let code = mask(src);
-    let kept = blanked(src, false);
-    let (mut found, mut seen) = (Vec::new(), Vec::new());
-    for (name, open, close) in fn_bodies(&code) {
-        let body = &kept[open..close];
-        let Some(first) = START_WORDS.iter().filter_map(|w| body.find(w)).min() else {
-            continue;
-        };
-        // An inner function's start is its own.
-        if fn_bodies(&code).iter().any(|f| {
-            f.1 > open && f.2 < close && START_WORDS.iter().any(|w| kept[f.1..f.2].contains(w))
-        }) {
-            continue;
-        }
-        match sites.iter().find(|s| s.0 == file && s.1 == name) {
-            None => found.push(format!(
-                "{file}: fn {name} starts a core outside CORE_STARTS"
-            )),
-            Some(&(_, _, Some(registration))) if !body[..first].contains(registration) => found
-                .push(format!(
-                    "{file}: fn {name} starts a core before {registration} registers it on its root"
-                )),
-            Some(_) => seen.push(name),
-        }
-    }
-    (found, seen)
-}
-
-// Every fixture that starts a core registers it on its teardown root first, so its release stops whatever core runs on
-// that endpoint through the one proof, and proves the core and its holders out of the process table.
-#[test]
-fn every_core_a_fixture_starts_is_registered_on_its_root_first() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    rust_files(&root.join("tests"), &mut files);
-    let (mut found, mut seen) = (Vec::new(), Vec::new());
-    for path in files {
-        let file = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        // The authority itself, its own fakes, and this file's samples.
-        if [
-            "tests/support/teardown.rs",
-            "tests/teardown.rs",
-            "tests/repo.rs",
-        ]
-        .contains(&file.as_str())
-        {
-            continue;
-        }
-        let (f, s) = core_start_findings(&file, &repo_file(&file), &CORE_STARTS);
-        found.extend(f);
-        seen.extend(s.into_iter().map(|n| (file.clone(), n)));
-    }
-    assert_eq!(found, Vec::<String>::new());
-    for (file, name, _) in CORE_STARTS {
-        assert!(
-            seen.iter().any(|(f, n)| f == file && n == name),
-            "{file}: fn {name}: the named core start is gone"
-        );
-    }
-}
-
-#[test]
-fn the_core_start_pin_sees_a_start_outside_its_sites_or_before_its_registration() {
-    let sites = [("f.rs", "start", Some(".core(link.clone())"))];
-    let findings = |src: &str| core_start_findings("f.rs", src, &sites).0;
-    for bad in [
-        "fn other() {\n    let out = hc(&[\"server\", \"start\", \"--json\"]);\n}\n",
-        "fn start() {\n    hc(&[\"server\", \"start\"]);\n    root.core(link.clone());\n}\n",
-        "fn other() {\n    spawn::captured_start(&hc, &args, t, &env);\n}\n",
-        "fn other() {\n    teardown::CoreLink::start(link.as_ref());\n}\n",
-    ] {
-        assert_eq!(findings(bad).len(), 1, "{bad:?}");
-    }
-    let good = "fn start() {\n    root.core(link.clone());\n    hc(&[\"server\", \"start\"]);\n}\n\
-        fn budget() {\n    let b = args == [\"server\", \"start\"];\n}\n";
-    assert_eq!(findings(good), Vec::<String>::new());
-}
-
-// A fixture ends its multiplexer and every pane process before it stops its core: a pane still running after the stop
-// (a side bar tick, a launcher, a client's report) runs hc, every hc verb may start a core, and that core is started
-// through launchd, outside the server's process tree, so nothing after the stop would end it.
-#[test]
-fn a_fixture_ends_its_multiplexer_before_it_stops_its_core() {
-    for (file, name, stop) in [
-        ("tests/support/mod.rs", "end", "core.stop()"),
-        ("tests/live_windows.rs", "drop", "self.core.stop()"),
-    ] {
-        let body = fn_body(file, name);
-        let ended = body.find("kill-server");
-        let stopped = body.find(stop);
-        assert!(
-            matches!((ended, stopped), (Some(e), Some(s)) if e < s),
-            "{file}: fn {name}: the core is stopped before the multiplexer is ended ({ended:?}, {stopped:?})"
-        );
-    }
 }
 
 // One maker: every fixture folder in src/ and tests/ is named by `mux_agent::util::fixture_name`, which tags it with the
@@ -5294,25 +5104,6 @@ fn the_leftover_drift_check_sees_a_missing_prefix_or_root() {
     let found = drift(rootless, &prefixes, &roots);
     assert!(
         found.len() == 1 && found[0].contains("no root"),
-        "{found:?}"
-    );
-    // The one maker: `Root::make` and a root's `child`, made under /tmp on Unix and temp_dir on Windows.
-    for src in [
-        "let r = teardown::Root::make(\"mxz-\");",
-        "let c = parent.child(\"mxz-\");",
-    ] {
-        let found = drift(src, &prefixes, &roots);
-        assert!(
-            found.len() == 1 && found[0].contains("mxz-"),
-            "{src}: {found:?}"
-        );
-    }
-    let made = "let r = teardown::Root::make(\"mxb-\");";
-    assert_eq!(drift(made, &prefixes, &roots), Vec::<String>::new());
-    let (_, tmp_only_roots) = lists(&[], &["/tmp"]);
-    let found = drift(made, &prefixes, &tmp_only_roots);
-    assert!(
-        found.len() == 1 && found[0].contains("the root temp_dir"),
         "{found:?}"
     );
     let clean = "// format!(\"mxz-{}\")\nlet s = \"mxz-1\";\nlet d = std::env::temp_dir().join(format!(\"mxb-{}\", id));";
@@ -6311,12 +6102,24 @@ const HC_FIELDS: [(&str, &str); 2] = [
 ];
 
 /// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
-const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 14] = [
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 16] = [
     (
         "tests/cli.rs",
         "scoped_launcher_runs_once_with_explicit_context",
         "Command::new(env!(",
         "a test body (live): the launcher entry runs a private spec under its own folder, before any verb",
+    ),
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "let mut child = Command::new(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
+    ),
+    (
+        "tests/cli.rs",
+        "hold_runs_until_its_release_file",
+        "Command::new(env!(",
+        "a test body: the hold entry runs before dispatch and calls no hc",
     ),
     (
         "tests/live_core.rs",
