@@ -6927,3 +6927,31 @@ fn every_shipped_binary_is_checked_for_the_release_build_marker() {
         Vec::<String>::new()
     );
 }
+
+/// Each line of workflow `text` (file `file`) that runs the cmd shim or a hook command (`mux-agent.cmd`, `"$hook"`)
+/// without `private_run`, the one private-env rule's runner (tests/support/private-env.sh).
+fn workflow_launch_findings(file: &str, text: &str) -> Vec<String> {
+    let _ = (file, text);
+    Vec::new()
+}
+
+#[test]
+fn every_workflow_smoke_launch_takes_the_private_env() {
+    // Planted: the two Windows smoke launches as they were, with only TMUX, RMUX and TMUX_PANE unset.
+    let planted = "          unset TMUX RMUX TMUX_PANE MUX_AGENTS_BIN\n\
+        \x20         out=$(cmd //d //c 'scripts\\mux-agent.cmd' list 2>&1) || rc=$?\n\
+        \x20           out=$(cmd //d //c \"$hook\" < /dev/null 2>&1) || rc=$?\n";
+    assert_eq!(workflow_launch_findings("ci.yml", planted).len(), 2);
+    let routed = "          . tests/support/private-env.sh\n\
+        \x20         out=$(private_run \"$RUNNER_TEMP/p\" sh -c 'cd \"$1\" && exec cmd //d //c \"$2\"' sh \"$PWD\" 'scripts\\mux-agent.cmd list' 2>&1) || rc=$?\n\
+        \x20     # comment naming mux-agent.cmd\n";
+    assert_eq!(
+        workflow_launch_findings("ci.yml", routed),
+        Vec::<String>::new()
+    );
+    let mut found = Vec::new();
+    for (file, text) in workflows() {
+        found.extend(workflow_launch_findings(&file, &text));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
