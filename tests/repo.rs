@@ -6412,3 +6412,49 @@ fn no_test_names_the_real_lock_root_but_its_one_reader() {
         fn c() {\n    // getpwuid and .local/state/mux-agents/locks in a comment\n}\n";
     assert_eq!(real_lock_root_findings("tests/x.rs", sample).len(), 3);
 }
+
+/// Each line of sh `text` (file `file`) that runs the entry shim or a packaged binary with a verb (`.../mux-agent" <verb>`
+/// or `mux-agent.cmd <verb>`) without `private_run`, the scripts' runner that gives it a private HOME, XDG_RUNTIME_DIR
+/// and HC_SESSION and no HC_* or multiplexer variable in any case. A line planting a fake (`sc_fake`) runs nothing;
+/// comments are not code.
+fn sh_launch_findings(file: &str, text: &str) -> Vec<String> {
+    let runs = |line: &str| {
+        ["mux-agent\" ", "mux-agent.cmd "].iter().any(|shim| {
+            line.match_indices(shim).any(|(at, _)| {
+                line[at + shim.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            })
+        })
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let code = line.trim_start();
+            !code.starts_with('#')
+                && code
+                    .split(';')
+                    .any(|part| !part.trim_start().starts_with("sc_fake ") && runs(part))
+        })
+        .filter(|(_, line)| !line.contains("private_run "))
+        .map(|(n, line)| format!("{file}:{}: {}", n + 1, line.trim()))
+        .collect()
+}
+
+#[test]
+fn every_script_run_of_the_shim_takes_the_private_env() {
+    let bad = "out=$(sh \"$3/scripts/mux-agent\" list 2>&1)\n\
+        out=$(cd \"$root/scripts\" && cmd.exe //d //c mux-agent.cmd list 2>&1)\n";
+    assert_eq!(sh_launch_findings("x.sh", bad).len(), 2);
+    let good = "out=$(private_run \"$tmp/p\" sh \"$3/scripts/mux-agent\" list 2>&1)\n\
+        # \"$root/scripts/mux-agent\" list in a comment\n\
+        sc_fake \"$sc_root/scripts/mux-agent\" entry\n\
+        sc_reset; sc_fake \"$tmp/sc path/mux-agent\" on-path; sc_run \"$s\"\n";
+    assert_eq!(sh_launch_findings("x.sh", good), Vec::<String>::new());
+    let mut found = Vec::new();
+    for file in sh_scripts().iter().filter(|f| f.starts_with("tests/")) {
+        found.extend(sh_launch_findings(file, &repo_file(file)));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
