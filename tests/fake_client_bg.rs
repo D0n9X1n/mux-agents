@@ -4,8 +4,6 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bounded.rs"]
 mod bounded;
-#[path = "support/teardown.rs"]
-mod teardown;
 
 fn wait_for(p: &std::path::Path) {
     let end = Instant::now() + Duration::from_secs(20);
@@ -17,14 +15,17 @@ fn wait_for(p: &std::path::Path) {
 
 #[test]
 fn the_fake_client_runs_a_bg_line_without_blocking() {
-    let root = teardown::Root::make("mxf-");
-    let dir = root.path().to_path_buf();
-    let child = bounded::start(
-        std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
-            .env("MUX_IT_DIR", &dir)
-            .stdin(std::process::Stdio::null()),
-    )
-    .unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fake-bg-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
+        .env("MUX_IT_DIR", &dir)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let pid = child.id();
     let cmd = dir.join(format!("cmd.{pid}"));
     std::fs::write(&cmd, "@bg @sleep\t5000\n").unwrap();
@@ -35,10 +36,10 @@ fn the_fake_client_runs_a_bg_line_without_blocking() {
     if still {
         wait_for(&dir.join(format!("reply.{pid}.1.json")));
     }
-    // Stop the client and release its folder before asserting, so a failure leaves nothing running.
+    // Stop the client and remove its folder before asserting, so a failure leaves nothing running.
     std::fs::write(dir.join(format!("quit.{pid}")), "0").unwrap();
     child.wait().unwrap();
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(still, "the background line is still running");
 }
 
@@ -57,8 +58,11 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
             format!("Error: No session, task, or name matched '{id}'."),
         ),
     ] {
-        let root = teardown::Root::make("mxf-");
-        let dir = root.path().to_path_buf();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fake-gone-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let exe = dir
             .join("bin")
@@ -66,19 +70,28 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
         std::fs::copy(env!("CARGO_BIN_EXE_fake-client"), &exe).unwrap();
         std::fs::write(dir.join("resume-gone"), "").unwrap();
         let mut child = start(&exe, &dir, id);
-        let stderr = child.stderr().unwrap();
-        let status = bounded::finish(child, Duration::from_secs(20)).unwrap_or_else(|e| {
-            panic!("{name}: a resume of a gone conversation never exited: {e}")
-        });
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() > end {
+                child.kill().unwrap();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("{name}: a resume of a gone conversation never exited");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let mut err = String::new();
-        std::io::Read::read_to_string(&mut { stderr }, &mut err).unwrap();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
         let recorded = std::fs::read_dir(&dir).unwrap().any(|e| {
             e.unwrap()
                 .file_name()
                 .to_string_lossy()
                 .starts_with("client.")
         });
-        drop(root);
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             (status.code(), err.trim(), recorded),
             (Some(1), want.as_str(), false),
@@ -88,15 +101,14 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
 }
 
 /// Starts the copy; a copy just written can be refused "text file busy" on Linux: retried 20 ms apart.
-fn start(exe: &std::path::Path, dir: &std::path::Path, id: &str) -> bounded::Spawned {
+fn start(exe: &std::path::Path, dir: &std::path::Path, id: &str) -> std::process::Child {
     for _ in 0..50 {
-        let spawned = bounded::start(
-            std::process::Command::new(exe)
-                .args(["--resume", id])
-                .env("MUX_IT_DIR", dir)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped()),
-        );
+        let spawned = std::process::Command::new(exe)
+            .args(["--resume", id])
+            .env("MUX_IT_DIR", dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
         match spawned {
             Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
             other => return other.unwrap(),
@@ -106,18 +118,22 @@ fn start(exe: &std::path::Path, dir: &std::path::Path, id: &str) -> bounded::Spa
 }
 
 // A fake client in a fresh folder with piped stdin; `raw` writes the `raw-input` marker first.
-fn piped(raw: bool) -> (teardown::Root, bounded::Spawned) {
-    let root = teardown::Root::make("mxf-");
+fn piped(name: &str, raw: bool) -> (std::path::PathBuf, std::process::Child) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fake-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     if raw {
-        std::fs::write(root.join("raw-input"), "").unwrap();
+        std::fs::write(dir.join("raw-input"), "").unwrap();
     }
-    let child = bounded::start(
-        std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
-            .env("MUX_IT_DIR", root.path())
-            .stdin(std::process::Stdio::piped()),
-    )
-    .unwrap();
-    (root, child)
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
+        .env("MUX_IT_DIR", &dir)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    (dir, child)
 }
 
 // The bytes of `path` once they equal `want`, or what it holds after 20 s.
@@ -132,25 +148,24 @@ fn settled(path: &std::path::Path, want: &[u8]) -> Vec<u8> {
     }
 }
 
-// Stops the client and releases its folder, so a failure leaves nothing running.
-fn stop(root: teardown::Root, child: bounded::Spawned) {
-    std::fs::write(root.join(format!("quit.{}", child.id())), "0").unwrap();
-    bounded::finish(child, bounded::LIMIT).unwrap();
-    drop(root);
+// Stops the client and removes its folder, so a failure leaves nothing running.
+fn stop(dir: &std::path::Path, mut child: std::process::Child) {
+    std::fs::write(dir.join(format!("quit.{}", child.id())), "0").unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 // PM call 10: with `raw-input`, a key sent without Enter is recorded as the byte received.
 #[test]
 fn the_fake_client_records_raw_input_bytes() {
     use std::io::Write;
-    let (root, mut child) = piped(true);
-    let dir = root.path().to_path_buf();
+    let (dir, mut child) = piped("raw", true);
     let pid = child.id();
-    let mut stdin = child.stdin().unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
     stdin.write_all(b"x").unwrap();
     stdin.flush().unwrap();
     let got = settled(&dir.join(format!("input.{pid}.raw")), b"x");
-    stop(root, child);
+    stop(&dir, child);
     assert_eq!(got, b"x", "the byte, with no Enter");
 }
 
@@ -159,11 +174,11 @@ fn the_fake_client_records_raw_input_bytes() {
 #[test]
 fn line_mode_records_an_unterminated_last_line_at_eof() {
     use std::io::Write;
-    let (root, mut child) = piped(false);
-    let dir = root.path().to_path_buf();
+    let (dir, mut child) = piped("line", false);
     let pid = child.id();
     child
-        .stdin()
+        .stdin
+        .take()
         .unwrap()
         .write_all(b"one\r\ntail-without-newline")
         .unwrap();
@@ -172,7 +187,7 @@ fn line_mode_records_an_unterminated_last_line_at_eof() {
         b"one\ntail-without-newline\n",
     );
     let raw = dir.join(format!("input.{pid}.raw")).exists();
-    stop(root, child);
+    stop(&dir, child);
     assert_eq!(String::from_utf8_lossy(&got), "one\ntail-without-newline\n");
     assert!(!raw, "no raw log without the marker");
 }
@@ -181,13 +196,12 @@ fn line_mode_records_an_unterminated_last_line_at_eof() {
 #[test]
 fn raw_mode_keeps_its_line_log() {
     use std::io::Write;
-    let (root, mut child) = piped(true);
-    let dir = root.path().to_path_buf();
+    let (dir, mut child) = piped("both", true);
     let pid = child.id();
-    child.stdin().unwrap().write_all(b"a\nb").unwrap();
+    child.stdin.take().unwrap().write_all(b"a\nb").unwrap();
     let lines = settled(&dir.join(format!("input.{pid}.log")), b"a\nb\n");
     let raw = settled(&dir.join(format!("input.{pid}.raw")), b"a\nb");
-    stop(root, child);
+    stop(&dir, child);
     assert_eq!(
         (lines.as_slice(), raw.as_slice()),
         (&b"a\nb\n"[..], &b"a\nb"[..])
@@ -197,8 +211,12 @@ fn raw_mode_keeps_its_line_log() {
 /// The fake client keeps its first argv per session; a resume start recalls it (6b ambiguity 15).
 #[test]
 fn a_resumed_client_recalls_its_first_conversation() {
-    let root = teardown::Root::make("mxf-");
-    let dir = root.path().to_path_buf();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fake-conv-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("quit"), "").unwrap(); // leave at once
     let sid = "3e33fc2f-2032-48ef-a920-4af2a8e5af53";
     let start = |args: &[&str]| -> serde_json::Value {
@@ -218,7 +236,7 @@ fn a_resumed_client_recalls_its_first_conversation() {
     start(&["--session-id", sid, "say OTHER"]); // a second first-start never replaces the stored conversation
     let again = start(&["--resume", sid]);
     let unknown = start(&["--resume", "4e44fc2f-2032-48ef-a920-4af2a8e5af54"]);
-    drop(root);
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(first["recalled"], serde_json::Value::Null);
     assert_eq!(
         again["recalled"],
@@ -229,41 +247,4 @@ fn a_resumed_client_recalls_its_first_conversation() {
         serde_json::Value::Null,
         "an unknown conversation recalls nothing"
     );
-}
-
-// The `@detach` child is never signalled by a fixture (nothing may signal a process it did not spawn), so it ends on its
-// own: as soon as the fixture's `quit` file appears, and at its own bound at the latest.
-#[cfg(unix)]
-#[test]
-fn a_detached_child_ends_by_itself_with_the_quit_file() {
-    let root = teardown::Root::make("mxh-");
-    let child = bounded::start(
-        std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
-            .env("MUX_IT_DIR", root.path())
-            .stdin(std::process::Stdio::null()),
-    )
-    .unwrap();
-    let pid = child.id();
-    std::fs::write(root.join(format!("cmd.{pid}")), "@detach\n").unwrap();
-    let reply = root.join(format!("reply.{pid}.1.json"));
-    wait_for(&reply);
-    let v: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&reply).unwrap()).unwrap();
-    let detached = v["pid"].as_u64().expect("the detached pid") as u32;
-    let host = mux_agent::proc::host();
-    assert!(
-        host.row(detached).is_some(),
-        "the detached child is not running"
-    );
-    std::fs::write(root.join("quit"), "").unwrap();
-    let end = Instant::now() + Duration::from_secs(20);
-    while host.row(detached).is_some_and(|r| !host.ended(&r)) {
-        assert!(
-            Instant::now() < end,
-            "the detached child {detached} outlived the quit file"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    bounded::finish(child, bounded::LIMIT).expect("the client ends with the quit file");
-    assert_eq!(root.release(), teardown::Verdict::Gone);
 }

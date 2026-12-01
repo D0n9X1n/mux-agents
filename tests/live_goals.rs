@@ -1,11 +1,10 @@
 //! The goal keeper on private hc cores (R11, live, Unix): delivery to fake clients, the nudge, the one-keeper lock,
 //! its end, and that neither `goal -List` nor the keeper ever starts a core.
 //!
-//! Each core is private: its own HOME, XDG folders and runtime folder under a fresh teardown root `/tmp/mxk-<hex>`
-//! (gate-tagged under a gate), a random `HC_SESSION`, and no `HC_SOCKET` or other endpoint variable, so nothing
-//! reaches the user's own core. A core is registered on its root only once it is proven this fixture's own (its start
-//! reported an uptime under 10 s and its socket is inside the folder); it is stopped only through the root's one
-//! proof, and never signalled. Goals are recorded and the keeper started through the library (`team_state::goals`,
+//! Each core is private: its own HOME, XDG folders and runtime folder under a fresh `/tmp/mxk-<hex>` folder, a random
+//! `HC_SESSION`, and no `HC_SOCKET` or other endpoint variable, so nothing reaches the user's own core. A core is
+//! stopped only once it is proven this fixture's own: its start reported an uptime under 10 s and its socket is inside
+//! the fixture's folder. Goals are recorded and the keeper started through the library (`team_state::goals`,
 //! `goals::verb::start_keeper`), as the verb does after its person check, which needs a multiplexer pane.
 #![cfg(all(feature = "live", unix))]
 
@@ -15,11 +14,6 @@ use std::time::{Duration, Instant};
 
 use mux_agent::spawn;
 use serde_json::{Value, json};
-
-#[path = "support/bounded.rs"]
-mod bounded;
-#[path = "support/teardown.rs"]
-mod teardown;
 
 const CALL: Duration = Duration::from_secs(30);
 // Generous for loaded runners: a wait only runs this long when something is wrong.
@@ -32,20 +26,19 @@ struct Core {
     session: String,
     env: OsEnv,
     hc: PathBuf,
-    /// The core's link, once proven this fixture's own: registered on the root.
-    link: Option<std::sync::Arc<teardown::HcCore>>,
+    /// The core's pid and start, once proven this fixture's own.
+    proven: Option<(u32, Option<i64>)>,
     /// Its canonical id, once started: the lock files of that id are removed when the fixture ends, pass or fail.
     id: Option<String>,
-    // Declared last, so released after everything above has dropped.
-    root: teardown::Root,
 }
 
 impl Core {
     /// A private core's folders and environment; not started.
     fn new() -> Core {
-        let root = teardown::Root::make("mxk-");
+        let dir = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxk-"));
+        std::fs::create_dir(&dir).unwrap();
         // The real path (macOS /tmp is a link): the state root is resolved through it.
-        let dir = root.path().to_path_buf();
+        let dir = std::fs::canonicalize(&dir).unwrap();
         for sub in ["home", "run", "tmp", "state", "config", "bin"] {
             std::fs::create_dir(dir.join(sub)).unwrap();
         }
@@ -82,9 +75,8 @@ impl Core {
             session,
             env,
             hc,
-            link: None,
+            proven: None,
             id: None,
-            root,
         }
     }
 
@@ -102,14 +94,6 @@ impl Core {
     /// Starts the core and proves it this fixture's own (uptime under 10 s, socket inside its folder); panics
     /// otherwise, and then never stops it.
     fn start(&mut self) -> String {
-        // Registered on the root before the start: whatever core runs on this endpoint is stopped by the root's
-        // release through the one proof, even when the start or its proof below fails.
-        if self.link.is_none() {
-            let link =
-                std::sync::Arc::new(teardown::HcCore::new(self.hc.clone(), &self.env, &self.dir));
-            self.root.handle().core(link.clone());
-            self.link = Some(link);
-        }
         let out = self.hc(&["server", "start", "--json"]);
         assert_eq!(out.code, 0, "{out:?}");
         let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
@@ -119,20 +103,26 @@ impl Core {
             uptime < 10_000 && socket.starts_with(&self.dir) && is_socket(&socket),
             "the core is not proven this fixture's own: {v}"
         );
+        let pid = v["pid"].as_u64().unwrap() as u32;
+        let table = mux_agent::proc::host().table().unwrap();
+        let start = table.iter().find(|r| r.pid == pid).and_then(|r| r.start);
+        self.proven = Some((pid, start));
         let id = v["core"]["id"].as_str().unwrap().to_string();
         self.id = Some(canonical(&id));
         id
     }
 
-    /// Stops a proven core through the root's one proof; one that will not stop is kept running and its root keeps
-    /// the folder. Waits until nothing names this fixture's folder. A core never proven is never stopped.
+    /// Stops a proven core; a stop that fails kills the very process this fixture started. Waits until nothing
+    /// names this fixture's folder. A core never proven is never stopped.
     fn stop(&mut self) {
-        let Some(link) = &self.link else {
+        let Some((pid, start)) = self.proven.take() else {
             return;
         };
-        if let Err(e) = self.root.handle().stop_core(link.as_ref()) {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "the goal core was not stopped: {e}");
+        let stopped = spawn::captured_env(&self.hc, &["server", "stop", "--json"], CALL, &self.env)
+            .is_ok_and(|o| o.code == 0);
+        let host = mux_agent::proc::host();
+        if !stopped && let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
+            host.kill(opened);
         }
         let end = Instant::now() + WAIT;
         while !self.processes().is_empty() && Instant::now() < end {
@@ -260,7 +250,13 @@ impl Drop for Core {
         if let Some(id) = self.id.take() {
             Core::remove_locks(&id);
         }
-        // The root (declared last) is released next: its one proof decides the folder.
+        let left = self.processes();
+        if left.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        } else {
+            // Kept for evidence; the leftover check names the folder.
+            eprintln!("processes still name {}: {left:?}", self.dir.display());
+        }
     }
 }
 
@@ -354,13 +350,13 @@ fn installed_hc(path: &str) -> PathBuf {
 #[test]
 fn the_fixture_finds_hc_under_either_install_name() {
     use std::os::unix::fs::PermissionsExt;
-    let root = teardown::Root::make("mxk-");
-    let dir = root.path().to_path_buf();
+    let dir = PathBuf::from("/tmp").join(mux_agent::util::fixture_name("mxk-"));
+    std::fs::create_dir(&dir).unwrap();
     let only = dir.join("herdr-core");
     std::fs::write(&only, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&only, std::fs::Permissions::from_mode(0o755)).unwrap();
     let found = std::panic::catch_unwind(|| installed_hc(&dir.to_string_lossy()));
-    drop(root);
+    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found.ok(), Some(only));
 }
 
@@ -580,17 +576,26 @@ fn with_its_core_stopped_a_keeper_starts_nothing_and_ends_after_the_grace() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let started = Instant::now();
-    let child = bounded::start(&mut keeper).unwrap();
-    let keeper_pid = child.id();
+    let mut child = keeper.spawn().unwrap();
     // Still waiting well inside the grace (30 s): a lower bound only, so a slow runner cannot break it.
     std::thread::sleep(Duration::from_secs(10));
-    let child = match child.try_wait() {
-        Ok(bounded::Waited::Running(c)) => c,
-        _ => panic!("the keeper ended before the grace"),
-    };
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the keeper ended before the grace"
+    );
     assert!(!is_socket(&core.socket()), "the keeper started a core");
-    let code = bounded::finish(child, Duration::from_secs(120))
-        .unwrap_or_else(|e| panic!("the keeper did not end within 120 s of its core's stop: {e}"));
+    let end = Instant::now() + Duration::from_secs(120);
+    let code = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the keeper did not end within 120 s of its core's stop");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     assert!(code.success(), "{code:?}");
     assert!(
         started.elapsed() >= Duration::from_secs(25),
@@ -601,7 +606,7 @@ fn with_its_core_stopped_a_keeper_starts_nothing_and_ends_after_the_grace() {
     let left: Vec<_> = core
         .processes()
         .into_iter()
-        .filter(|(pid, _)| *pid != keeper_pid)
+        .filter(|(pid, _)| *pid != child.id())
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }

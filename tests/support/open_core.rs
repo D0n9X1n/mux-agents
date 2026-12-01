@@ -8,28 +8,32 @@
 //! inside the folder. Then its pid and start are recorded. A failed proof stops nothing, keeps the folder and fails,
 //! naming the pid, the socket and the folder.
 //!
-//! An adopted core is registered on the teardown root that holds the folder (`crate::support::teardown`). Only
-//! `stop_all` and that root's release stop it, both through the one proof: a checked status, exit handles on the core
-//! and its holders, the same pid again, `hc server stop`, every exit seen. Nothing is ever signalled. Anything that
-//! cannot be proven keeps the folder (a fault on the root) and is reported. The caller kills the multiplexer server
-//! first, so no board is left to start a core again.
+//! Only `stop_all` stops a core, and only a recorded one: its `server status` must still name the recorded pid, and
+//! that pid must still have the recorded start; then `server stop`. A recorded process whose core no longer answers is
+//! ended by its (pid, start) alone. Every holder of an adopted core's socket is ended the same way. Anything that
+//! cannot be proven or ended keeps the folder (`core-stop-failed`) and is reported. The caller kills the multiplexer
+//! server first, so no board is left to start a core again.
 #![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// How young a core must be to be adopted: the product's own `check_fresh` bound.
+const FRESH_MS: u64 = 10_000;
 /// The bound of one hc call, and of a stopped core's exit.
 const CALL: Duration = Duration::from_secs(30);
+const GONE: Duration = Duration::from_secs(10);
 
 struct Adopted {
     core: String,
     pid: u32,
-    link: std::sync::Arc<crate::support::teardown::HcCore>,
+    start: i64,
+    socket: PathBuf,
 }
 
 pub struct OpenCores {
@@ -38,7 +42,6 @@ pub struct OpenCores {
     env: Vec<(OsString, OsString)>,
     adopted: Vec<Adopted>,
     failures: Vec<String>,
-    root: crate::support::teardown::Handle,
 }
 
 impl OpenCores {
@@ -50,19 +53,12 @@ impl OpenCores {
             .filter(|(k, _)| !k.starts_with("HC_"))
             .map(|(k, v)| (OsString::from(k), v.clone()))
             .collect();
-        let root = crate::support::teardown::Handle::of(dir).unwrap_or_else(|| {
-            panic!(
-                "open cores run only inside a teardown root: {}",
-                dir.display()
-            )
-        });
         OpenCores {
             hc,
             dir: dir.to_path_buf(),
             env,
             adopted: Vec::new(),
             failures: Vec::new(),
-            root,
         }
     }
 
@@ -100,10 +96,20 @@ impl OpenCores {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&out).map_err(|e| e.to_string())?)
             .stderr(std::fs::File::create(&err).map_err(|e| e.to_string())?);
-        let child = crate::bounded::start(&mut command).map_err(|e| e.to_string())?;
-        // This hc client only, never the core it reached.
-        let status =
-            crate::bounded::finish(child, CALL).map_err(|e| format!("hc {args:?}: {e}"))?;
+        let mut child = crate::bounded::start(&mut command).map_err(|e| e.to_string())?;
+        let end = Instant::now() + CALL;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    // This hc client only, never the core it reached.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("hc {args:?} did not finish within {CALL:?}"));
+                }
+            }
+        };
         let text = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
         if !status.success() {
             return Err(format!("hc {args:?}: {status}: {}", text(&err)));
@@ -158,6 +164,8 @@ impl OpenCores {
             .ok()
             .and_then(|o| serde_json::from_str(o.trim()).ok())
             .unwrap_or(Value::Null);
+        let uptime = v["uptime_ms"].as_u64();
+        let pid = v["pid"].as_u64().map(|p| p as u32);
         let inside = {
             use std::os::unix::fs::FileTypeExt;
             let is_socket =
@@ -166,26 +174,20 @@ impl OpenCores {
             let dir = std::fs::canonicalize(&self.dir).ok();
             is_socket && matches!((real, dir), (Some(r), Some(d)) if r.starts_with(&d))
         };
-        match crate::support::teardown::parse_started(&v) {
-            Ok(pid) if inside => {
-                let mut env = self.env.clone();
-                env.push(("HC_SESSION".into(), core.into()));
-                let link = std::sync::Arc::new(crate::support::teardown::HcCore::new(
-                    self.hc.clone(),
-                    &env,
-                    &self.root.path(),
-                ));
-                self.root.core(link.clone());
+        let start = pid.and_then(|p| mux_agent::proc::host().open(p).map(|o| o.start));
+        match (uptime, pid, start) {
+            (Some(up), Some(pid), Some(start)) if up < FRESH_MS && inside => {
                 self.adopted.push(Adopted {
                     core: core.to_string(),
                     pid,
-                    link,
+                    start,
+                    socket,
                 });
                 Ok(())
             }
-            proof => Err(format!(
-                "core {core} not proven this test's ({proof:?}), socket {} (inside the folder: {inside}), folder \
-                 {folder}; nothing was stopped and the folder is kept ({started:?})",
+            _ => Err(format!(
+                "core {core} not proven this test's: pid {pid:?}, uptime {uptime:?} ms, socket {} (inside the \
+                 folder: {inside}), folder {folder}; nothing was stopped and the folder is kept ({started:?})",
                 socket.display()
             )),
         }
@@ -199,19 +201,65 @@ impl OpenCores {
         self.run(core, args)
     }
 
-    /// Keeps the folder for evidence: a fault on the root, which then fails the test naming it.
+    /// Keeps the folder for evidence: `Dir` removes nothing while `core-stop-failed` is there.
     fn keep(&mut self, why: &str) {
         self.failures.push(why.to_string());
-        self.root.fault(why.to_string());
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "{why}");
+        let _ = std::fs::write(self.dir.join("core-stop-failed"), self.failures.join("\n"));
+        eprintln!("{why}");
     }
 
-    /// Stops every adopted core through the one proof. Once only; the root's release proves each again.
+    /// Stops every adopted core (proven again first) and ends every holder of its socket. Once only.
     pub fn stop_all(&mut self) {
+        let host = mux_agent::proc::host();
+        let same = |pid: u32, start: i64| host.open(pid).is_some_and(|o| o.start == start);
         for a in std::mem::take(&mut self.adopted) {
-            if let Err(e) = self.root.stop_core(a.link.as_ref()) {
-                self.keep(&format!("core {} (pid {}): {e}", a.core, a.pid));
+            let answers = self.status_pid(&a.core);
+            if answers == Some(a.pid) && same(a.pid, a.start) {
+                let _ = self.run(&a.core, &["server", "stop", "--json"]);
+            } else if answers.is_some() {
+                self.keep(&format!(
+                    "core {} answers with pid {answers:?}, not the recorded {}: not stopped",
+                    a.core, a.pid
+                ));
+                continue;
+            }
+            // Still the recorded process after the stop (or its core no longer answers): ended by its (pid, start).
+            if same(a.pid, a.start)
+                && let Some(opened) = host.open(a.pid).filter(|o| o.start == a.start)
+            {
+                let end = Instant::now() + GONE;
+                while same(a.pid, a.start) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if same(a.pid, a.start) {
+                    host.kill(opened);
+                }
+            }
+            // The holders of this core's socket (its terminals), each by its pid and start.
+            let marks = vec![crate::support::private_core::holder_mark(
+                &a.socket.to_string_lossy(),
+            )];
+            let mut left = Vec::new();
+            if let Ok(table) = host.table() {
+                left = crate::support::private_core::leftovers(&table, &marks);
+                for &(pid, start) in &left {
+                    if let Some(opened) = host.open(pid).filter(|o| Some(o.start) == start) {
+                        host.kill(opened);
+                    }
+                }
+            }
+            let end = Instant::now() + GONE;
+            let alive =
+                |&(pid, start): &(u32, Option<i64>)| host.open(pid).map(|o| o.start) == start;
+            while (left.iter().any(alive) || same(a.pid, a.start)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let still: Vec<_> = left.iter().filter(|p| alive(p)).collect();
+            if same(a.pid, a.start) || !still.is_empty() {
+                self.keep(&format!(
+                    "core {} (pid {}) or its holders {still:?} still run",
+                    a.core, a.pid
+                ));
             }
         }
         if !self.failures.is_empty() && !std::thread::panicking() {

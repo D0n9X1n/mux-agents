@@ -8,11 +8,7 @@ use std::time::{Duration, Instant};
 // `support/bounded.rs` at their root, so it is loaded here too (std only; a second copy is a distinct module).
 #[allow(clippy::duplicate_mod)]
 #[path = "../support/bounded.rs"]
-pub mod bounded;
-// The fixture folders of the crates that load only this module: made and released by the one authority.
-#[allow(clippy::duplicate_mod)]
-#[path = "../support/teardown.rs"]
-pub mod teardown;
+mod bounded;
 
 /// PM call 16: a state root the production privacy check accepts: its parent exists; the root is mode 0700 on Unix.
 pub fn private_root(state: &Path) {
@@ -93,8 +89,9 @@ pub fn ctx(state: &Path) -> mux_agent::ctx::Ctx {
 /// process drops it first: the deny then holds for this process's reads, and for every reader it starts afterwards
 /// (a child copies the token's privilege states), as it does for a standard user.
 #[cfg(windows)]
-pub fn deny_queries(child: &bounded::Spawned) {
-    deny_queries_on(child.handle());
+pub fn deny_queries(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    deny_queries_on(child.as_raw_handle());
 }
 
 /// `deny_queries` on a process handle (o3 call 34 N4: a bounded child's, taken without its watchdog's lock).
@@ -196,8 +193,9 @@ fn disable_debug_privilege() {
 /// What a deny depends on, for a precondition that fails: this process's privileges and integrity (`whoami`), the DACL
 /// the child carries now, and what a fresh `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` of it answers.
 #[cfg(windows)]
-pub fn deny_report(child: &bounded::Spawned) -> String {
-    deny_report_on(child.handle(), child.id())
+pub fn deny_report(child: &std::process::Child) -> String {
+    use std::os::windows::io::AsRawHandle;
+    deny_report_on(child.as_raw_handle(), child.id())
 }
 
 /// `deny_report` on a process handle and pid (o3 call 34 N4); its `whoami` runs bounded.
@@ -292,24 +290,13 @@ pub fn deny_report_on(handle: std::os::windows::io::RawHandle, pid: u32) -> Stri
     )
 }
 
-/// occupy-3 Task 7: a child this test spawned, killed while still unreaped and reaped on drop, so no test leaves a
-/// process behind.
-pub struct Reap(Option<bounded::Spawned>);
-
-impl Reap {
-    pub fn id(&self) -> u32 {
-        self.spawned().id()
-    }
-    pub fn spawned(&self) -> &bounded::Spawned {
-        self.0.as_ref().expect("a child not yet reaped")
-    }
-}
+/// occupy-3 Task 7: a child killed and reaped on drop, so no test leaves a process behind.
+pub struct Reap(pub std::process::Child);
 
 impl Drop for Reap {
     fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            let _ = child.end();
-        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -322,15 +309,14 @@ pub fn copy_as(dir: &Path, name: &str, args: &[&str]) -> Reap {
         name.to_string()
     });
     std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
-    let child = bounded::start(
-        std::process::Command::new(&file)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    )
-    .unwrap();
-    Reap(Some(child))
+    let child = std::process::Command::new(&file)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    Reap(child)
 }
 
 /// Polls `ready` every 50 ms for at most 10 s.

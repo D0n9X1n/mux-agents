@@ -51,8 +51,8 @@ fn entry(bin: &Path) -> PathBuf {
 #[test]
 fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
     for (name, kind) in [("claude", Client::Claude), ("copilot", Client::Copilot)] {
-        let root = native::teardown::Root::make("mxs-");
-        let dir = root.path().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("live-session-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let client = bin.join(format!("{name}{EXE}"));
@@ -69,13 +69,13 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
         ] {
             cmd.env_remove(v);
         }
-        let child = native::bounded::start(
-            cmd.env("MUX_IT_DIR", &dir)
-                .env("MUX_IT_ENTRY", entry(&bin))
-                .env("MUX_AGENTS_STATE", &state)
-                .stdin(std::process::Stdio::null()),
-        )
-        .unwrap();
+        let mut child = cmd
+            .env("MUX_IT_DIR", &dir)
+            .env("MUX_IT_ENTRY", entry(&bin))
+            .env("MUX_AGENTS_STATE", &state)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let pid = child.id();
         std::fs::write(
             dir.join(format!("cmd.{pid}")),
@@ -115,8 +115,8 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
             got
         }));
         std::fs::write(dir.join(format!("quit.{pid}")), "0").unwrap();
-        native::bounded::finish(child, Duration::from_secs(60))
-            .expect("the client ends with its quit file");
+        child.wait().unwrap();
+        drop(child);
         let got = outcome.unwrap();
         // PM call 17: Dead once the pid has left the process table (on Windows a just-exited process may still open
         // by handle); bounded, never assumed at once.
@@ -134,7 +134,6 @@ fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
             "{name}: removed after the client exits"
         );
         assert!(!live::path(&ctx, kind, pid, got).exists());
-        drop(ctx);
-        drop(root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
