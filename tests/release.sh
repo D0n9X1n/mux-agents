@@ -5,6 +5,9 @@
 set -u
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# The one private-env rule of the tests: private_run gives a run a private HOME, XDG_RUNTIME_DIR and HC_SESSION.
+# shellcheck source=tests/support/private-env.sh
+. "$repo/tests/support/private-env.sh"
 package="$repo/scripts/release/package.sh"
 gate="$repo/scripts/release/gate.sh"
 tmp=$(mktemp -d)
@@ -20,23 +23,6 @@ fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
 
-# private_run <folder> <command...>: runs <command> with a private HOME, XDG_RUNTIME_DIR and a random HC_SESSION under
-# <folder>, and without any HC_*, TMUX, TMUX_PANE, RMUX, MUX_AGENTS_STATE, CLAUDE_JOB_DIR or MUX_AGENTS_BIN of this
-# shell in any case (mux-agent reads them so), so the run never reaches the caller's hc core or multiplexer.
-private_run() {
-  pr_dir=$1
-  shift
-  mkdir -p "$pr_dir/home" "$pr_dir/run" && chmod 700 "$pr_dir/run" || return 2
-  pr_hex=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-  pr_names=$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' \
-    | grep -i -E '^(HC_[A-Za-z0-9_]*|TMUX|TMUX_PANE|RMUX|MUX_AGENTS_STATE|CLAUDE_JOB_DIR|MUX_AGENTS_BIN)$')
-  (
-    for pr_name in $pr_names; do unset "$pr_name"; done
-    HOME="$pr_dir/home" XDG_RUNTIME_DIR="$pr_dir/run" HC_SESSION="mt-$pr_hex"
-    export HOME XDG_RUNTIME_DIR HC_SESSION
-    exec "$@"
-  )
-}
 
 # --- package --host into a copied plugin root -------------------------------------------------------------------
 root="$tmp/plug in"
@@ -60,7 +46,8 @@ if [ "$prc" = 0 ] && [ "$src" = 0 ] && [ "$(wc -l <"$sums" 2>/dev/null | tr -d '
 # Outside a multiplexer the shim reaches the packaged binary, which refuses with check endpoint. Windows runs the
 # cmd shim, as a Windows caller does: from its own directory, so the root's space never meets cmd's quote rules.
 if [ "$os" = windows ]; then
-  out=$(cd "$root/scripts" && private_run "$tmp/private" cmd.exe //d //c mux-agent.cmd list 2>&1)
+  # shellcheck disable=SC2016 # $1 is the inner shell's: the scripts folder, entered after private_run's own cd.
+  out=$(private_run "$tmp/private" sh -c 'cd "$1" && exec cmd.exe //d //c mux-agent.cmd list' sh "$root/scripts" 2>&1)
 else
   out=$(private_run "$tmp/private" "$root/scripts/mux-agent" list 2>&1)
 fi

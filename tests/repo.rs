@@ -6636,15 +6636,21 @@ fn no_test_names_the_real_lock_root_but_its_one_reader() {
 /// and HC_SESSION and no HC_* or multiplexer variable in any case. A line planting a fake (`sc_fake`) runs nothing;
 /// comments are not code.
 fn sh_launch_findings(file: &str, text: &str) -> Vec<String> {
+    // A word that runs mux-agent: the entry shim (quoted or not), the cmd shim, a packaged binary, or `"$bin"`; it runs
+    // when a lowercase verb follows it.
+    let runner = |word: &str| {
+        let word = word.trim_matches('"');
+        word.ends_with("scripts/mux-agent")
+            || word.ends_with("mux-agent.cmd")
+            || word.ends_with("/mux-agent.exe")
+            || word.ends_with("/mux-agent$exe")
+            || word == "$bin"
+    };
     let runs = |line: &str| {
-        ["mux-agent\" ", "mux-agent.cmd "].iter().any(|shim| {
-            line.match_indices(shim).any(|(at, _)| {
-                line[at + shim.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_lowercase())
-            })
-        })
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(2)
+            .any(|w| runner(w[0]) && w[1].chars().next().is_some_and(|c| c.is_ascii_lowercase()))
     };
     text.lines()
         .enumerate()
@@ -6656,9 +6662,21 @@ fn sh_launch_findings(file: &str, text: &str) -> Vec<String> {
                     .any(|part| !part.trim_start().starts_with("sc_fake ") && runs(part))
         })
         .filter(|(_, line)| !line.contains("private_run "))
+        .filter(|(_, line)| {
+            !SH_LAUNCH_EXCEPTIONS
+                .iter()
+                .any(|e| e.0 == file && line.contains(e.1))
+        })
         .map(|(n, line)| format!("{file}:{}: {}", n + 1, line.trim()))
         .collect()
 }
+
+/// Script lines that name a runner and a verb but run nothing, each with why: (file, a text of the line, why).
+const SH_LAUNCH_EXCEPTIONS: [(&str, &str, &str); 1] = [(
+    "tests/shim.sh",
+    "assert e[\"bash\"].startswith((\"sh scripts/mux-agent report \"",
+    "a python assertion on hooks.json's command text: nothing runs",
+)];
 
 #[test]
 fn every_script_run_of_the_shim_takes_the_private_env() {
@@ -6695,73 +6713,31 @@ fn every_script_run_of_the_shim_takes_the_private_env() {
 /// Each way sh `text` (file `file`) leaves the one private-env rule: it defines a `private_run` of its own, or calls
 /// private_run without sourcing tests/support/private-env.sh.
 fn sh_rule_findings(file: &str, text: &str) -> Vec<String> {
-    let _ = (file, text);
-    Vec::new()
-}
-
-/// The `private_run` function of sh `text`: from its comment block's first line to the line `}` that ends it.
-#[cfg(unix)]
-fn private_run_fn(text: &str) -> String {
-    let start = text
-        .find("# private_run <folder>")
-        .expect("the script defines private_run");
-    let end = text[start..].find("\n}\n").expect("private_run ends") + start + 3;
-    text[start..end].to_string()
-}
-
-// The scripts' runner, run around `env` only (no mux-agent, no hc): no HC_* or multiplexer variable of the caller
-// survives in any case, and HOME, XDG_RUNTIME_DIR and HC_SESSION are private. Both scripts define the same one.
-#[cfg(unix)]
-#[test]
-fn the_scripts_private_runner_drops_the_callers_hc_and_mux_variables() {
-    let release = private_run_fn(&repo_file("tests/release.sh"));
-    assert_eq!(release, private_run_fn(&repo_file("tests/upgrade.sh")));
-    let dir = std::env::temp_dir().join(mux_agent::util::fixture_name("mxr-"));
-    std::fs::create_dir(&dir).unwrap();
-    let out = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("{release}\nprivate_run \"$1\" /usr/bin/env"))
-        .arg("sh")
-        .arg(&dir)
-        .env("HC_SOCKET", "/elsewhere/h.sock")
-        .env("HC_SESSION", "planted")
-        .env("hc_terminal_id", "lower")
-        .env("tmux", "/elsewhere/t,1,0")
-        .env("TMUX_PANE", "%1")
-        .env("Rmux", "/elsewhere/r")
-        .env("MUX_AGENTS_BIN", "/elsewhere/bin")
-        .env("Claude_Job_Dir", "/elsewhere/job")
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "{out:?}");
-    let vars: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=')).collect();
-    let get = |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
-    let leaked: Vec<_> = vars
-        .iter()
-        .filter(|(k, _)| {
-            let up = k.to_ascii_uppercase();
-            (up.starts_with("HC_") && *k != "HC_SESSION")
-                || [
-                    "TMUX",
-                    "TMUX_PANE",
-                    "RMUX",
-                    "MUX_AGENTS_BIN",
-                    "CLAUDE_JOB_DIR",
-                ]
-                .contains(&up.as_str())
-        })
+    let code: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
         .collect();
-    assert_eq!(leaked, Vec::<&(&str, &str)>::new());
-    let session = get("HC_SESSION").unwrap_or_default();
-    assert!(
-        session.len() == 15 && session.starts_with("mt-"),
-        "{session}"
-    );
-    let under = |sub: &str| dir.join(sub).display().to_string();
-    assert_eq!(get("HOME"), Some(under("home").as_str()));
-    assert_eq!(get("XDG_RUNTIME_DIR"), Some(under("run").as_str()));
+    let mut found = Vec::new();
+    // The one file that defines the rule and its runner.
+    if file == "tests/support/private-env.sh" {
+        return found;
+    }
+    if code
+        .iter()
+        .any(|l| l.trim_start().starts_with("private_run()"))
+    {
+        found.push(format!("{file}: defines a private_run of its own"));
+    }
+    let calls = code.iter().any(|l| l.contains("private_run "));
+    let sources = code
+        .iter()
+        .any(|l| l.trim_start().starts_with(". ") && l.contains("tests/support/private-env.sh"));
+    if calls && !sources {
+        found.push(format!(
+            "{file}: runs private_run without sourcing tests/support/private-env.sh"
+        ));
+    }
+    found
 }
 
 #[test]

@@ -21,6 +21,9 @@
 set -u
 
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
+# The one private-env rule of the tests: private_run gives a run a private HOME, XDG_RUNTIME_DIR and HC_SESSION.
+# shellcheck source=tests/support/private-env.sh
+. "$repo/tests/support/private-env.sh"
 for tool in claude cargo git jq; do
   command -v "$tool" >/dev/null 2>&1 || { echo "upgrade.sh: $tool is required but not on PATH" >&2; exit 2; }
 done
@@ -39,23 +42,6 @@ fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
 
-# private_run <folder> <command...>: runs <command> with a private HOME, XDG_RUNTIME_DIR and a random HC_SESSION under
-# <folder>, and without any HC_*, TMUX, TMUX_PANE, RMUX, MUX_AGENTS_STATE, CLAUDE_JOB_DIR or MUX_AGENTS_BIN of this
-# shell in any case (mux-agent reads them so), so the run never reaches the caller's hc core or multiplexer.
-private_run() {
-  pr_dir=$1
-  shift
-  mkdir -p "$pr_dir/home" "$pr_dir/run" && chmod 700 "$pr_dir/run" || return 2
-  pr_hex=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-  pr_names=$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' \
-    | grep -i -E '^(HC_[A-Za-z0-9_]*|TMUX|TMUX_PANE|RMUX|MUX_AGENTS_STATE|CLAUDE_JOB_DIR|MUX_AGENTS_BIN)$')
-  (
-    for pr_name in $pr_names; do unset "$pr_name"; done
-    HOME="$pr_dir/home" XDG_RUNTIME_DIR="$pr_dir/run" HC_SESSION="mt-$pr_hex"
-    export HOME XDG_RUNTIME_DIR HC_SESSION
-    exec "$@"
-  )
-}
 skip() { pass=$((pass + 1)); echo "skip $1: $2"; }
 
 # The host binary, built with the real HOME (cargo and rustup live there).
