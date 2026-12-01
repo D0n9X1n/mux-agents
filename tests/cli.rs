@@ -545,6 +545,16 @@ fn scoped_launcher_runs_once_with_explicit_context() {
         work_text.trim_start_matches(r"\\?\")
     );
     assert_eq!(client["env"]["CLAUDE_CODE_SESSION_ID"], Value::Null);
+    // The client the launcher starts (whose startup thread runs mux-agent) has the private env: the fixture's own
+    // HOME, and no hc or multiplexer variable of the runner.
+    assert_eq!(
+        client["env"]["HOME"],
+        t.0.join("home").display().to_string(),
+        "{client}"
+    );
+    for name in ["HC_TERMINAL_ID", "TMUX", "TMUX_PANE", "RMUX"] {
+        assert_eq!(client["env"][name], Value::Null, "{name}: {client}");
+    }
     assert!(run().status.success());
     assert_eq!(fs::read_to_string(t.0.join("clients.log")).unwrap(), log);
     assert!(!folder.join("notice.json").exists());
