@@ -4,8 +4,25 @@
 #[path = "support/private_env.rs"]
 mod private_env;
 
+#[path = "native/mod.rs"]
+mod native;
+
 use private_env::{fixture_dir, private_env};
 use std::process::Command;
+
+// A test's in-process context (`native::ctx`) locks under the root its children get from `private_env`, so a parent's
+// sweep and its child's report take one lock root (the inherited gate root, else the fixture's `<dir>/locks`).
+#[test]
+fn the_native_context_locks_under_the_root_its_children_get() {
+    let dir = fixture_dir("mxit-");
+    let ctx = native::ctx(&dir.join("state"));
+    assert_eq!(
+        ctx.env
+            .get(mux_agent::state::lock::TEST_LOCKS)
+            .map(std::path::PathBuf::from),
+        Some(private_env::test_locks(&dir))
+    );
+}
 
 /// Set only on the copy of a test `rerun` starts: that copy runs the test's body.
 const RERUN: &str = "MUX_PRIVATE_ENV_RERUN";
