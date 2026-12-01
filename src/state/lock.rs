@@ -75,62 +75,134 @@ pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {
 /// Whether this binary is a build tests use: a debug build (every `cargo test` without `--release`, the crate's own
 /// tests and each integration test's `CARGO_BIN_EXE_mux-agent` included) or one with a test feature. The release build
 /// (`cargo build --release`, no feature) is the only one that is not.
-pub const TEST_BUILD: bool = cfg!(any(test, feature = "test-panic", feature = "live"));
+pub const TEST_BUILD: bool = cfg!(any(
+    debug_assertions,
+    feature = "test-panic",
+    feature = "live"
+));
 
 /// The variable naming the lock root of a test build: the crate's own tests and the test-only `test-panic` and `live`
 /// features. A release build never reads it.
 pub const TEST_LOCKS: &str = "MUX_AGENTS_TEST_LOCKS";
 
-/// The lock root a run takes its locks under: the per-user root of `admission_root`, which never follows HOME or
-/// MUX_AGENTS_STATE (an agent's pane runs with MUX_AGENTS_STATE set and its person's shell often without, and both must
-/// share each lock). A test build takes the absolute MUX_AGENTS_TEST_LOCKS instead and refuses 1 `state` without it, so
-/// no test run reaches the account's real lock folder.
-#[cfg(any(test, feature = "test-panic", feature = "live"))]
+/// The lock root a run takes its locks under, in every build. The release build takes the per-user root of
+/// `admission_root`, which never follows HOME or MUX_AGENTS_STATE (an agent's pane runs with MUX_AGENTS_STATE set and
+/// its person's shell often without, and both must share each lock). A test build (`TEST_BUILD`) takes only the root
+/// `test_root` accepts, and refuses 1 `state` without one: it never falls back to the real root.
 pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {
-    match ctx
-        .env
-        .get(TEST_LOCKS)
-        .filter(|r| Path::new(r).is_absolute())
-    {
-        Some(root) => Ok(PathBuf::from(root)),
-        None => refuse(
-            1,
-            "state",
-            "a test build takes its locks only under an absolute MUX_AGENTS_TEST_LOCKS",
-        ),
+    if TEST_BUILD {
+        test_root(ctx)
+    } else {
+        admission_root()
     }
 }
 
-#[cfg(not(any(test, feature = "test-panic", feature = "live")))]
-pub fn root_of(_: &Ctx) -> Res<PathBuf> {
-    admission_root()
+/// A test build's lock root: MUX_AGENTS_TEST_LOCKS, accepted only when it is private to the run. It must be absolute
+/// with no `.` or `..` part and no link anywhere on its path; once it exists, a folder this user owns at 0700 (Unix);
+/// and never inside the account's real state folder (`<passwd home>/.local/state/mux-agents` on Unix,
+/// `<LocalAppData>\mux-agents` on Windows, compared after resolving both). Anything else refuses 1 `state`. Asking
+/// makes nothing.
+pub fn test_root(ctx: &Ctx) -> Res<PathBuf> {
+    let refused = |why: &str| refuse(1, "state", format!("MUX_AGENTS_TEST_LOCKS {why}"));
+    let Some(root) = ctx.env.get(TEST_LOCKS).filter(|r| !r.is_empty()) else {
+        return refused("is not set: a test build takes its locks only under a private root");
+    };
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        return refused("is not an absolute path");
+    }
+    if root.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return refused("has a . or .. part");
+    }
+    // Every part that is there, from the top: never a link.
+    let mut at = PathBuf::new();
+    for part in root.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return refused("has a link on its path"),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return refused("cannot be checked"),
+        }
+    }
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if !meta.is_dir() => return refused("is not a folder"),
+        #[cfg(unix)]
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
+                return refused("is not a folder of this user at 0700");
+            }
+        }
+        #[cfg(not(unix))]
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return refused("cannot be checked"),
+    }
+    // The account's real state folder, resolved (read only); the root has no link, so it is compared as it is.
+    let real = real_state_folder()?;
+    if root.starts_with(&real) {
+        return refused("is inside the account's real state folder");
+    }
+    Ok(root)
+}
+
+/// The account's real mux-agents state folder, resolved as far as it exists; read only.
+fn real_state_folder() -> Res<PathBuf> {
+    #[cfg(unix)]
+    let base = passwd_home()?
+        .join(".local")
+        .join("state")
+        .join("mux-agents");
+    #[cfg(windows)]
+    let base = admission_root()?
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    // The longest part that exists, resolved, then the rest as it is.
+    let mut known = base.clone();
+    let mut rest = Vec::new();
+    while !known.exists() {
+        match (known.file_name().map(|n| n.to_os_string()), known.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                known = parent.to_path_buf();
+            }
+            _ => return Ok(base),
+        }
+    }
+    let mut real = std::fs::canonicalize(&known).unwrap_or(known);
+    real.extend(rest.iter().rev());
+    Ok(real)
 }
 
 /// The named mutex's key for `key` (Windows `with_lock` and `try_with_lock`). A test build takes it under its lock root,
 /// `<root>|<key>` as `with_lock_at` names it, so no test shares a mutex with a real run, and refuses 1 `state` without
-/// one, as `root_of` does; a release build takes `key` itself.
+/// one, as `root_of` does; the release build takes `key` itself.
 #[cfg(any(windows, test))]
 pub(crate) fn mutex_key(ctx: &Ctx, key: &str) -> Res<String> {
-    #[cfg(any(test, feature = "test-panic", feature = "live"))]
-    return root_of(ctx).map(|root| format!("{}|{key}", root.display()));
-    #[cfg(not(any(test, feature = "test-panic", feature = "live")))]
-    {
-        let _ = ctx;
+    if TEST_BUILD {
+        root_of(ctx).map(|root| format!("{}|{key}", root.display()))
+    } else {
         Ok(key.to_owned())
     }
 }
 
-/// Whether a lock kept outside the lock root (the Windows goals record's own lock file, under its state root) may be
-/// taken: a test build refuses 1 `state` unless the run names its lock root, as every other lock is refused; a
-/// release build always may.
+/// The folder a lock file kept outside the lock root goes in (the Windows goals record's own lock, beside its record):
+/// `dir` in the release build; in a test build the accepted test root (refused 1 `state` without one), so no test run
+/// shares a file lock with a real run or another test's root.
 #[cfg(any(windows, test))]
-pub(crate) fn lock_allowed(ctx: &Ctx) -> Res<()> {
-    #[cfg(any(test, feature = "test-panic", feature = "live"))]
-    return root_of(ctx).map(|_| ());
-    #[cfg(not(any(test, feature = "test-panic", feature = "live")))]
-    {
-        let _ = ctx;
-        Ok(())
+pub(crate) fn lock_allowed(ctx: &Ctx, dir: &Path) -> Res<PathBuf> {
+    if TEST_BUILD {
+        root_of(ctx)
+    } else {
+        Ok(dir.to_path_buf())
     }
 }
 
@@ -330,19 +402,11 @@ pub(crate) fn admission_in<T>(
 
 /// Unix: the per-user lock root of `lock_root` (passwd home). Windows: `<FOLDERID_LocalAppData>\mux-agents\locks`.
 #[cfg(unix)]
-#[cfg_attr(
-    any(test, feature = "test-panic", feature = "live"),
-    allow(dead_code, reason = "a test build locks under MUX_AGENTS_TEST_LOCKS")
-)]
 pub(crate) fn admission_root() -> Res<PathBuf> {
     lock_root(&Real, &passwd_home()?)
 }
 
 #[cfg(windows)]
-#[cfg_attr(
-    any(test, feature = "test-panic", feature = "live"),
-    allow(dead_code, reason = "a test build locks under MUX_AGENTS_TEST_LOCKS")
-)]
 pub(crate) fn admission_root() -> Res<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1366,7 +1430,7 @@ mod admission_tests {
                 Err((1, "state"))
             );
             assert_eq!(
-                lock_allowed(&ctx).map_err(|e| (e.code, e.check)),
+                lock_allowed(&ctx, Path::new("/state/goals")).map_err(|e| (e.code, e.check)),
                 Err((1, "state"))
             );
         }
@@ -1374,7 +1438,11 @@ mod admission_tests {
         let named = tmp.path().join("locks");
         ctx.env = Env::from_pairs([(TEST_LOCKS, named.to_str().unwrap())]);
         assert_eq!(mutex_key(&ctx, "k"), Ok(format!("{}|k", named.display())));
-        assert_eq!(lock_allowed(&ctx), Ok(()));
+        // The goals record's file lock goes under the test root, never beside a record in the state root.
+        assert_eq!(
+            lock_allowed(&ctx, Path::new("/state/goals")),
+            Ok(named.clone())
+        );
         assert!(!named.exists());
     }
 
