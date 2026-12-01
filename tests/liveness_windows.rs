@@ -12,8 +12,13 @@ const SID: &str = "0f11fc2f-2032-48ef-a920-4af2a8e5af50";
 
 #[test]
 fn a_live_process_that_denies_queries_is_unknown_and_kept() {
-    let dir = std::env::temp_dir().join(format!("liveness-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // A new folder of a fresh name: never one removed first, whose owner may still use it.
+    let dir = std::env::temp_dir().join(format!(
+        "liveness-{}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
     let ctx = native::ctx(&dir.join("state"));
     let mut child = Command::new("ping")
         .args(["-n", "60", "127.0.0.1"])

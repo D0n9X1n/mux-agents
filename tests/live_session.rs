@@ -51,8 +51,13 @@ fn entry(bin: &Path) -> PathBuf {
 #[test]
 fn the_walk_finds_the_real_client_through_a_shell_and_sweep_follows_its_life() {
     for (name, kind) in [("claude", Client::Claude), ("copilot", Client::Copilot)] {
-        let dir = std::env::temp_dir().join(format!("live-session-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // A new folder of a fresh name: never one removed first, whose owner may still use it.
+        let dir = std::env::temp_dir().join(format!(
+            "live-session-{}-{name}-{}",
+            std::process::id(),
+            mux_agent::util::hex_id().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let client = bin.join(format!("{name}{EXE}"));

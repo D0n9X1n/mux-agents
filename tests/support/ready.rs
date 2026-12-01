@@ -115,11 +115,14 @@ fn exit_code(c: &mut Command, limit: Duration) -> Option<i32> {
     crate::bounded::output(c, limit).ok()?.status.code()
 }
 
-/// A fresh folder for one test, under the temp dir.
+/// A fresh folder for one test, under the temp dir: a new one of a fresh name, never one removed first.
 fn fresh(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mux-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "mux-{tag}-{}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
     dir
 }
 

@@ -163,9 +163,9 @@ fn core_drop_spares_another_fixture() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
-// A holder is found by its socket: the core names each holder's socket after its own, `<socket stem>.holder.<id>.sock`
-// (`<dir>/h.holder.<id>.sock` beside `<dir>/h.sock`; `\.\pipe\<session>.holder.<id>.sock` on Windows). Only a holder
-// of this fixture's socket, and what descends from it, is chosen; each with a start no earlier than its parent's.
+// A holder is a process that holds one of this fixture's holder sockets (`<dir>/h.holder.<id>.sock` beside
+// `<dir>/h.sock`; on Windows a process naming `\\.\pipe\<session>.holder.<id>.sock`). Only such a holder, and what
+// descends from it, is chosen; each with a start no earlier than its parent's.
 #[test]
 fn leftovers_are_this_fixtures_holders_and_their_descendants() {
     use mux_agent::proc::Row;
@@ -211,11 +211,14 @@ fn leftovers_are_this_fixtures_holders_and_their_descendants() {
             &["tmux", "-S", "/tmp/mxit-7-1/s", "new-session"],
         ),
     ];
-    let marks = [private_core::holder_mark("/tmp/mxit-7-1/h.sock")];
+    // The holders are the processes that hold this fixture's holder sockets (100, and 110 without a start); 105 only
+    // names one in its argv, as a stranger could.
+    let holders = [100, 110];
     assert_eq!(
-        private_core::leftovers(&table, &marks),
+        private_core::leftovers(&table, |r| holders.contains(&r.pid)),
         [(100, Some(50)), (101, Some(51)), (102, Some(52))]
     );
+    let marks = [private_core::holder_mark("/tmp/mxit-7-1/h.sock")];
     assert_eq!(marks[0], "/tmp/mxit-7-1/h.holder.");
     assert_eq!(
         private_core::holder_mark(r"\.\pipe\mux-test-9-0123456789ab"),
@@ -237,19 +240,9 @@ fn core_drop_ends_a_holder_whose_core_is_gone() {
         &d,
     )
     .expect("a kept shell");
-    let status = private_core::run(core.command(&["server", "status", "--json"]), &d).unwrap();
-    let pid = status["pid"].as_u64().expect("the core pid") as u32;
+    // The core is proven by its socket and ended through its handle where the OS gives one (`kill_core`).
+    core.kill_core();
     let host = mux_agent::proc::host();
-    let start = host.open(pid).map(|o| o.start);
-    assert!(private_core::kill_pid(pid), "kill of the core {pid}");
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while host.open(pid).map(|o| o.start) == start {
-        assert!(
-            std::time::Instant::now() < end,
-            "the core {pid} survived its kill"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
     let socket = core
         .env
         .iter()
@@ -416,6 +409,8 @@ fn an_exited_child_still_held_is_not_listed() {
         "an exited child is not listed while it is still held"
     );
     drop(child);
+    // The child exited (checked above), so nothing of this test holds its folder.
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 // On the real process table, on every OS: a child running this binary's `hold` is listed until it exits (its
@@ -522,4 +517,105 @@ fn a_drop_note_probe() {
     }
     let _guard = core;
     panic!("the test fails while its core is held");
+}
+
+// The holder of a socket is read from the socket table, never from a process's arguments: a socket name need not be
+// UTF-8, and only an exact path matches.
+#[test]
+fn a_socket_is_found_by_its_exact_path_among_names_that_are_not_utf8() {
+    let mut table = b"Num RefCount Protocol Flags Type St Inode Path\n".to_vec();
+    table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 111 /tmp/odd\xff\xfe.sock\n");
+    table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 222 /tmp/x/h.sock\n");
+    table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 333 /tmp/x/h.sock.old\n");
+    assert_eq!(
+        private_core::socket_inodes(&table, b"/tmp/x/h.sock"),
+        ["socket:[222]"]
+    );
+}
+
+// A started private core is the one process holding its socket, and a process that only names that path in its
+// arguments holds nothing.
+#[cfg(unix)]
+#[test]
+fn a_cores_socket_is_held_by_the_core_alone() {
+    let d = root();
+    let mut core = PrivateCore::new(
+        PrivateCore::installed(),
+        &d,
+        &std::env::var_os("PATH").unwrap(),
+    );
+    core.start();
+    let status = private_core::run(core.command(&["server", "status", "--json"]), &d).unwrap();
+    let pid = status["pid"].as_u64().unwrap() as u32;
+    let socket = d.join("h.sock");
+    // A process whose argv names the socket's path, which it never opens.
+    let mut named = bounded::spawn(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30", "sh"])
+            .arg(&socket),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(private_core::socket_holders(&socket), Some(vec![pid]));
+    let _ = named.kill();
+    let _ = named.wait();
+    assert!(core.stop());
+    drop(core);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+// A stop that exits 0 proves nothing by itself: a fake core whose start leaves a process holding the fixture's socket,
+// and whose stop prints `{}` and exits 0 without ending it, is not counted stopped. The fixture keeps its folder
+// (`core-stop-failed`) and reports, and the process holding the socket is what its sweep ends.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_exits_zero_without_ending_the_core_is_no_stop() {
+    let d = root();
+    std::fs::create_dir(&d).unwrap();
+    let core_dir = d.join("core");
+    let fake = d.join("fake-hc");
+    // `server start` binds the socket in a detached holder; `server status` names it; `server stop` lies.
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1 $2" in
+"server start")
+  nohup /usr/bin/python3 -c 'import os,socket,sys,time
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+open(sys.argv[2],"w").write(str(os.getpid()))
+time.sleep(120)' "$HC_SOCKET" "$MUX_IT_DIR/fake.pid" >/dev/null 2>&1 &
+  i=0; while [ ! -s "$MUX_IT_DIR/fake.pid" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  echo '{}' ;;
+"server status") printf '{"pid":%s}\n' "$(cat "$MUX_IT_DIR/fake.pid")" ;;
+"server stop") echo '{}' ;;
+*) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = PrivateCore::new(fake, &core_dir, "/usr/bin:/bin".as_ref());
+    core.start();
+    let pid: u32 = std::fs::read_to_string(core_dir.join("fake.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let start = mux_agent::proc::host().open(pid).map(|o| o.start);
+    assert!(!core.stop(), "a stop that left the core running");
+    assert!(
+        core_dir.join("core-stop-failed").exists(),
+        "the folder is kept"
+    );
+    // End what the fake left, by its proven identity, then let the fixture go.
+    if let Some(opened) = mux_agent::proc::host()
+        .open(pid)
+        .filter(|o| Some(o.start) == start)
+    {
+        let _ = private_core::kill_pid(opened.pid);
+    }
+    private_core::wait_gone(&[(pid, start)], std::time::Duration::from_secs(10));
+    std::mem::forget(core);
+    std::fs::remove_dir_all(&d).unwrap();
 }

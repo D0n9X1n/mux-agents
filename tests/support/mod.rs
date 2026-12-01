@@ -122,15 +122,19 @@ pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
-/// A private temp dir, removed on drop. Short, so `<dir>/s` fits a Unix socket path.
+/// A private temp dir, removed on drop. Short, so `<dir>/s` fits a Unix socket path. Always a new folder of a fresh
+/// random name, created exclusively: a fixture never removes a folder it did not make, whose core may still run.
 pub struct Dir(PathBuf);
 
 impl Dir {
     pub fn new() -> Dir {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::SeqCst);
-        let raw = PathBuf::from(format!("/tmp/mxit-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&raw);
+        let raw = PathBuf::from(format!(
+            "/tmp/mxit-{}-{n}-{}",
+            std::process::id(),
+            &mux_agent::util::hex_id().unwrap()[..6]
+        ));
         std::fs::DirBuilder::new().mode(0o700).create(&raw).unwrap();
         // /tmp is a symlink on macOS; panes report the real path.
         let dir = Dir(std::fs::canonicalize(&raw).unwrap());

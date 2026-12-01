@@ -176,12 +176,14 @@ impl Live {
         }
         static N: AtomicU32 = AtomicU32::new(0);
         let socket = format!(
-            "mxit-{}-{}",
+            "mxit-{}-{}-{}",
             std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
+            N.fetch_add(1, Ordering::Relaxed),
+            &mux_agent::util::hex_id().unwrap()[..6]
         );
+        // A new folder of a fresh name: never one removed first, whose core may still run.
         let dir = std::env::temp_dir().join(&socket);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
         for sub in ["bin", "state"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
@@ -432,7 +434,9 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        let core_stopped = self.core.stop();
+        // The core is stopped and swept before anything else, while its folder (inside `dir`) is still there; the
+        // folder is removed only after, and kept when the core may still run.
+        let core_stopped = self.core.finish();
         // The fake clients quit when this file appears; then the server and its panes go.
         let _ = std::fs::write(self.dir.join("quit"), "");
         std::thread::sleep(Duration::from_millis(500));

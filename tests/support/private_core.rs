@@ -14,6 +14,9 @@ pub struct PrivateCore {
     pub env: Vec<(&'static str, OsString)>,
     owned: bool,
     started: bool,
+    // `finish` ran (its answer in `clean`): the drop does not tear down again.
+    finished: bool,
+    clean: bool,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -113,6 +116,8 @@ impl PrivateCore {
             env,
             owned: false,
             started: false,
+            finished: false,
+            clean: false,
         }
     }
     pub fn apply(&self, c: &mut Command) {
@@ -170,17 +175,21 @@ impl PrivateCore {
     /// gone from the process table before the core starts again: a killed client still listed, its argv naming its
     /// conversation, is what `up` would name as that conversation's holder.
     pub fn kill_hard_with(&mut self, terminals: &[(u32, Option<i64>)]) {
-        let status =
-            run(self.command(&["server", "status", "--json"]), &self.dir).expect("core status");
-        let pid = status["pid"]
-            .as_u64()
-            .expect("hc server status --json names the core pid") as u32;
-        assert!(kill_pid(pid), "kill of the core {pid} failed");
-        // Signalled only when the pid opens with its recorded start: never a reused pid, nor one whose start cannot
-        // be read.
-        let same = |pid: u32, start| mux_agent::proc::host().open(pid).map(|o| o.start) == start;
+        self.kill_core();
+        // Each opened with its recorded start, and ended through its handle where the OS gives one: never a reused pid,
+        // nor one whose start cannot be read. macOS has none: its signal goes by pid right after the start check.
+        let host = mux_agent::proc::host();
         for (pid, start) in kill_order(terminals) {
-            if start.is_some() && same(pid, start) && !kill_pid(pid) {
+            let Some(opened) = start.and(host.open(pid)).filter(|o| Some(o.start) == start) else {
+                continue;
+            };
+            let killed = if opened.handle().is_some() {
+                host.kill(opened)
+            } else {
+                drop(opened);
+                host.open(pid).map(|o| o.start) == start && kill_pid(pid)
+            };
+            if !killed {
                 // A failed kill is waited out on the process table, not on whether the pid opens: a held handle keeps a
                 // process that already exited openable.
                 let end = Instant::now() + Duration::from_secs(5);
@@ -213,16 +222,85 @@ impl PrivateCore {
         self.owned = true;
         self.started = true;
     }
+    /// This fixture's running core: the pid `server status` names, opened with its start, proven to be the process
+    /// holding this fixture's socket (Unix) — not merely a process with that number. None when it is not proven.
+    pub fn running_core(&self) -> Option<mux_agent::proc::Opened> {
+        let status = run(self.command(&["server", "status", "--json"]), &self.dir).ok()?;
+        let pid = u32::try_from(status["pid"].as_u64()?).ok()?;
+        let opened = mux_agent::proc::host().open(pid)?;
+        #[cfg(unix)]
+        {
+            let socket = PathBuf::from(&self.env.iter().find(|(k, _)| *k == "HC_SOCKET")?.1);
+            // Under the path as given and its real path (macOS `/tmp` is a link): lsof names the bound one.
+            let real = fs::canonicalize(&socket).unwrap_or_else(|_| socket.clone());
+            let mut holders = socket_holders(&socket)?;
+            if real != socket {
+                holders.extend(socket_holders(&real)?);
+            }
+            holders.sort_unstable();
+            holders.dedup();
+            if holders != [pid] {
+                return None;
+            }
+        }
+        Some(opened)
+    }
+
+    /// Ends this fixture's core, proven by `running_core`: through its process handle where the OS gives one (Linux
+    /// pidfd, Windows), else (macOS) by its pid right after the proof, re-checking that its start is unchanged. Then
+    /// waits until the process table no longer lists it. A core that cannot be proven or does not end panics.
+    pub fn kill_core(&self) {
+        let opened = self
+            .running_core()
+            .expect("the core is running and holds this fixture's socket");
+        let (pid, start) = (opened.pid, Some(opened.start));
+        let host = mux_agent::proc::host();
+        if opened.handle().is_some() {
+            assert!(host.kill(opened), "kill of the core {pid} failed");
+        } else {
+            // shortcut: macOS has no process handle, so the signal goes by pid; the window is the instant between
+            // the start re-check and the signal, after the socket proof above.
+            drop(opened);
+            assert!(
+                host.open(pid).map(|o| o.start) == start && kill_pid(pid),
+                "kill of the core {pid} failed"
+            );
+        }
+        wait_gone(&[(pid, start)], Duration::from_secs(10));
+    }
+
     pub fn start(&mut self) {
         self.owned = true;
         self.started = true;
         run(self.command(&["server", "start", "--json"]), &self.dir).expect("private core start");
     }
+    /// Stops this fixture's core. A stop that exits 0 proves nothing by itself: the core is identified first (its
+    /// pid and start, holding the socket: `running_core`), and the stop counts only once that process is gone. A core
+    /// that answers no status is not running.
     pub fn stop(&mut self) -> bool {
         if !self.owned {
             return true;
         }
-        match run(self.command(&["server", "stop", "--json"]), &self.dir) {
+        let running = self.running_core().map(|o| (o.pid, Some(o.start)));
+        let stopped = run(self.command(&["server", "stop", "--json"]), &self.dir).and_then(|v| {
+            let Some(core) = running else {
+                return Ok(v);
+            };
+            let host = mux_agent::proc::host();
+            let left = wait_gone_in(
+                || host.table().unwrap_or_default(),
+                &[core],
+                Duration::from_secs(10),
+            );
+            if left.is_empty() {
+                Ok(v)
+            } else {
+                Err(io::Error::other(format!(
+                    "the stop exited 0, but the core {core:?} still runs"
+                )))
+            }
+        });
+        match stopped {
             Ok(_) => {
                 self.owned = false;
                 true
@@ -267,7 +345,20 @@ impl PrivateCore {
             let Ok(table) = host.table() else {
                 return left;
             };
-            left = leftovers(&table, &marks);
+            #[cfg(unix)]
+            let Some(holders) = held_by(&self.dir, &marks) else {
+                return left;
+            };
+            #[cfg(unix)]
+            let holds = |r: &mux_agent::proc::Row| holders.contains(&r.pid);
+            #[cfg(windows)]
+            let holds = |r: &mux_agent::proc::Row| {
+                r.argv
+                    .iter()
+                    .flatten()
+                    .any(|a| marks.iter().any(|m| a.starts_with(m.as_str())))
+            };
+            left = leftovers(&table, holds);
             if left.is_empty() {
                 return left;
             }
@@ -287,10 +378,18 @@ impl PrivateCore {
         left
     }
 }
-impl Drop for PrivateCore {
-    fn drop(&mut self) {
-        let _ = self.stop();
+impl PrivateCore {
+    /// The teardown, once: the stop, then the sweep of whatever the core left (`sweep`), so a fixture that holds this
+    /// core can end it before removing its own folder. Whether nothing of the core is left: when something is, the
+    /// folder is marked kept (`core-stop-failed`) and the remains are named. Later calls, and the drop, do nothing.
+    pub fn finish(&mut self) -> bool {
+        if self.finished {
+            return self.clean;
+        }
+        self.finished = true;
+        let stopped = self.stop();
         let left = self.sweep();
+        self.clean = stopped && left.is_empty();
         if !left.is_empty() {
             let message = format!("private core processes still running: {left:?}");
             let _ = fs::write(self.dir.join("core-stop-failed"), &message);
@@ -300,6 +399,12 @@ impl Drop for PrivateCore {
                 panic!("{message}");
             }
         }
+        self.clean
+    }
+}
+impl Drop for PrivateCore {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 /// A line on stderr from a fixture's teardown, which may run while a test unwinds: a write that fails (stderr closed or
@@ -458,6 +563,67 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
+/// The `socket:[<inode>]` links of the Unix sockets bound at `want` in a `/proc/net/unix` table, read as bytes: another
+/// socket's name need not be UTF-8.
+pub fn socket_inodes(table: &[u8], want: &[u8]) -> Vec<String> {
+    table
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&[u8]> = l
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|f| !f.is_empty())
+                .collect();
+            (f.len() >= 8 && f[7] == want)
+                .then(|| format!("socket:[{}]", String::from_utf8_lossy(f[6])))
+        })
+        .collect()
+}
+
+/// The processes that hold the Unix socket at `path` open (the process listening on it and any it handed it to): on
+/// macOS by `lsof`, on Linux by the socket's inode in /proc/net/unix and the descriptors that link to it. None when
+/// they cannot be read; an empty list when none holds it. This is ownership: a process that only names the path in
+/// its arguments holds nothing.
+#[cfg(unix)]
+pub fn socket_holders(path: &Path) -> Option<Vec<u32>> {
+    let mut holders: Vec<u32> = if cfg!(target_os = "macos") {
+        let mut lsof = Command::new("/usr/sbin/lsof");
+        lsof.args(["-t", "-U", "-a"]).arg(path);
+        let out = super::bounded::output(&mut lsof, Duration::from_secs(30)).ok()?;
+        // lsof exits 1 when nothing has the file open.
+        if !out.status.success() && !out.stdout.is_empty() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    } else {
+        use std::os::unix::ffi::OsStrExt;
+        let table = fs::read("/proc/net/unix").ok()?;
+        let inodes = socket_inodes(&table, path.as_os_str().as_bytes());
+        if inodes.is_empty() {
+            return Some(Vec::new());
+        }
+        fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                    fds.flatten().any(|fd| {
+                        fs::read_link(fd.path())
+                            .is_ok_and(|l| inodes.iter().any(|i| l.as_os_str() == i.as_str()))
+                    })
+                })
+            })
+            .collect()
+    };
+    holders.sort_unstable();
+    holders.dedup();
+    Some(holders)
+}
+
 /// The prefix of every holder socket of the core at `socket`: the core names each holder's socket after its own,
 /// `<socket stem>.holder.<id>.sock` (`<dir>/h.holder.<id>.sock` beside `<dir>/h.sock`; on Windows
 /// `\\.\pipe\<session>.holder.<id>.sock`). The stem ends in this fixture's unique dir or session, so no other
@@ -466,20 +632,18 @@ pub fn holder_mark(socket: &str) -> String {
     format!("{}.holder.", socket.strip_suffix(".sock").unwrap_or(socket))
 }
 
-/// The processes this fixture's core left running, from one process table: each holder whose argv names a socket
-/// starting with one of `marks`, and every descendant of one. Each comes with its start, so a pid reused before the
-/// kill is never signalled. A row without a start is never chosen (it could not be checked again before the signal),
-/// nor is a child that started before its parent: its parent link names an earlier process that had the pid.
-pub fn leftovers(table: &[mux_agent::proc::Row], marks: &[String]) -> Vec<(u32, Option<i64>)> {
-    let holder = |r: &mux_agent::proc::Row| {
-        r.argv
-            .iter()
-            .flatten()
-            .any(|a| marks.iter().any(|m| a.starts_with(m.as_str())))
-    };
+/// The processes this fixture's core left running, from one process table: each holder (`holds`: a process that holds
+/// one of this fixture's holder sockets open, `held_by`), and every descendant of one. Each comes with its start, so a
+/// pid reused before the kill is never signalled. A row without a start is never chosen (it could not be checked
+/// again before the signal), nor is a child that started before its parent: its parent link names an earlier process
+/// that had the pid.
+pub fn leftovers(
+    table: &[mux_agent::proc::Row],
+    holds: impl Fn(&mux_agent::proc::Row) -> bool,
+) -> Vec<(u32, Option<i64>)> {
     let mut found: Vec<(u32, Option<i64>)> = table
         .iter()
-        .filter(|r| r.start.is_some() && holder(r))
+        .filter(|r| r.start.is_some() && holds(r))
         .map(|r| (r.pid, r.start))
         .collect();
     let mut at = 0;
@@ -494,4 +658,38 @@ pub fn leftovers(table: &[mux_agent::proc::Row], marks: &[String]) -> Vec<(u32, 
         at += 1;
     }
     found
+}
+
+/// The pids holding this fixture's holder sockets open, or None when that cannot be read. On Unix, each
+/// `<stem>.holder.<id>.sock` beside the core's socket (under the dir as given and its real path) is asked for its
+/// holders (`socket_holders`). Windows named pipes have no such query here: a holder there is a process whose argv names
+/// one of `marks` (`holder_mark`); the pipe names carry this fixture's unique session, so no other fixture's or person's
+/// holder carries them.
+#[cfg(unix)]
+pub fn held_by(dir: &Path, marks: &[String]) -> Option<Vec<u32>> {
+    let _ = marks;
+    // A socket is known by the path it was bound at: macOS's `/tmp` is a link to `/private/tmp`, and lsof names a
+    // socket by the real path, so each holder socket is asked under the dir as given and under its real path.
+    let mut pids = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Ok(real) = fs::canonicalize(dir)
+        && real != dir
+    {
+        dirs.push(real);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Some(pids);
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with("h.holder.") && text.ends_with(".sock") {
+            for d in &dirs {
+                pids.extend(socket_holders(&d.join(&name))?);
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    Some(pids)
 }

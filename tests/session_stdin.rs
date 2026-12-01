@@ -23,9 +23,13 @@ fn hook(field: &str) -> String {
 
 /// Runs `command` from the plugin root with `body` on stdin; the exit code, the reply, whether `live/` exists.
 fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, bool) {
-    let dir = std::env::temp_dir().join(format!("session-stdin-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // A new folder of a fresh name: never one removed first, whose owner may still use it.
+    let dir = std::env::temp_dir().join(format!(
+        "session-stdin-{}-{label}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
     for v in [
         "TMUX",
         "RMUX",
