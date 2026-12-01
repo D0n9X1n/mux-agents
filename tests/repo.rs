@@ -6522,3 +6522,35 @@ fn the_scripts_private_runner_drops_the_callers_hc_and_mux_variables() {
     assert_eq!(get("HOME"), Some(under("home").as_str()));
     assert_eq!(get("XDG_RUNTIME_DIR"), Some(under("run").as_str()));
 }
+
+#[test]
+fn the_real_lock_root_pin_sees_a_write_through_the_reader_and_a_split_path() {
+    const READER: &str =
+        "fn real_lock_root() -> PathBuf {\n    home.join(\".local/state/mux-agents/locks\")\n}\n";
+    let user = |body: &str| {
+        format!("{READER}fn a_test_run_locks_nothing_under_the_real_lock_root() {{\n{body}}}\n")
+    };
+    let file = REAL_LOCK_ROOT_READER.0;
+    // The one user, reading only: no finding.
+    let read =
+        user("    let real = real_lock_root();\n    assert!(!lock(&real, &key).exists());\n");
+    assert_eq!(real_lock_root_findings(file, &read), Vec::<String>::new());
+    for bad in [
+        // The one user writes or deletes through the real root.
+        user("    let real = real_lock_root();\n    std::fs::remove_file(lock(&real, &key)).unwrap();\n"),
+        user("    let real = real_lock_root();\n    std::fs::create_dir_all(&real).unwrap();\n"),
+        // The reader called from any other test.
+        format!("{READER}fn other() {{\n    let real = real_lock_root();\n    assert!(!real.exists());\n}}\n"),
+        // The real root built from separate joins, anywhere.
+        "fn f() {\n    home.join(\".local\").join(\"state\").join(\"mux-agents\").join(\"locks\")\n}\n".to_string(),
+        "fn f() {\n    let base = home.join(\".local/state\");\n    base.join(\"mux-agents\").join(\"locks\")\n}\n"
+            .to_string(),
+    ] {
+        let found = real_lock_root_findings(file, &bad);
+        assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
+    }
+    // A fixture's own mux-agents state folder, with no locks, is no real root.
+    let fixture =
+        "fn f() {\n    dir.join(\"core-state\").join(\"mux-agents\").join(\"state\")\n}\n";
+    assert_eq!(real_lock_root_findings(file, fixture), Vec::<String>::new());
+}
