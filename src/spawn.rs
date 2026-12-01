@@ -1918,6 +1918,27 @@ mod tests {
         assert!(out.stdout.contains("GONE None\n"), "{}", out.stdout);
     }
 
+    // A child given an exact environment starts in that environment's home, never this process's: a private HOME
+    // (USERPROFILE on Windows) is its working folder too.
+    #[test]
+    fn captured_env_starts_the_child_in_its_own_home() {
+        let tmp = TempDir::new();
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| !k.to_string_lossy().eq_ignore_ascii_case(home))
+            .collect();
+        env.push((home.into(), tmp.path().into()));
+        let args = probe_args("probe_report", &[]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = captured_env(&me(), &args, Duration::from_secs(10), &env).unwrap();
+        let want = std::fs::canonicalize(tmp.path()).unwrap();
+        assert!(
+            out.stdout.contains(&format!("CWD {want:?}\n")),
+            "{}",
+            out.stdout
+        );
+    }
+
     #[test]
     fn captured_drains_both_pipes_past_their_buffers() {
         let out = probe("probe_drain", &[], Duration::from_secs(10)).unwrap();
