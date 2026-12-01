@@ -900,3 +900,18 @@ fn holders_that_leave_by_themselves_start_no_core() {
         said(&w.log)
     );
 }
+
+// A core that comes back on its endpoint after its stop (an hc call that started it again) keeps the folder: the
+// release asks every core's endpoint once more after the holder read, and names the pid that answers there.
+#[test]
+fn a_core_that_starts_again_after_its_stop_keeps_the_folder_naming_it() {
+    let w = World::new();
+    let root = w.root();
+    // The proof's two reads see pid 7; every read after its stop sees pid 9, a core started again.
+    root.handle()
+        .core(FakeCore::new(&w.log, vec![status(7), status(7), status(9)]));
+    let why = kept(&root.release());
+    assert!(why.contains("pid 9") && why.contains("h.sock"), "{why}");
+    assert!(root.path().is_dir());
+    std::mem::forget(root);
+}
