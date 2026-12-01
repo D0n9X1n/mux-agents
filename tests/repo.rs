@@ -6773,3 +6773,59 @@ fn the_real_lock_root_pin_sees_a_write_through_the_reader_and_a_split_path() {
         "fn f() {\n    dir.join(\"core-state\").join(\"mux-agents\").join(\"state\")\n}\n";
     assert_eq!(real_lock_root_findings(file, fixture), Vec::<String>::new());
 }
+
+/// In Rust `src` (file `file`): each call in its `#[cfg(test)]` code that resolves the account's real lock root
+/// (`admission_root(`, or `lock_root(`/`with_lock_under(` given `passwd_home(`), as `file:line: text`, unless `allowed`
+/// names the file and a text on that line. A unit test locks and walks only a fixture's home.
+fn real_root_unit_findings(file: &str, src: &str, allowed: &[(&str, &str, &str)]) -> Vec<String> {
+    let code = mask(src);
+    let kept = blanked(src, false);
+    let spans = test_spans(code.as_bytes());
+    let mut found = Vec::new();
+    for (n, line) in kept.lines().enumerate() {
+        let at = kept.lines().take(n).map(|l| l.len() + 1).sum::<usize>();
+        if !spans.iter().any(|&(a, b)| a <= at && at < b) {
+            continue;
+        }
+        let squeezed: String = line.split_whitespace().collect();
+        let walks = squeezed.contains("admission_root(")
+            || ((squeezed.contains("lock_root(") || squeezed.contains("with_lock_under("))
+                && squeezed.contains("passwd_home("));
+        if walks && !allowed.iter().any(|a| a.0 == file && line.contains(a.1)) {
+            found.push(format!("{file}:{}: {}", n + 1, line.trim()));
+        }
+    }
+    found
+}
+
+/// Unit tests that may resolve the real root, each with why: none of them walks or writes it.
+const REAL_ROOT_UNIT_EXCEPTIONS: [(&str, &str, &str); 1] = [(
+    "src/state/lock.rs",
+    "admission_root().unwrap(),",
+    "Windows only: compares the known LocalAppData path with LOCALAPPDATA, no file is opened",
+)];
+
+#[test]
+fn no_unit_test_walks_the_real_lock_root() {
+    let planted = "fn real() {}\n#[cfg(test)]\nmod tests {\n    fn a() {\n        lock_root(&Real, &passwd_home().unwrap());\n    }\n\
+        fn b() {\n        let r = admission_root();\n    }\n    fn c() {\n        with_lock_under(&ctx, &home, \"k\", f);\n    }\n}\n\
+        fn outside() {\n    lock_root(&Real, &passwd_home()?)\n}\n";
+    assert_eq!(real_root_unit_findings("x.rs", planted, &[]).len(), 2);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for path in files {
+        let file = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        found.extend(real_root_unit_findings(
+            &file,
+            &repo_file(&file),
+            &REAL_ROOT_UNIT_EXCEPTIONS,
+        ));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
