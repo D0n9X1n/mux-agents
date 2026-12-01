@@ -5843,10 +5843,24 @@ const SPAWN_NAMES: [&str; 5] = [
     r#""herdr-core.exe""#,
 ];
 
-/// In Rust `src` (file `file`): every `Command::new` of mux-agent or hc (an argument naming one of `SPAWN_NAMES`, a
-/// `let` or `const` holding one in scope, or a field of `fields` for that file) whose function never calls
-/// `private_env(`, or that calls `.env_clear()` on it, unless `allowed` names its file, function and statement. Also the
-/// allowed exceptions it saw, as (function, statement), so one that is gone is seen.
+/// Text on a command that makes it a launch of mux-agent even when its program is another one: the built binary, the
+/// variables that hand it on (the entry shims' MUX_AGENTS_BIN, the fake client's MUX_IT_ENTRY), and MUX_IT_DIR, without
+/// which the fake client runs nothing (with it, a `--session-id` or `--resume` runs `mux-agent report` from PATH).
+const LAUNCH_MARKERS: [&str; 4] = [
+    "CARGO_BIN_EXE_mux-agent",
+    r#""MUX_AGENTS_BIN""#,
+    r#""MUX_IT_ENTRY""#,
+    r#""MUX_IT_DIR""#,
+];
+
+/// In Rust `src` (file `file`): every launch of mux-agent or hc not given the private env, unless `allowed` names its
+/// file, function and a text on its line. A launch is a `Command::new` whose argument names one of `SPAWN_NAMES`, a
+/// `let`, `const` or `static` holding one in scope, or a field of `fields` for that file; or one whose command (up to
+/// the next `Command::new` of its function) carries a `LAUNCH_MARKERS` text; or a library launch with this process's
+/// own environment, a `Box::new(..NativeHc)` (a context whose hc calls inherit it) or `spawn::captured(`. A command
+/// launch must be bound by `let`, and that same variable given to `private_env(&mut <name>` later in its function;
+/// one cleared there (`env_clear()`) is a finding too. Also the allowed exceptions it saw, as (function, text), in
+/// order, so one that is gone is seen.
 fn private_env_findings(
     file: &str,
     src: &str,
@@ -5877,6 +5891,11 @@ fn private_env_findings(
             })
             .unwrap_or(b.len())
     };
+    let ident = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
     // The names holding one: a `let` (in scope in its function) or a `const` or `static` (in the whole file).
     let mut holders: Vec<(String, Option<usize>)> = Vec::new();
     for spawned in SPAWN_NAMES {
@@ -5895,58 +5914,108 @@ fn private_env_findings(
                 continue;
             };
             let rest = rest.trim_start();
-            let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
+            let name = ident(rest.strip_prefix("mut ").unwrap_or(rest).trim_start());
             if !name.is_empty() {
                 holders.push((name, scope));
             }
         }
     }
-    const NEW: &str = "Command::new(";
-    let starts: Vec<(usize, String)> = code
-        .match_indices(NEW)
-        .map(|(at, _)| {
-            let open = at + NEW.len() - 1;
-            (at, kept[open + 1..close_of(open)].trim().to_string())
-        })
-        .filter(|(at, arg)| {
-            let bare = arg.trim_start_matches('&');
-            SPAWN_NAMES.iter().any(|n| arg.contains(n))
-                || fields.iter().any(|f| f.0 == file && f.1 == arg)
-                || holders.iter().any(|(name, scope)| {
-                    name == bare
-                        && scope.is_none_or(|open| enclosing(*at).is_some_and(|f| f.1 == open))
-                })
-        })
-        .collect();
+    // The line `at` is on, trimmed: what an exception names.
+    let line_of = |at: usize| {
+        let from = kept[..at].rfind('\n').map_or(0, |k| k + 1);
+        let to = kept[at..].find('\n').map_or(kept.len(), |k| at + k);
+        kept[from..to].trim()
+    };
     let (mut found, mut seen) = (Vec::new(), Vec::new());
-    for (n, (at, arg)) in starts.iter().enumerate() {
-        let Some((name, open, end)) = enclosing(*at) else {
-            found.push(format!("{file}: Command::new({arg}) outside a function"));
+    let excepted = |name: &str, at: usize, seen: &mut Vec<(String, String)>| {
+        let line = line_of(at);
+        match allowed
+            .iter()
+            .find(|a| a.0 == file && a.1 == name && line.contains(a.2))
+        {
+            Some(a) => {
+                seen.push((name.to_string(), a.2.to_string()));
+                true
+            }
+            None => false,
+        }
+    };
+    const NEW: &str = "Command::new(";
+    let news: Vec<usize> = code.match_indices(NEW).map(|(at, _)| at).collect();
+    for (n, &at) in news.iter().enumerate() {
+        let open = at + NEW.len() - 1;
+        let arg = kept[open + 1..close_of(open)].trim().to_string();
+        let Some((name, body_open, end)) = enclosing(at) else {
+            if SPAWN_NAMES.iter().any(|s| arg.contains(s)) {
+                found.push(format!("{file}: Command::new({arg}) outside a function"));
+            }
             continue;
         };
-        let line = kept[..*at].rfind('\n').map_or(0, |k| k + 1);
-        let statement = kept[line..].trim_start();
-        if let Some(a) = allowed
-            .iter()
-            .find(|a| a.0 == file && a.1 == name && statement.starts_with(a.2))
-        {
-            seen.push((name.clone(), a.2.to_string()));
+        // This command runs to the next `Command::new` in the same function, or the function's end.
+        let until = news.get(n + 1).map_or(*end, |&next| next.min(*end));
+        let bare = arg.trim_start_matches('&');
+        let direct = SPAWN_NAMES.iter().any(|s| arg.contains(s))
+            || fields.iter().any(|f| f.0 == file && f.1 == arg)
+            || holders
+                .iter()
+                .any(|(holder, scope)| holder == bare && scope.is_none_or(|o| *body_open == o));
+        let marked = LAUNCH_MARKERS.iter().any(|m| kept[at..until].contains(m));
+        if !direct && !marked {
             continue;
         }
-        // This command runs to the next spawn in the same function, or the function's end.
-        let until = starts.get(n + 1).map_or(*end, |next| next.0.min(*end));
-        if !code[*open..*end].contains("private_env(") {
+        if excepted(name, at, &mut seen) {
+            continue;
+        }
+        // Bound by `let [mut] <variable> = [path::]Command::new(`.
+        let start = code[..at].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+        let before = code[start..at].trim();
+        let variable = before
+            .strip_prefix("let ")
+            .map(|r| r.trim_start())
+            .map(|r| r.strip_prefix("mut ").unwrap_or(r).trim_start())
+            .map(&ident)
+            .filter(|v| !v.is_empty());
+        let Some(variable) = variable else {
             found.push(format!(
-                "{file}: fn {name}: Command::new({arg}) without private_env( in its function"
+                "{file}: fn {name}: Command::new({arg}) is not bound to a variable private_env can be given"
             ));
-        } else if code[*at..until].contains("env_clear()") {
+            continue;
+        };
+        if !code[at..*end].contains(&format!("private_env(&mut {variable},")) {
+            found.push(format!(
+                "{file}: fn {name}: Command::new({arg}) without private_env(&mut {variable}, ..)"
+            ));
+        } else if code[at..until].contains("env_clear()") {
             found.push(format!(
                 "{file}: fn {name}: Command::new({arg}) clears its environment"
             ));
+        }
+    }
+    // Library launches with this process's own environment.
+    let mut library: Vec<(usize, &str)> = code
+        .match_indices("Box::new(")
+        .filter(|(at, _)| {
+            let open = at + "Box::new(".len() - 1;
+            code[open + 1..close_of(open)].trim().ends_with("NativeHc")
+        })
+        .map(|(at, _)| {
+            (
+                at,
+                "a context whose hc calls inherit this process's environment (NativeHc)",
+            )
+        })
+        .collect();
+    library.extend(code.match_indices("spawn::captured(").map(|(at, _)| {
+        (
+            at,
+            "spawn::captured, which inherits this process's environment",
+        )
+    }));
+    library.sort();
+    for (at, what) in library {
+        let name = enclosing(at).map_or(String::new(), |f| f.0.clone());
+        if !excepted(&name, at, &mut seen) {
+            found.push(format!("{file}: fn {name}: {what}"));
         }
     }
     (found, seen)
