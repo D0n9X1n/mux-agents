@@ -402,12 +402,12 @@ pub(crate) fn admission_in<T>(
 
 /// Unix: the per-user lock root of `lock_root` (passwd home). Windows: `<FOLDERID_LocalAppData>\mux-agents\locks`.
 #[cfg(unix)]
-pub(crate) fn admission_root() -> Res<PathBuf> {
+pub fn admission_root() -> Res<PathBuf> {
     lock_root(&Real, &passwd_home()?)
 }
 
 #[cfg(windows)]
-pub(crate) fn admission_root() -> Res<PathBuf> {
+pub fn admission_root() -> Res<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
