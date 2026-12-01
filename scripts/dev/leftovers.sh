@@ -394,6 +394,8 @@ self-test)
     fakebin=$(mktemp -d "${TMPDIR:-/tmp}/leftovers-bin.XXXXXX") || { echo "self-test: no folder for the fake find"; exit 1; }
     made="$made$fakebin$nl"
     real_find=$(command -v find)
+    # The fake find's own "$2" and "$@" must reach the written script unexpanded, so the format is single-quoted.
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\nif [ "$2" = %s ]; then echo "find: %s/mxl-g%s-vanished: No such file or directory" >&2; exit 1; fi\nexec %s "$@"\n' \
         "'$race'" "$race" "$gid" "'$real_find'" >"$fakebin/find"
     chmod 700 "$fakebin/find"

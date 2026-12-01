@@ -161,6 +161,8 @@ pub struct Server {
     runs: u32,
     jobs: u32,
     lines: u32,
+    // The pane the last line was typed into (`type_line_in`): a timeout shows its screen, not only the root's.
+    typed_into: std::cell::RefCell<String>,
     clients_seen: usize,
     replies: HashMap<u64, u32>,
     // The server key mux-agent derives: sha256("<socket>|<pid>|<start>")[..16]; empty when the start is unreadable.
@@ -213,6 +215,7 @@ impl Server {
             runs: 0,
             jobs: 0,
             lines: 0,
+            typed_into: std::cell::RefCell::new(String::new()),
             clients_seen: 0,
             replies: HashMap::new(),
             key: String::new(),
@@ -386,6 +389,70 @@ impl Server {
         self.wait_up_to(WAIT, what, ready)
     }
 
+    /// What a timeout shows, to tell a line the pane never got from a pane that is busy or blocked: the root pane's
+    /// screen; the screen of the pane the last line was typed into, when that is another pane; every pane of the
+    /// server with its pid, tty, current command and dead flag; and the process tree under the typed-into pane's pid
+    /// (`ps -o pid,ppid,stat,tty,command`). Read only; each read that fails says so in place.
+    fn timeout_report(&self) -> String {
+        let text = |args: &[&str]| -> String {
+            let out = self.try_call(args);
+            if out.status.success() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                format!("(failed: {})", String::from_utf8_lossy(&out.stderr).trim())
+            }
+        };
+        let typed = self.typed_into.borrow().clone();
+        let mut report = format!(
+            "root pane {}:\n{}",
+            self.pane,
+            text(&["capture-pane", "-p", "-t", &self.pane])
+        );
+        if !typed.is_empty() && typed != self.pane {
+            report.push_str(&format!(
+                "\ntyped-into pane {typed}:\n{}",
+                text(&["capture-pane", "-p", "-t", &typed])
+            ));
+        }
+        report.push_str(&format!(
+            "\npanes:\n{}",
+            text(&[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id} pid=#{pane_pid} tty=#{pane_tty} cmd=#{pane_current_command} dead=#{pane_dead}",
+            ])
+        ));
+        let target = if typed.is_empty() {
+            self.pane.clone()
+        } else {
+            typed
+        };
+        let pid = text(&["display-message", "-p", "-t", &target, "#{pane_pid}"]);
+        let tty = text(&["display-message", "-p", "-t", &target, "#{pane_tty}"]);
+        let ps = crate::support::bounded::output(
+            Command::new("ps").args(["-A", "-o", "pid=,ppid=,stat=,tty=,command="]),
+            crate::support::bounded::LIMIT,
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_else(|e| format!("(ps failed: {e})"));
+        let (pid, tty) = (pid.trim(), tty.trim().trim_start_matches("/dev/"));
+        let tree: Vec<&str> = ps_tree(&ps, pid);
+        report.push_str(&format!(
+            "\nprocesses under {target} (pid {pid}):\n{}",
+            tree.join("\n")
+        ));
+        let on_tty: Vec<&str> = ps
+            .lines()
+            .filter(|l| !tty.is_empty() && l.split_whitespace().nth(3) == Some(tty))
+            .collect();
+        report.push_str(&format!(
+            "\nprocesses on its tty {tty}:\n{}",
+            on_tty.join("\n")
+        ));
+        report
+    }
+
     /// `wait` with its own limit.
     pub fn wait_up_to<T>(
         &self,
@@ -399,11 +466,10 @@ impl Server {
                 return found;
             }
             if Instant::now() > end {
-                let screen = self.try_call(&["capture-pane", "-p", "-t", &self.pane]);
-                let screen = String::from_utf8_lossy(&screen.stdout);
                 panic!(
-                    "{:?}: timed out waiting for {what}; pane:\n{screen}",
-                    self.mux
+                    "{:?}: timed out waiting for {what}; {}",
+                    self.mux,
+                    self.timeout_report()
                 );
             }
             std::thread::sleep(POLL);
@@ -422,6 +488,7 @@ impl Server {
     /// `type_line` in `pane`'s shell.
     fn type_line_in(&mut self, pane: &str, line: &str) {
         self.lines += 1;
+        *self.typed_into.borrow_mut() = pane.to_string();
         let path = self.dir.join(format!("line.{}.sh", self.lines));
         write_atomic(&path, format!("{line}\n"));
         self.send_keys_to(pane, &format!(". {}", quote(path.to_str().unwrap())));
@@ -928,4 +995,44 @@ fn require_list_names_each_multiplexer() {
     for bad in ["tmux3.2", "TMUX", "rmux,tmux38", "all"] {
         assert!(required(bad).is_err(), "{bad}");
     }
+}
+
+/// The lines of a `ps -o pid=,ppid=,...` listing for `root` and every process below it, the root's own line first.
+fn ps_tree<'a>(ps: &'a str, root: &str) -> Vec<&'a str> {
+    let rows: Vec<(&str, &str, &str)> = ps
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?, f.next()?, l))
+        })
+        .collect();
+    let mut keep: Vec<&str> = vec![root];
+    let mut out: Vec<&str> = rows.iter().filter(|r| r.0 == root).map(|r| r.2).collect();
+    let mut i = 0;
+    while i < keep.len() {
+        let parent = keep[i];
+        for r in rows.iter().filter(|r| r.1 == parent) {
+            if !keep.contains(&r.0) {
+                keep.push(r.0);
+                out.push(r.2);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn ps_tree_lists_a_tree_from_its_root() {
+    let ps = "1 0 Ss ?? init\n10 1 S ttys1 sh\n11 10 S ttys1 mux-agent\n12 11 S ttys1 hc\n20 1 S ttys2 other\n";
+    let got = ps_tree(ps, "10");
+    assert_eq!(
+        got,
+        [
+            "10 1 S ttys1 sh",
+            "11 10 S ttys1 mux-agent",
+            "12 11 S ttys1 hc"
+        ]
+    );
+    assert!(ps_tree(ps, "99").is_empty());
 }
