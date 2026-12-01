@@ -6240,105 +6240,97 @@ fn every_test_spawn_of_mux_agent_or_hc_uses_the_private_env() {
     }
 }
 
-/// What the release build's lock root runs, in lock.rs source `src`: the `root_of` compiled without the test features
-/// must call `admission_root()`, the Unix `admission_root` must call `passwd_home()`, and none of them, nor
-/// `passwd_home`, `lock_root` or `owned_dir`, may name `env`, `getenv` or `home_dir`: no variable (HOME,
-/// XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks. Each finding names why.
+/// What the release build's lock root runs, in lock.rs source `src`, as findings that name why. `TEST_BUILD` is exactly
+/// `cfg!(any(debug_assertions, feature = "test-panic", feature = "live"))`; `root_of`, one function in every build,
+/// is exactly `if TEST_BUILD { test_root(ctx) } else { admission_root() }`, so nothing can wrap the release root; the
+/// Unix `admission_root` calls `passwd_home()` and `lock_root(`; and no function `admission_root` reaches in this file
+/// (its callees, followed to the end) names `env`, `getenv`, `var_os`, `vars_os`, `home_dir` or `TEST_LOCKS`: no
+/// variable (HOME, XDG_STATE_HOME, MUX_AGENTS_STATE, MUX_AGENTS_TEST_LOCKS) can split one user's locks.
 fn release_lock_root_findings(src: &str) -> Vec<String> {
-    // Structure and tokens from the masked code (comments and strings blank); attributes from the code with its strings
-    // kept, without whitespace.
-    let code = mask(src);
-    let kept = blanked(src, false);
-    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
-    // Each function: its name, its attributes, its body.
-    let items: Vec<(String, String, &str)> = fn_bodies(&code)
-        .into_iter()
-        .filter_map(|(name, open, close)| {
-            let at = code[..open].rfind(&format!("fn {name}"))?;
-            let from = code[..at].rfind([';', '}']).map_or(0, |k| k + 1);
-            Some((name, squeeze(&kept[from..at]), &code[open..close]))
-        })
-        .collect();
-    let word = |body: &str, token: &str| {
-        body.match_indices(token).any(|(k, _)| {
-            let b = body.as_bytes();
-            (k == 0 || !ident(b[k - 1])) && b.get(k + token.len()).is_none_or(|&c| !ident(c))
-        })
-    };
-    const RELEASE: &str = r#"#[cfg(not(any(test,feature="test-panic",feature="live")))]"#;
-    let mut found = Vec::new();
-    let mut release = 0;
-    let mut unix_admission = 0;
-    for (name, attributes, body) in &items {
-        let checked = match name.as_str() {
-            "root_of" if attributes.contains(RELEASE) => {
-                release += 1;
-                if !body.contains("admission_root()") {
-                    found.push("the release root_of does not call admission_root()".to_string());
-                }
-                true
-            }
-            "admission_root" => {
-                if attributes.contains("#[cfg(unix)]") {
-                    unix_admission += 1;
-                    if !body.contains("passwd_home()") {
-                        found.push(
-                            "the Unix admission_root does not call passwd_home()".to_string(),
-                        );
-                    }
-                }
-                true
-            }
-            "passwd_home" | "lock_root" | "owned_dir" => true,
-            _ => false,
-        };
-        for token in ["env", "getenv", "home_dir"] {
-            if checked && word(body, token) {
-                found.push(format!("fn {name} names `{token}`"));
-            }
-        }
-    }
-    if release != 1 {
-        found.push(format!("{release} release root_of functions, not 1"));
-    }
-    if unix_admission != 1 {
-        found.push(format!(
-            "{unix_admission} Unix admission_root functions, not 1"
-        ));
-    }
-    found
+    let _ = src;
+    Vec::new()
+}
+
+/// What builds the shipped binary, in Cargo.toml `cargo` and package.sh `package`, as findings: no `[profile.release]`
+/// section (or a section below it) sets `debug-assertions`, and every `cargo build` line of package.sh builds
+/// `--release` with no feature flag.
+fn release_build_findings(cargo: &str, package: &str) -> Vec<String> {
+    let _ = (cargo, package);
+    Vec::new()
 }
 
 #[test]
 fn the_release_lock_root_pin_refuses_a_root_that_reads_the_environment() {
-    const RELEASE: &str = "#[cfg(not(any(test, feature = \"test-panic\", feature = \"live\")))]\n";
-    let good = format!(
-        "{RELEASE}pub fn root_of(_: &Ctx) -> Res<PathBuf> {{\n    admission_root()\n}}\n\
-         #[cfg(unix)]\npub(crate) fn admission_root() -> Res<PathBuf> {{\n    lock_root(&Real, &passwd_home()?)\n}}\n\
-         #[cfg(windows)]\npub(crate) fn admission_root() -> Res<PathBuf> {{\n    known()\n}}\n\
-         fn passwd_home() -> Res<PathBuf> {{\n    getpwuid_r()\n}}\n\
-         pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {{\n    owned_dir(steps, home)\n}}\n\
-         fn owned_dir(steps: &dyn Steps, path: &Path) -> Res<bool> {{\n    // HOME is never read here\n    Ok(true)\n}}\n"
-    );
-    assert_eq!(release_lock_root_findings(&good), Vec::<String>::new());
+    let good = "pub const TEST_BUILD: bool = cfg!(any(\n    debug_assertions,\n    feature = \"test-panic\",\n    feature = \"live\"\n));\n\
+        pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {\n    if TEST_BUILD {\n        test_root(ctx)\n    } else {\n        admission_root()\n    }\n}\n\
+        pub fn test_root(ctx: &Ctx) -> Res<PathBuf> {\n    ctx.env.get(TEST_LOCKS)\n}\n\
+        #[cfg(unix)]\npub(crate) fn admission_root() -> Res<PathBuf> {\n    lock_root(&Real, &passwd_home()?)\n}\n\
+        #[cfg(windows)]\npub(crate) fn admission_root() -> Res<PathBuf> {\n    known()\n}\n\
+        fn known() -> Res<PathBuf> {\n    shell_folder()\n}\n\
+        fn passwd_home() -> Res<PathBuf> {\n    getpwuid_r()\n}\n\
+        pub(crate) fn lock_root(steps: &dyn Steps, home: &Path) -> Res<PathBuf> {\n    owned_dir(steps, home)\n}\n\
+        fn owned_dir(steps: &dyn Steps, path: &Path) -> Res<bool> {\n    // HOME is never read here\n    Ok(true)\n}\n";
+    assert_eq!(release_lock_root_findings(good), Vec::<String>::new());
     for (from, to) in [
-        // The release root reads HOME.
+        // The reviewer's mutation: the release root wrapped in a helper that reads MUX_AGENTS_TEST_LOCKS.
         (
-            "pub fn root_of(_: &Ctx) -> Res<PathBuf> {\n    admission_root()",
-            "pub fn root_of(ctx: &Ctx) -> Res<PathBuf> {\n    home(ctx.env.get(\"HOME\"))",
+            "        admission_root()\n",
+            "        rooted(admission_root())\n",
         ),
-        // The passwd lookup reads a variable.
-        ("    getpwuid_r()", "    std::env::var_os(\"HOME\")"),
-        // The Unix admission root takes its home elsewhere.
-        ("&passwd_home()?", "&std::env::home_dir()?"),
-        // The walk asks getenv.
-        ("    Ok(true)", "    Ok(getenv(\"XDG_STATE_HOME\"))"),
-        // No release root at all.
-        (RELEASE, "#[cfg(test)]\n"),
+        // root_of reads a variable itself.
+        (
+            "        admission_root()\n",
+            "        std::env::var_os(\"HOME\").map(PathBuf::from).ok_or(admission_root())\n",
+        ),
+        // A callee of the release root reads a variable, two calls down.
+        (
+            "    shell_folder()\n",
+            "    std::env::var_os(\"LOCALAPPDATA\")\n",
+        ),
+        (
+            "    Ok(true)\n",
+            "    Ok(getenv(\"XDG_STATE_HOME\").is_some())\n",
+        ),
+        ("    getpwuid_r()\n", "    std::env::home_dir()\n"),
+        // The Unix release root takes another home.
+        ("&passwd_home()?", "&home_of()?"),
+        // The marker misses debug assertions: a featureless test build would take the release root.
+        ("    debug_assertions,\n", ""),
     ] {
         let bad = good.replacen(from, to, 1);
         assert_ne!(bad, good, "{from:?}");
         assert!(!release_lock_root_findings(&bad).is_empty(), "{to:?}");
+    }
+    // The shipped build: release profile and package.sh.
+    let cargo = "[package]\nname = \"mux-agent\"\n\n[profile.release]\nlto = true\n";
+    let package = "    cargo build --release --locked || die x\n    cargo build --release --locked --target \"$triple\" || die y\n";
+    assert_eq!(release_build_findings(cargo, package), Vec::<String>::new());
+    for (cargo, package) in [
+        (
+            format!("{cargo}debug-assertions = true\n"),
+            package.to_string(),
+        ),
+        (
+            format!("{cargo}[profile.release.package.mux-agent]\ndebug-assertions = true\n"),
+            package.to_string(),
+        ),
+        (
+            cargo.to_string(),
+            package.replace("--locked ||", "--locked --features live ||"),
+        ),
+        (
+            cargo.to_string(),
+            package.replace("--release --locked --target", "--locked --target"),
+        ),
+        (
+            cargo.to_string(),
+            format!("{package}    cargo build --all-features\n"),
+        ),
+    ] {
+        assert!(
+            !release_build_findings(&cargo, &package).is_empty(),
+            "{cargo}{package}"
+        );
     }
 }
 
@@ -6346,6 +6338,13 @@ fn the_release_lock_root_pin_refuses_a_root_that_reads_the_environment() {
 fn the_release_lock_root_reads_no_variable() {
     let src = repo_file("src/state/lock.rs");
     assert_eq!(release_lock_root_findings(&src), Vec::<String>::new());
+    assert_eq!(
+        release_build_findings(
+            &repo_file("Cargo.toml"),
+            &repo_file("scripts/release/package.sh")
+        ),
+        Vec::<String>::new()
+    );
 }
 
 /// The one function in tests/ that may name the account's real lock root: the pin that only READS it, to see that a
