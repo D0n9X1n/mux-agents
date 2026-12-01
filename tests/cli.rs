@@ -427,10 +427,7 @@ fn watch_dispatches_to_watch_handler() {
 fn report_quiet_prints_no_byte() {
     let mut c = Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     private_env(&mut c, &fixture_dir("mxit-"));
-    let out = c
-        .args(["report", "working", "-Quiet"])
-        .output()
-        .unwrap();
+    let out = c.args(["report", "working", "-Quiet"]).output().unwrap();
     assert_eq!(
         (out.status.code(), out.stdout, out.stderr),
         (Some(0), Vec::new(), Vec::new())

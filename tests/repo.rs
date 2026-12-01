@@ -5981,7 +5981,8 @@ fn private_env_findings(
             ));
             continue;
         };
-        if !code[at..*end].contains(&format!("private_env(&mut {variable},")) {
+        let squeezed: String = code[at..*end].split_whitespace().collect();
+        if !squeezed.contains(&format!("private_env(&mut{variable},")) {
             found.push(format!(
                 "{file}: fn {name}: Command::new({arg}) without private_env(&mut {variable}, ..)"
             ));
@@ -6101,13 +6102,7 @@ const HC_FIELDS: [(&str, &str); 2] = [
 ];
 
 /// The spawns of mux-agent or hc that do not take `private_env`: (file, function, the statement's start, why).
-const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 11] = [
-    (
-        "tests/cli.rs",
-        "report_quiet_prints_no_byte",
-        "let out = Command::new(",
-        "a test body, not a helper: it removes the multiplexer and herdr variables itself and refuses at the endpoint",
-    ),
+const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 16] = [
     (
         "tests/cli.rs",
         "scoped_launcher_runs_once_with_explicit_context",
@@ -6147,8 +6142,14 @@ const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 11] = [
     (
         "tests/board.rs",
         "start_in",
-        "let mut c = Command::new(",
+        "let mut c = Command::new(env!(",
         "cleared, with HOME under its own folder and only a fake hc on PATH: the board tests measure that environment",
+    ),
+    (
+        "tests/board.rs",
+        "start_in",
+        "let mut c = Command::new(\"/bin/sh\")",
+        "the shell that runs the board: cleared as the board is, HOME under its own folder, only a fake hc on PATH",
     ),
     (
         "tests/live_board.rs",
@@ -6167,6 +6168,36 @@ const PRIVATE_ENV_EXCEPTIONS: [(&str, &str, &str, &str); 11] = [
         "run",
         "let mut command = std::process::Command::new(",
         "cleared, then exactly its private environment and the core's own HC_SESSION",
+    ),
+    (
+        "tests/private_env.rs",
+        "a_test_run_locks_nothing_under_the_real_lock_root",
+        "NativeHc",
+        "a context that only takes a lock under a named root: no hc call is made through it",
+    ),
+    (
+        "tests/support/hc_path.rs",
+        "resolved",
+        "NativeHc",
+        "only hc::locate runs through it: a PATH lookup, no hc process",
+    ),
+    (
+        "tests/live_goals.rs",
+        "ctx",
+        "NativeHc",
+        "its environment is exactly the private core's, and only raw socket calls to that core go through it",
+    ),
+    (
+        "tests/shim_ps.rs",
+        "powershell_shim_tests_pass_under_every_powershell",
+        "Command::new(shell)",
+        "shim.ps1 runs only the fake binaries it plants, with MUX_AGENTS_BIN removed: no mux-agent or hc",
+    ),
+    (
+        "tests/support/mod.rs",
+        "start",
+        "Command::new(&copy).env_remove(\"MUX_IT_DIR\")",
+        "the fake client without MUX_IT_DIR exits 2 before it runs anything",
     ),
 ];
 

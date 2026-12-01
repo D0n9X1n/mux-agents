@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each crate that includes it uses part of it
 
 use std::cell::RefCell;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,6 +63,22 @@ pub fn test_locks(dir: &Path) -> PathBuf {
         std::env::var_os(mux_agent::state::lock::TEST_LOCKS).as_deref(),
         dir,
     )
+}
+
+/// The whole environment a child given `private_env(dir)` gets: this process's, with what `private_env` removes gone and
+/// what it sets set. For a library call that takes an exact environment (`spawn::captured_env`).
+pub fn private_vars(dir: &Path) -> Vec<(OsString, OsString)> {
+    let mut c = Command::new("unused");
+    private_env(&mut c, dir);
+    let changed: Vec<(OsString, Option<OsString>)> = c
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+        .collect();
+    let names: Vec<OsString> = changed.iter().map(|(k, _)| k.clone()).collect();
+    std::env::vars_os()
+        .filter(|(k, _)| !names.contains(k))
+        .chain(changed.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .collect()
 }
 
 /// Variables removed by name besides every HC_*: a multiplexer endpoint, a state root and a Claude job folder.
