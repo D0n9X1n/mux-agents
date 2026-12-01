@@ -248,3 +248,110 @@ fn a_test_run_locks_nothing_under_the_real_lock_root() {
     assert_eq!((refused.code, refused.check), (1, "state"));
     assert!(!lock(&real, &key).exists());
 }
+
+/// The planted caller variables the one private-env rule removes, in mixed case: profile, XDG, hc, multiplexer and
+/// state variables of the caller.
+#[cfg(unix)]
+const PLANTED: [(&str, &str); 12] = [
+    ("XDG_STATE_HOME", "/elsewhere/state"),
+    ("xdg_config_home", "/elsewhere/config"),
+    ("USERPROFILE", "/elsewhere/profile"),
+    ("LocalAppData", "/elsewhere/local"),
+    ("APPDATA", "/elsewhere/roaming"),
+    ("HC_SOCKET", "/elsewhere/h.sock"),
+    ("hc_terminal_id", "t9"),
+    ("tmux", "/elsewhere/t,1,0"),
+    ("Rmux", "/elsewhere/r"),
+    ("MUX_AGENTS_STATE", "/elsewhere/mux-state"),
+    ("claude_job_dir", "/elsewhere/job"),
+    ("MUX_AGENTS_BIN", "/elsewhere/bin"),
+];
+
+/// What a child printed by `pwd -P; env`: its folder and the planted names that survived.
+#[cfg(unix)]
+fn seen(out: std::process::Output) -> (String, Vec<String>, Vec<(String, String)>) {
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let cwd = lines.next().unwrap_or_default().to_string();
+    let vars: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let survived = PLANTED
+        .iter()
+        .filter(|(p, _)| vars.iter().any(|(k, _)| k.eq_ignore_ascii_case(p)))
+        .map(|(p, _)| p.to_string())
+        .collect();
+    (cwd, survived, vars)
+}
+
+// One rule, two runners: the shell `private_run` (tests/support/private-env.sh, which every script sources) and the
+// Rust `private_env` drop the same caller variables in any case, set HOME and XDG_RUNTIME_DIR to the private folder,
+// and start the child in the private HOME.
+#[cfg(unix)]
+#[test]
+fn the_shell_and_rust_runners_apply_one_private_env_rule() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/private-env.sh");
+    let show = "pwd -P; /usr/bin/env";
+    let shell_dir = fixture_dir("mxit-");
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(". \"$1\" && private_run \"$2\" /bin/sh -c \"$3\"")
+        .arg("sh")
+        .arg(&script)
+        .arg(&shell_dir)
+        .arg(show)
+        .envs(PLANTED.iter().copied());
+    let rust_dir = fixture_dir("mxit-");
+    let mut rust = Command::new("/bin/sh");
+    rust.envs(PLANTED.iter().copied());
+    private_env(&mut rust, &rust_dir);
+    rust.arg("-c").arg(show);
+    for (name, out, dir) in [
+        ("shell", shell.output().unwrap(), &shell_dir),
+        ("rust", rust.output().unwrap(), &rust_dir),
+    ] {
+        let (cwd, survived, vars) = seen(out);
+        let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let home = dir.join("home").display().to_string();
+        assert_eq!(survived, Vec::<String>::new(), "{name}");
+        assert_eq!(get("HOME").as_deref(), Some(home.as_str()), "{name}");
+        assert_eq!(
+            get("XDG_RUNTIME_DIR"),
+            Some(dir.join("run").display().to_string()),
+            "{name}"
+        );
+        assert_eq!(cwd, home, "{name}: the child starts in the private HOME");
+    }
+}
+
+// The fixture folder and its private folders are 0700 whatever the caller's umask: the lock walk refuses a parent
+// others can write.
+#[cfg(unix)]
+#[test]
+fn a_fixture_folder_is_private_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os(RERUN).is_none() {
+        // A copy of this test under umask 0002, the common default that leaves folders group-writable.
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask 0002 && exec \"$0\" --exact a_fixture_folder_is_private_whatever_the_umask --test-threads=1")
+            .arg(std::env::current_exe().unwrap())
+            .env(RERUN, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let dir = fixture_dir("mxit-");
+    let mut c = Command::new("/usr/bin/true");
+    private_env(&mut c, &dir);
+    for folder in [dir.clone(), dir.join("home"), dir.join("run")] {
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{folder:?}");
+    }
+}
