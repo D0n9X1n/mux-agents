@@ -5954,26 +5954,45 @@ fn private_env_findings(
 
 #[test]
 fn the_private_env_pin_refuses_an_unguarded_spawn() {
-    let allowed = [(
-        "f.rs",
-        "keeper",
-        "let mut k = Command::new(",
-        "a sample exception",
-    )];
+    let allowed = [
+        (
+            "f.rs",
+            "keeper",
+            "let mut k = Command::new(",
+            "a sample exception",
+        ),
+        (
+            "f.rs",
+            "probe_ok",
+            "NativeHc",
+            "a sample NativeHc exception",
+        ),
+    ];
     let fields = [("f.rs", "&self.hc")];
     let findings = |src: &str| private_env_findings("f.rs", src, &allowed, &fields).0;
     for bad in [
-        // The binary, hc or herdr-core with no private_env in its function.
-        "fn helper() {\n    let c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
-        "fn hc() {\n    Command::new(\"hc\").arg(\"status\");\n}\n",
-        "fn hc() {\n    Command::new(\"herdr-core.exe\").arg(\"status\");\n}\n",
+        // The binary, hc or herdr-core with no private_env on it.
+        "fn helper() {\n    let mut c = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        "fn hc() {\n    let mut c = Command::new(\"hc\");\n    c.arg(\"status\");\n}\n",
+        "fn hc() {\n    let mut c = Command::new(\"herdr-core.exe\");\n}\n",
         // Through a variable or a named field that holds it.
         "fn f() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    let mut c = Command::new(bin);\n}\n",
-        "fn core() {\n    Command::new(&self.hc);\n}\n",
+        "fn core() {\n    let mut c = Command::new(&self.hc);\n}\n",
         // private_env, then a clear on the same command.
         "fn f() {\n    let mut c = Command::new(\"hc\");\n    private_env(&mut c, &dir);\n    c.env_clear();\n}\n",
         // The exception's statement in another function.
         "fn other() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        // private_env on another command of the function, not this one.
+        "fn f() {\n    let mut a = Command::new(\"hc\");\n    let mut b = Command::new(\"sh\");\n    private_env(&mut b, &d);\n}\n",
+        // A launch not bound to a variable: private_env cannot be given to it.
+        "fn f() {\n    Command::new(env!(\"CARGO_BIN_EXE_mux-agent\")).arg(\"x\").output();\n    private_env(&mut other, &d);\n}\n",
+        // Indirect: a shell or a client given the binary or an entry that runs it.
+        "fn f() {\n    let mut sh = Command::new(\"sh\");\n    sh.env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        "fn f() {\n    let mut c = Command::new(&client);\n    c.env(\"MUX_IT_ENTRY\", entry(&bin));\n}\n",
+        "fn f() {\n    Command::new(\"sh\").env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n",
+        // A library launch of hc with the test process's own environment.
+        "fn probe() {\n    let c = Ctx { hc: Box::new(mux_agent::hc::NativeHc) };\n}\n",
+        "fn f() {\n    mux_agent::spawn::captured(&hc, &[\"--version\"], t);\n}\n",
     ] {
         let found = findings(bad);
         assert_eq!(found.len(), 1, "{bad:?}: {found:?}");
@@ -5982,18 +6001,27 @@ fn the_private_env_pin_refuses_an_unguarded_spawn() {
         private_env(&mut c, &fixture_dir(\"mxit-\"));\n    c\n}\n\
         fn holder() {\n    let bin = env!(\"CARGO_BIN_EXE_mux-agent\");\n    run(bin);\n}\n\
         fn other() {\n    let bin = dir.join(\"claude\");\n    Command::new(&bin);\n    \
-        Command::new(\"sh\").env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n\
+        let mut sh = Command::new(\"sh\");\n    private_env(&mut sh, &d);\n    \
+        sh.env(\"MUX_AGENTS_BIN\", env!(\"CARGO_BIN_EXE_mux-agent\"));\n}\n\
         fn keeper() {\n    let mut k = Command::new(env!(\"CARGO_BIN_EXE_mux-agent\"));\n    k.env_clear();\n}\n\
+        fn probe_ok() {\n    let c = Ctx { hc: Box::new(mux_agent::hc::NativeHc) };\n}\n\
+        fn env_ok() {\n    mux_agent::spawn::captured_env(&hc, &[\"--version\"], t, &env);\n}\n\
         // Command::new(\"hc\") in a comment\n";
     let (found, seen) = private_env_findings("f.rs", good, &allowed, &fields);
     assert_eq!(found, Vec::<String>::new());
-    assert_eq!(seen, [("keeper".to_string(), allowed[0].2.to_string())]);
-    // The exception is only that file's: in another file its statement is an unguarded spawn.
+    assert_eq!(
+        seen,
+        [
+            ("keeper".to_string(), allowed[0].2.to_string()),
+            ("probe_ok".to_string(), allowed[1].2.to_string())
+        ]
+    );
+    // The exceptions are only that file's: in another file both are findings.
     assert_eq!(
         private_env_findings("g.rs", good, &allowed, &fields)
             .0
             .len(),
-        1
+        2
     );
 }
 
