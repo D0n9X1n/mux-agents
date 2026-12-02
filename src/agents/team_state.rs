@@ -460,8 +460,10 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
         return Err(crate::state::evidence::unreadable());
     }
     // A descriptor given another core than its subject's view is given attaches another core's terminal at the same
-    // address: its pane is not presented, so no reader takes it for this member's view.
+    // address: its pane is not presented, so no reader takes it for this member's view. Nor is any descriptor of a
+    // subject whose recorded core is damaged: which core its member runs on is not known.
     if subject_gen(g, s)?.is_some_and(|sub| sub.owns(&v))
+        && !crate::hc_core::damaged(&record)
         && crate::hc_core::descriptor_is(&v, "hcCore", crate::hc_core::for_view(&record).as_ref())
     {
         for k in VIEW_FIELDS {

@@ -486,4 +486,18 @@ fn a_descriptor_of_another_core_is_not_presented() {
     v.as_object_mut().unwrap().remove("hcCore");
     crate::state::fs::write_json(&at, &v).unwrap();
     assert_eq!(present(&w)["pane"], "%9", "uncored pair, as before");
+    // A damaged subject core presents no pane, even beside an uncored descriptor: which core the member runs on is not
+    // known, so no reader (the board, `peek`) may take any pane for its view.
+    open(&w.ctx, &s, |tx| {
+        tx.patch(
+            ID,
+            &[("hcCore", json!({"session": null, "socket": 42}))],
+            &[],
+        )
+    })
+    .unwrap();
+    assert!(
+        present(&w).get("pane").is_none(),
+        "a damaged subject core presents a pane"
+    );
 }
