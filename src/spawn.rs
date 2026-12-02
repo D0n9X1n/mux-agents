@@ -316,14 +316,19 @@ impl Tree {
 /// thread runs, so nothing it starts escapes the job. While the call runs the job is kill-on-close, so a timeout, an
 /// error or a mux-agent that dies mid-call ends the whole tree; a call that ends in time clears that limit
 /// (`release`), so what the child left running outlives the call, as its own process group does on Unix: a core an hc
-/// call starts on a socket that has none must keep running. A child already in a job that refuses nesting is not
-/// assigned, and a timeout then kills only the child.
+/// call starts on a socket that has none must keep running. A child that cannot be put in a job (none could be made,
+/// or the job it already sits in refuses nesting) still runs, as before jobs held these calls: refusing it would stop
+/// every hc call where that happens. Which it is is settled before the child runs any code, never by a race; with no
+/// job, a timeout kills only the child.
 #[cfg(windows)]
 struct Tree(Option<std::os::windows::io::OwnedHandle>);
 
 #[cfg(windows)]
 impl Tree {
     fn new(child: &mut Child) -> io::Result<Tree> {
+        // shortcut: the child is created suspended and assigned right after, not created in the job (std's
+        // PROC_THREAD_ATTRIBUTE_JOB_LIST support is unstable): should this process die between the two, the child is
+        // left suspended outside any job. Upgrade to the attribute once it is stable.
         let tree = Tree(Self::assigned(child));
         if let Err(error) = resume(child.id()) {
             let _ = child.kill();
@@ -351,10 +356,14 @@ impl Tree {
         assigned.then_some(job)
     }
 
-    // The call ended in time: the job no longer kills on close, so closing it here leaves its processes running.
+    // The call ended in time: the job no longer kills on close, so closing it here leaves its processes running. Should
+    // clearing the limit fail, the handle is kept open instead (never closed by this process), so the job, and the
+    // processes in it, end only with this process.
     fn release(self) {
-        if let Some(job) = &self.0 {
-            limit(job, 0);
+        if let Some(job) = self.0
+            && !limit(&job, 0)
+        {
+            std::mem::forget(job);
         }
     }
 }
@@ -855,32 +864,42 @@ mod tests {
             .unwrap();
         // Ended by the call's job, it would be gone within moments.
         std::thread::sleep(Duration::from_millis(500));
-        let survived = alive(pid);
-        end(pid);
-        assert!(survived, "descendant {pid} ended with the call");
+        // The sleeper is known by its identity, never by the pid alone: a pid it left could name another process.
+        let survived = sleeper(pid);
+        let ended = survived.is_some();
+        if let Some(opened) = survived {
+            end(opened);
+        }
+        assert!(ended, "descendant {pid} ended with the call");
     }
 
-    // Ends a probe this test started, by its pid: a 30 s sleeper of this binary that nothing else knows.
-    #[cfg(unix)]
-    fn end(pid: u32) {
-        // SAFETY: a plain signal to the probe this test started.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    // The probe's sleeper at `pid`, proven by its identity: open, with the start its row lists, running this binary's
+    // `probe_sleep` probe. None when the pid names nothing, or another process.
+    fn sleeper(pid: u32) -> Option<crate::proc::Opened> {
+        let host = crate::proc::host();
+        let opened = host.open(pid)?;
+        let row = host.row(pid)?;
+        let ours = host.same_start(opened.start, row.start?)
+            && row.argv?.iter().any(|a| a == "spawn::tests::probe_sleep");
+        ours.then_some(opened)
     }
 
-    #[cfg(windows)]
-    fn end(pid: u32) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-        };
-        // SAFETY: plain open of the probe this test started; null when it is gone.
-        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !handle.is_null() {
-            // SAFETY: a live handle, closed once.
-            unsafe {
-                TerminateProcess(handle, 1);
-                CloseHandle(handle);
+    // Ends the sleeper this test proved (`sleeper`): through its handle where the OS gives one; macOS gives none, and
+    // there the signal goes by pid right after the identity is proven again.
+    fn end(opened: crate::proc::Opened) {
+        let host = crate::proc::host();
+        if opened.handle().is_some() {
+            host.kill(opened);
+        } else {
+            let pid = opened.pid;
+            drop(opened);
+            #[cfg(unix)]
+            if sleeper(pid).is_some() {
+                // SAFETY: a plain signal to the sleeper just proven to be this test's.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
             }
+            #[cfg(windows)]
+            let _ = pid;
         }
     }
 
