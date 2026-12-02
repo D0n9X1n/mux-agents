@@ -384,13 +384,10 @@ pub(crate) fn view_locked(
     let rows = registry::rows(ctx, caller)?;
     let key = super::core_identity::Key::of(caller);
     // Pre-lifecycle keeps main's rule: its descriptor or nothing.
-    // For a subject whose view gets a core, a pane attaching its address that is not its view (another core's terminal
-    // at the same address, which `search` does not adopt) is still a pane a person sees: a view made beside it reports
-    // it as a duplicate, counted as `search` counts candidates.
-    let attaching = match crate::hc_core::for_view(&record) {
-        Some(_) => id.candidates(&rows),
-        None => 0,
-    };
+    // A pane attaching the address that `search` does not adopt (another core's terminal at the same address, or
+    // another member's view) is still a pane a person sees: a view made beside it reports it as a duplicate, counted
+    // as `search` counts candidates. With none, the count is 0, as before.
+    let attaching = id.candidates(&rows);
     let found = if super::gens::lifecycle(&record) {
         // Another member's view (its own valid descriptor) is never taken by command: rmux moves `@agent-id` tags off
         // panes on `rotate-window`, so a tag alone does not show which member a pane is.

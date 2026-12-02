@@ -159,7 +159,7 @@ sequenceDiagram
 - 窗格在成员的目录中运行 `<hc binary> attach <hcAddress>`；在 Unix 上，状态根目录通过其环境传入。成员启动时若用绝对路径的 socket（`HC_SOCKET`，记录为 `hcCore`）指定 hc core，窗格也会得到这个 socket：窗格继承的是多路复用器会话的环境，那里可能指向另一个 core，而 hc 地址只在自己的 core 上指向某个终端（`src/hc_core.rs`）。rmux 0.10 拆分窗格时沿用被拆分窗格的环境，因此在 rmux 上，未指定 core 的拆分视图和侧边栏会改为得到会话的 `HC_SESSION` 和 `HC_SOCKET`（`sidebar::session_core`）。
 - 它带有 `@agent-id`、`@agent-name` 以及其他 `@agent-*` 选项，以名称为标题，且只有在它自己的启动命令证明它之后才算数。
 
-描述写入成员的 `view.json`：`serverKey`、`session`、`pane`、`window`、`startCommand`、`attachProgram`、`gen`、`hcAddress`、`hcName`，窗格得到 core 时还有 `hcCore`。只有描述的 core 与该代视图应得的 core 相同时，它才是成员的视图；对这样的成员，不会仅凭 `hc attach <address>` 命令就接管一个窗格，因为另一个 core 上同一地址的终端运行的是同一条命令。视图是可选的：失败时关闭它创建的窗格，回复显示 `view: "none"` 和 `viewError`；其他内容不回滚，之后可用 `focus <name>` 打开视图。
+描述写入成员的 `view.json`：`serverKey`、`session`、`pane`、`window`、`startCommand`、`attachProgram`、`gen`、`hcAddress`、`hcName`，窗格得到 core 时还有 `hcCore`。只有描述的 core 与该代视图应得的 core 相同时，它才是成员的视图；对这样的成员，不会仅凭 `hc attach <address>` 命令就接管一个窗格，因为另一个 core 上同一地址的终端运行的是同一条命令。另一个成员的视图通过其标记或描述认领的窗格也不会被接管。有一种情况未覆盖：两个成员位于不同 core 的同一地址，同时被 focus，其中一个凭命令接管了另一个刚创建、尚未标记或记录的窗格。视图是可选的：失败时关闭它创建的窗格，回复显示 `view: "none"` 和 `viewError`；其他内容不回滚，之后可用 `focus <name>` 打开视图。
 
 ### 13. 侧边栏显示智能体
 

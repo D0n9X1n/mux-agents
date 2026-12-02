@@ -5262,10 +5262,12 @@ pub(crate) fn session_core(ctx: &Ctx, target: &str) -> Vec<String> {
             .chain([name])
             .collect();
         let out = native(ctx, &args, true).ok()?;
-        let line = out.stdout.lines().next().unwrap_or("");
+        // The whole answer less its one final line end: a value may hold a line end of its own.
+        let text = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+        let text = text.strip_suffix('\r').unwrap_or(text);
         match out.code {
-            0 if line == format!("-{name}") => Some(Some(String::new())),
-            0 => line
+            0 if text == format!("-{name}") => Some(Some(String::new())),
+            0 => text
                 .strip_prefix(&format!("{name}="))
                 .map(|v| Some(v.to_string())),
             // "unknown variable": this scope does not name it.
