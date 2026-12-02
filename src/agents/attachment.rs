@@ -56,14 +56,18 @@ pub fn attach(
     // A pane gets the server's environment, not the caller's: the state root and the member's hc core reach the view
     // (`spawn::pane_env`).
     let env = super::spawn::pane_env(utf8(&ctx.state_root)?, on, crate::state::root::HOST);
-    // rmux 0.10 gives a split the environment of the pane it splits: a view given no core, split beside a view given
-    // one, would take that view's core. Such a view opens as a tab instead, which gets the session's environment.
+    // rmux 0.10 gives a split the environment of the pane it splits, and so does any pane split from it: once a view in
+    // this session is given a core, or the caller itself names a socket, a pane here may carry another core than the
+    // session's. A view given no core then opens as a tab, which gets the session's environment.
     if on.is_none()
+        && plan.is_some()
         && ctx.mux.borrow().as_ref().map(|m| m.kind()) == Some(crate::mux::Kind::Rmux)
-        && let (Some(p), Some(views)) = (&plan, &views)
-        && views
-            .iter()
-            .any(|v| v.pane == p.target && crate::hc_core::for_view(&v.record).is_some())
+        && (crate::hc_core::caller(ctx).socket.is_some()
+            || views.as_ref().is_none_or(|views| {
+                views
+                    .iter()
+                    .any(|v| crate::hc_core::for_view(&v.record).is_some())
+            }))
     {
         plan = None;
     }
@@ -490,10 +494,11 @@ mod tests {
         );
     }
 
-    /// rmux 0.10 gives a split the environment of the pane it splits: on rmux a view given no core, whose split would go
-    /// beside a view given one, opens as a tab instead (the session's environment); tmux splits as before.
+    /// rmux 0.10 gives a split the environment of the pane it splits, and so does any pane split from it: on rmux a view
+    /// given no core opens as a tab (the session's environment) once any view in the session is given a core, even when
+    /// the split would not go beside that view; tmux splits as before.
     #[test]
-    fn an_rmux_view_given_no_core_is_not_split_beside_a_cored_view() {
+    fn an_rmux_view_given_no_core_never_splits_beside_a_cored_session() {
         for (kind, splits) in [
             (crate::mux::Kind::Rmux, false),
             (crate::mux::Kind::Tmux, true),
@@ -532,6 +537,37 @@ mod tests {
             let tab = calls.iter().any(|c| c[1] == "new-window");
             assert_eq!((split, tab), (splits, !splits), "{kind:?} {calls:?}");
         }
+        // The split would go beside the caller's own pane, not the cored view: on rmux any pane may have been split from
+        // a cored view and carry its core, so the view still opens as a tab.
+        let w = World::human("");
+        w.fakes.mux_kind(crate::mux::Kind::Rmux);
+        let caller = w.caller();
+        core_fixture::online(&w);
+        let first = core_fixture::member(
+            &w,
+            "bbbbbbbbbbbb",
+            serde_json::json!({"pane":"%9", "subjectHcCore": {"session": null, "socket": crate::hc_core::tests::ABSOLUTE}}),
+        );
+        let mut row = crate::agents::fixture::row_of("%9|@2|300||", &[]);
+        row.command = first["startCommand"].as_str().unwrap().into();
+        w.pane_rows(&[row]);
+        let core = hc::connect(&w.ctx).unwrap();
+        w.fakes
+            .mux_first(crate::agents::split::GEOMETRY, 0, "%1|240|60|240|||\n", "");
+        w.fakes
+            .mux_rule("split-window", 0, "%12|@1|hc attach t1\n", "");
+        w.fakes
+            .mux_rule("new-window", 0, "%12|@3|hc attach t1\n", "");
+        w.launches_hold();
+        w.fakes.mux_rule("#{pane_id}|#{@agent-id}", 0, "|\n", "");
+        let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
+        attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut None).unwrap();
+        let calls = w.fakes.mux_calls();
+        assert!(
+            !calls.iter().any(|c| c[1] == "split-window")
+                && calls.iter().any(|c| c[1] == "new-window"),
+            "{calls:?}"
+        );
     }
 
     /// A Unix pane gets the server's environment, not the caller's, so the view is given the state root as the bar is
