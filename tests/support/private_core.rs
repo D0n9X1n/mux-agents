@@ -17,6 +17,9 @@ pub struct PrivateCore {
     // `finish` ran (its answer in `clean`): the drop does not tear down again.
     finished: bool,
     clean: bool,
+    // What each `start` left running in this fixture's folder (`launched_by`), with its start: a stop counts only once
+    // each is gone, whether or not it ever served the socket (a core that binds late serves nothing yet).
+    launched: Vec<(u32, Option<i64>)>,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -118,6 +121,7 @@ impl PrivateCore {
             started: false,
             finished: false,
             clean: false,
+            launched: Vec::new(),
         }
     }
     pub fn apply(&self, c: &mut Command) {
@@ -256,7 +260,9 @@ impl PrivateCore {
 
     pub fn start(&mut self) {
         self.own();
+        let begun = std::time::SystemTime::now();
         run(self.command(&["server", "start", "--json"]), &self.dir).expect("private core start");
+        self.launched.extend(launched_by(&self.dir, begun));
     }
 
     /// The core on this fixture's socket is this fixture's to stop and sweep: a test that started it some other way
@@ -294,7 +300,8 @@ impl PrivateCore {
         }
         let running = running.map(|o| (o.pid, Some(o.start)));
         let stopped = run(self.command(&["server", "stop", "--json"]), &self.dir)
-            .and_then(|v| self.proven_stopped(running, &v));
+            .and_then(|v| self.proven_stopped(running, &v))
+            .and_then(|()| self.launched_gone());
         match stopped {
             Ok(()) => {
                 self.owned = false;
@@ -305,6 +312,35 @@ impl PrivateCore {
                 note(&format!("private core retained: {e}"));
                 false
             }
+        }
+    }
+
+    /// Whether every process a `start` left running (`launched`) is gone from a process table that could be read,
+    /// waited for up to 10 s. One still running is a core that may yet bind: its folder must stay.
+    fn launched_gone(&self) -> io::Result<()> {
+        let host = mux_agent::proc::host();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match host.table() {
+                Ok(table) => {
+                    let left = still_listed(&table, &self.launched);
+                    if left.is_empty() {
+                        return Ok(());
+                    }
+                    if Instant::now() >= end {
+                        return Err(io::Error::other(format!(
+                            "the stop exited 0, but what the start left running still runs: {left:?}"
+                        )));
+                    }
+                }
+                Err(e) if Instant::now() >= end => {
+                    return Err(io::Error::other(format!(
+                        "what the start left running cannot be shown gone: {e}"
+                    )));
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -386,40 +422,56 @@ impl PrivateCore {
     /// when the table or the sockets' holders cannot be read.
     fn holders(&self) -> Option<Vec<mux_agent::proc::Row>> {
         let table = mux_agent::proc::host().table().ok()?;
+        self.holders_in(&table)
+    }
+
+    /// `holders`, from the rows of `table`.
+    fn holders_in(&self, table: &[mux_agent::proc::Row]) -> Option<Vec<mux_agent::proc::Row>> {
         #[cfg(unix)]
         let holds = {
             let pids = held_by(&self.dir, &self.holder_marks())?;
             move |r: &mux_agent::proc::Row| pids.contains(&r.pid)
         };
-        // Windows lists no pipe's holders. A holder there is this core's own binary running `hold` on one of this
-        // fixture's holder pipes, whose names carry its unique session: a process that only names the pipe
-        // in its arguments (any other program, or this binary run any other way) is none. The pipe itself is never
-        // opened here, so no holder sees a connection it did not expect.
+        // Windows lists no pipe's holders. A holder there is this core's own binary whose first argument is `hold`
+        // and whose `--socket` operand is one of this fixture's holder pipes (whose names carry its unique session),
+        // as the core starts it: `herdr-core hold --socket <pipe>`. A process that only names the pipe elsewhere in its
+        // arguments (an hc call running a program that mentions it, any other program) is none. The pipe itself is
+        // never opened here, so no holder sees a connection it did not expect.
         #[cfg(windows)]
         let holds = {
             let (marks, core) = (self.holder_marks(), self.core_name());
             move |r: &mux_agent::proc::Row| {
                 let Some(argv) = &r.argv else { return false };
-                let names_ours = |a: &String| {
-                    let a = a.strip_prefix("--socket=").unwrap_or(a);
-                    marks.iter().any(|m| a.starts_with(m.as_str()))
-                };
                 row_name(r).as_deref() == Some(core.as_str())
-                    && argv.iter().any(|a| a == "hold")
-                    && argv.iter().any(names_ours)
+                    && argv.len() == 4
+                    && argv[1] == "hold"
+                    && argv[2] == "--socket"
+                    && marks.iter().any(|m| argv[3].starts_with(m.as_str()))
             }
         };
-        Some(table.into_iter().filter(|r| holds(r)).collect())
+        Some(table.iter().filter(|r| holds(r)).cloned().collect())
     }
 
-    /// The pids that serve this fixture's socket or hold one of its holder sockets now: none once its core and every
-    /// holder are gone. None when that cannot be read.
-    fn serving(&self) -> Option<Vec<u32>> {
-        let mut pids: Vec<u32> = self.holders()?.iter().map(|r| r.pid).collect();
-        pids.extend(self.socket_servers()?);
-        pids.sort_unstable();
-        pids.dedup();
-        Some(pids)
+    /// The processes that serve this fixture's socket or hold one of its holder sockets now, each with the start read
+    /// from the same process table as the holders (so a pid reused after this read is never taken for one of them):
+    /// none once its core and every holder are gone. None when that cannot be read.
+    fn serving(&self) -> Option<Vec<(u32, Option<i64>)>> {
+        let table = mux_agent::proc::host().table().ok()?;
+        let servers = self.socket_servers()?;
+        let mut found: Vec<(u32, Option<i64>)> = self
+            .holders_in(&table)?
+            .iter()
+            .map(|r| (r.pid, r.start))
+            .collect();
+        for pid in servers {
+            // A server the table no longer lists has exited since; one listed under a start is that process.
+            if let Some(r) = table.iter().find(|r| r.pid == pid) {
+                found.push((r.pid, r.start));
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
     }
 
     /// The pids serving this fixture's own socket now (on Unix, holding it open under the path as given or its real
@@ -463,7 +515,12 @@ impl PrivateCore {
                 .serving()
                 .ok_or("who serves this fixture's sockets cannot be read")?;
             let table = host.table().map_err(|e| format!("process table: {e}"))?;
-            for p in leftovers(&table, |r| serving.contains(&r.pid)) {
+            // By identity: a row of a serving pid under another start is another process that took the pid. What a
+            // `start` left running is this fixture's whether or not it serves anything yet.
+            let ours = |r: &mux_agent::proc::Row| {
+                serving.contains(&(r.pid, r.start)) || self.launched.contains(&(r.pid, r.start))
+            };
+            for p in leftovers(&table, ours) {
                 if !left.contains(&p) {
                     left.push(p);
                 }
@@ -525,6 +582,56 @@ impl Drop for PrivateCore {
         self.finish();
     }
 }
+/// The processes running now that started at or after `begun` with `dir` (or its real path) as their working folder:
+/// what an hc call run in `dir` (`command`) left running, a detached core among them, whether or not it serves a socket
+/// yet. Each with its start; a row without a start, or whose folder cannot be read, is not chosen. On Windows, where
+/// another process's folder is not read here, none.
+fn launched_by(dir: &Path, begun: std::time::SystemTime) -> Vec<(u32, Option<i64>)> {
+    #[cfg(unix)]
+    {
+        let host = mux_agent::proc::host();
+        let Ok(table) = host.table() else {
+            return Vec::new();
+        };
+        let mut dirs = vec![dir.to_string_lossy().into_owned()];
+        if let Ok(real) = fs::canonicalize(dir) {
+            dirs.push(real.to_string_lossy().into_owned());
+        }
+        let since = begun
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        table
+            .iter()
+            .filter(|r| r.pid != std::process::id())
+            .filter(|r| started_since(r.start, since))
+            .filter(|r| host.cwd(r.pid).is_some_and(|c| dirs.contains(&c)))
+            .map(|r| (r.pid, r.start))
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        let _ = (dir, begun);
+        Vec::new()
+    }
+}
+
+/// Whether a process start (`Row::start`) is at or after `since` µs past the epoch. macOS starts are µs since the
+/// epoch; Linux starts are clock ticks since boot, compared through the boot time.
+#[cfg(unix)]
+fn started_since(start: Option<i64>, since: i64) -> bool {
+    let Some(start) = start else { return false };
+    if cfg!(target_os = "macos") {
+        return start >= since;
+    }
+    // Linux: ticks since boot (USER_HZ 100); the boot time from /proc/stat's `btime`.
+    let btime = fs::read_to_string("/proc/stat").ok().and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<i64>().ok())
+    });
+    // A second of slack for the tick rounding: a process of the same second still counts.
+    btime.is_some_and(|b| (b + start / 100 + 1) * 1_000_000 >= since)
+}
+
 /// The file name `r` runs, lower case: its path, else its first argument.
 fn row_name(r: &mux_agent::proc::Row) -> Option<String> {
     let p = r
@@ -749,11 +856,17 @@ pub fn socket_inodes(table: &[u8], want: &[u8]) -> Vec<String> {
 #[cfg(unix)]
 pub fn socket_holders(path: &Path) -> Option<Vec<u32>> {
     let mut holders: Vec<u32> = if cfg!(target_os = "macos") {
+        // A path that is not there holds nothing. Otherwise lsof exits 1 with nothing on stderr when nothing has the
+        // socket open; any other failure (a message on stderr, another exit) says nothing of who holds it.
+        if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Some(Vec::new());
+        }
         let mut lsof = Command::new("/usr/sbin/lsof");
         lsof.args(["-t", "-U", "-a"]).arg(path);
         let out = super::bounded::output(&mut lsof, Duration::from_secs(30)).ok()?;
-        // lsof exits 1 when nothing has the file open.
-        if !out.status.success() && !out.stdout.is_empty() {
+        let nothing =
+            out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
+        if !out.status.success() && !nothing {
             return None;
         }
         String::from_utf8_lossy(&out.stdout)
@@ -839,10 +952,14 @@ pub fn held_by(dir: &Path, marks: &[String]) -> Option<Vec<u32>> {
     {
         dirs.push(real);
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Some(pids);
+    // A folder that is gone holds no socket; one that cannot be read says nothing of who holds them.
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(pids),
+        Err(_) => return None,
     };
-    for e in entries.flatten() {
+    for e in entries {
+        let e = e.ok()?;
         let name = e.file_name();
         let text = name.to_string_lossy();
         if text.starts_with("h.holder.") && text.ends_with(".sock") {

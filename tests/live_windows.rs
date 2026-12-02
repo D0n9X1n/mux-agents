@@ -155,6 +155,9 @@ const MOUSE: &str = "#{mouse_any_flag}#{mouse_sgr_flag}";
 /// One test's server and temp dir; dropping it ends the fake clients, kills the server and removes the dir.
 struct Live {
     core: private_core::PrivateCore,
+    // Further private cores a test started inside `dir` (`other_core`): their panes live on this server, so they are
+    // finished after it is gone, with `core`, whether the test passed or unwinds.
+    others: Vec<private_core::PrivateCore>,
     socket: String,
     dir: PathBuf,
     root: String,
@@ -211,6 +214,7 @@ impl Live {
         // Built before any server starts, so a failed start still kills whatever began.
         let mut live = Live {
             core,
+            others: Vec::new(),
             socket,
             dir,
             root: String::new(),
@@ -441,7 +445,27 @@ impl Drop for Live {
         let _ = std::fs::write(self.dir.join("quit"), "");
         std::thread::sleep(Duration::from_millis(500));
         let _ = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
-        let core_stopped = self.core.finish();
+        // The server answers no call once it is gone; one that still answers has panes that could start a core
+        // after the sweep, so the folder is kept and nothing is swept as if it were done.
+        let gone = (0..40).any(|_| {
+            let answers =
+                crate::bounded::output(self.rmux().arg("list-sessions"), crate::bounded::LIMIT)
+                    .is_ok_and(|out| out.status.success());
+            if answers {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            !answers
+        });
+        let mut core_stopped = gone;
+        for core in self.others.iter_mut().chain([&mut self.core]) {
+            core_stopped &= core.finish();
+        }
+        if !gone {
+            let _ = std::fs::write(
+                self.dir.join("core-stop-failed"),
+                "the rmux server still answers",
+            );
+        }
         if !core_stopped {
             let message = format!(
                 "private core stop failed; fixture kept at {}",
@@ -4300,7 +4324,7 @@ fn stopping_the_leader_then_up_makes_a_new_team_on_windows() {
 // given B's pipe, shows the member's marker and never the decoy.
 #[test]
 fn a_view_reaches_the_core_its_member_runs_on() {
-    let Some(live) = Live::start() else {
+    let Some(mut live) = Live::start() else {
         return;
     };
     live.run(&["sidebar", "-Close"]);
@@ -4322,6 +4346,8 @@ fn a_view_reaches_the_core_its_member_runs_on() {
         .find(|(k, _)| *k == "HC_SOCKET")
         .map(|(_, v)| v.to_string_lossy().into_owned())
         .unwrap();
+    // Finished by the teardown after the server and its panes are gone, whether the test passes or unwinds.
+    live.others.push(b);
     let decoy = private_core::run(
         live.core.command(&[
             "run",
@@ -4374,9 +4400,11 @@ fn a_view_reaches_the_core_its_member_runs_on() {
     );
     live.run(&["stop", "w1"]);
     live.line(&live.root, "set HC_SOCKET=");
-    // B lives in a folder inside the test's own: it stops and sweeps before that folder is removed, and a B that may
-    // still run keeps the whole folder (`kept_core`).
-    assert!(b.finish(), "core B stopped and swept");
-    drop(b);
+    // B lives in a folder inside the test's own: the teardown finishes it after the server is gone, before that folder
+    // is removed, and a B that may still run keeps the whole folder (`kept_core`).
     drop(live);
+    assert!(
+        !other.join("core-stop-failed").exists(),
+        "core B stopped and swept"
+    );
 }

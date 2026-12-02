@@ -4,13 +4,17 @@ mod bounded;
 #[path = "support/private_core.rs"]
 mod private_core;
 use private_core::PrivateCore;
+/// A new folder of a fresh name, created here (never one that exists, whose owner may still use it): only this folder
+/// is removed by its test.
 fn root() -> std::path::PathBuf {
     let base = if cfg!(unix) {
         std::path::PathBuf::from("/tmp")
     } else {
         std::env::temp_dir()
     };
-    base.join(format!("mxc-{}", mux_agent::util::hex_id().unwrap()))
+    let d = base.join(format!("mxc-{}", mux_agent::util::hex_id().unwrap()));
+    std::fs::create_dir(&d).unwrap();
+    d
 }
 // The hc version probe `installed` runs through the library is a start too: it waits for the harness's start lock,
 // so its pipe is never open while a child that lives on starts.
@@ -373,7 +377,6 @@ fn wait_gone_in_polls_until_gone_or_its_bound() {
 fn an_exited_child_still_held_is_not_listed() {
     use std::time::{Duration, Instant};
     let d = root();
-    std::fs::create_dir_all(&d).unwrap();
     let release = d.join("release-held.json");
     let mut hold = std::process::Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     hold.arg("hold")
@@ -419,7 +422,6 @@ fn an_exited_child_still_held_is_not_listed() {
 fn wait_gone_returns_once_a_real_child_left_the_table() {
     use std::time::{Duration, Instant};
     let d = root();
-    std::fs::create_dir_all(&d).unwrap();
     let release = d.join("release.json");
     let mut hold = std::process::Command::new(env!("CARGO_BIN_EXE_mux-agent"));
     hold.arg("hold")
@@ -494,8 +496,8 @@ fn a_drop_note_probe() {
     if std::env::var_os("MUX_DROP_NOTE_PROBE").is_none() {
         return;
     }
+    // The parent made this folder new (`root`); the probe only works inside it.
     let d = std::path::PathBuf::from(std::env::var_os("MUX_DROP_NOTE_DIR").unwrap());
-    std::fs::create_dir(&d).unwrap();
     // A fake hc: `server start` answers, every other call (the stop) fails.
     let fake = d.join("fake-hc");
     std::fs::write(
@@ -571,17 +573,26 @@ fn a_cores_socket_is_held_by_the_core_alone() {
             n.starts_with("h.holder.") && n.ends_with(".sock")
         })
         .expect("a holder socket");
-    // A process whose argv names the socket's path and the holder socket's path (the shell's `$1` and `$2`), which it
-    // never opens. It is not a child of the test's own core, so only its argv could tie it to the fixture.
+    // A process whose argv names the socket's path and the holder socket's path (the shell's `$1` and `$2`, kept in its
+    // argv for its whole run: it does not `exec`), which it never opens. It is not a child of the test's own core, so
+    // only its argv could tie it to the fixture.
     let mut named = bounded::spawn(
         std::process::Command::new("/bin/sh")
-            .args(["-c", "exec sleep 60", "sh"])
+            .args(["-c", "sleep 60; : \"$@\"", "sh"])
             .arg(&socket)
             .arg(&holder),
         std::time::Duration::from_secs(120),
     )
     .unwrap();
     let start = mux_agent::proc::host().open(named.id()).map(|o| o.start);
+    let named_argv = mux_agent::proc::host()
+        .row(named.id())
+        .and_then(|r| r.argv)
+        .unwrap_or_default();
+    assert!(
+        named_argv.iter().any(|a| std::path::Path::new(a) == holder),
+        "the sentinel names the holder socket: {named_argv:?}"
+    );
     assert_eq!(private_core::socket_holders(&socket), Some(vec![pid]));
     assert!(
         !private_core::socket_holders(&holder)
@@ -608,7 +619,6 @@ fn a_cores_socket_is_held_by_the_core_alone() {
 #[test]
 fn a_stop_that_exits_zero_without_ending_the_core_is_no_stop() {
     let d = root();
-    std::fs::create_dir(&d).unwrap();
     let core_dir = d.join("core");
     let fake = d.join("fake-hc");
     // `server start` binds the socket in a detached holder; `server status` names it; `server stop` lies.
@@ -657,6 +667,71 @@ esac
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+// The delayed bind, with a stop that answers it stopped nothing: what `start` left running in the fixture's folder
+// counts, whether or not it serves the socket yet. The stop is no stop while that process runs, and the sweep ends it
+// before the folder could go.
+#[cfg(unix)]
+#[test]
+fn a_stopped_false_reply_before_a_delayed_bind_is_no_stop() {
+    let d = root();
+    let core_dir = d.join("core");
+    let fake = d.join("fake-hc");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1 $2" in
+"server start")
+  nohup /usr/bin/python3 -c 'import os,socket,sys,time
+open(sys.argv[2],"w").write(str(os.getpid()))
+time.sleep(30)
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+time.sleep(120)' "$HC_SOCKET" "$MUX_IT_DIR/fake.pid" >/dev/null 2>&1 &
+  i=0; while [ ! -s "$MUX_IT_DIR/fake.pid" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  echo '{}' ;;
+"server stop") echo '{"stopped":false}' ;;
+*) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = PrivateCore::new(fake, &core_dir, "/usr/bin:/bin".as_ref());
+    core.start();
+    let pid: u32 = std::fs::read_to_string(core_dir.join("fake.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let start = mux_agent::proc::host().open(pid).map(|o| o.start);
+    assert_eq!(
+        core.socket_servers(),
+        Some(Vec::new()),
+        "nothing serves yet"
+    );
+    let clean = core.finish();
+    let gone = mux_agent::proc::host().open(pid).map(|o| o.start) != start;
+    if !gone
+        && let Some(opened) = mux_agent::proc::host()
+            .open(pid)
+            .filter(|o| Some(o.start) == start)
+    {
+        private_core::end(opened);
+    }
+    private_core::wait_gone(&[(pid, start)], std::time::Duration::from_secs(10));
+    assert!(
+        !clean,
+        "a stop that left the started process running counted"
+    );
+    assert!(
+        core_dir.join("core-stop-failed").exists(),
+        "the folder is kept"
+    );
+    assert!(gone, "the sweep left the started process running");
+    drop(core);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 // The delayed bind: a fake core whose start returns before its detached process binds the socket, whose status names
 // no core, and whose stop prints `{}` and exits 0. Nothing identifies a core when the stop runs, and the stop says
 // nothing of what it stopped: that is no proof, so the fixture keeps its folder; and once the process binds, the
@@ -665,7 +740,6 @@ esac
 #[test]
 fn a_stop_before_a_delayed_bind_is_no_stop() {
     let d = root();
-    std::fs::create_dir(&d).unwrap();
     let core_dir = d.join("core");
     let fake = d.join("fake-hc");
     std::fs::write(
