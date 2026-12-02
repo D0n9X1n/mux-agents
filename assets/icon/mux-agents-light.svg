@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="mux-agents">
+  <title>mux-agents</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e2e8f0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- one prompt -->
+  <path d="M84 172 L168 256 L84 340" fill="none" stroke="#0f172a" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- fans out to its agents -->
+  <path d="M224 256 C 296 256 300 144 352 144" fill="none" stroke="#94a3b8" stroke-width="20" stroke-linecap="round"/>
+  <path d="M224 256 L352 256" fill="none" stroke="#94a3b8" stroke-width="20" stroke-linecap="round"/>
+  <path d="M224 256 C 296 256 300 368 352 368" fill="none" stroke="#94a3b8" stroke-width="20" stroke-linecap="round"/>
+  <circle cx="392" cy="144" r="42" fill="#0d9488"/>
+  <circle cx="392" cy="256" r="42" fill="#d97706"/>
+  <circle cx="392" cy="368" r="42" fill="#7c3aed"/>
+</svg>

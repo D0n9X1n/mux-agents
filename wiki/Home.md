@@ -2,6 +2,8 @@
 
 [简体中文](Home-zh-CN)
 
+<p align="center"><img src="https://raw.githubusercontent.com/D0n9X1n/mux-agents/main/assets/icon/mux-agents.svg" width="96" height="96" alt="mux-agents icon"></p>
+
 mux-agents is a plugin for Claude Code and GitHub Copilot CLI. From a client running in a tmux or rmux pane, it starts a team of Claude Code and Copilot CLI agents in panes you can see, lets them message each other through files, and keeps every agent running when its pane closes, the multiplexer server dies or the machine reboots.
 It is one native Rust binary, `mux-agent`, on macOS, Linux and Windows. **Start with [Usage](Usage)** to install it and run your first team.
 
