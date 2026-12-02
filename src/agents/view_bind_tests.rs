@@ -326,6 +326,17 @@ fn a_pane_attached_before_a_crash_is_adopted_once() {
         "startCommand": hc_attach(&w, "t1"), "attachProgram": hc_bin(&w), "gen": 1, "hcAddress": "t1",
         "hcName": lf::hc_name(1)})
     );
+    // Tagged as this member's view, as a new view is: another member's command-only adoption then skips it.
+    let tagged = w
+        .fakes
+        .mux_calls()
+        .into_iter()
+        .filter(|c| {
+            c.iter()
+                .any(|t| t.contains("set-option -p -t %12 @agent-id aaaaaaaaaaaa"))
+        })
+        .count();
+    assert_eq!(tagged, 1, "the adopted pane is tagged once");
     v["probe"] = json!(1);
     write(&f.join("view.json"), v.clone());
     let second = focus(&w);

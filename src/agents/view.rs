@@ -468,7 +468,16 @@ fn adopt(
         &id.id,
         // Only a record that names no core adopts by command (`Identity::search`), so the pane's core is unknown.
         &descriptor(caller, id, n, &name, &at, None),
-    )
+    )?;
+    // Tagged as this member's, as a new view is: another member's command-only adoption skips a tagged pane, so two
+    // members never take one. A tag that cannot be set leaves the view as it is (its descriptor stands).
+    let created = super::spawn::Created {
+        pane: p.pane.clone(),
+        window: p.window.clone(),
+        command: p.launch.command.clone(),
+    };
+    let _ = super::attachment::tag_adopted(ctx, caller, &p.record, &created);
+    Ok(())
 }
 
 /// v6f call 5: A3b-2's attach step. Under the member lock (inside the team lock `forward` holds, S9 order), the launch

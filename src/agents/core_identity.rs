@@ -321,13 +321,10 @@ impl Identity {
             let program = attach_program(command, &self.address, HOST)?;
             // v6f call 24: identity is key + pane + start command + attach program; the window is where the pane is
             // now (break-pane moves it), reported from the row, never matched.
-            // A pane another member's view tagged as its own is that member's view, whatever this descriptor says: a
-            // command-only adoption can take a pane in the moment between another view's attach and its tag.
             if text("viewServerKey") != Some(key.server.as_str())
                 || text("viewSession") != Some(key.session.as_str())
                 || text("viewAttachProgram") != Some(program.as_str())
                 || other_core(r)
-                || !(row.tag.is_empty() || row.tag == self.id)
             {
                 return None;
             }
@@ -369,16 +366,17 @@ impl Identity {
                 duplicates,
             });
         }
-        // A pane is adopted by its command alone only for a record that names no core: with a core, another core's
-        // terminal at the same address runs the same command, so only a valid descriptor's pane is the view. And only a
-        // pane no view claims: a view is tagged (`@agent-id`) right after its pane attaches, so an untagged pane is one
-        // a crash left between the two. A tagged pane is some view of a member, this one's earlier generation or
-        // another member's, maybe on another core where the same address names another terminal; taking it would show
-        // the wrong terminal or give two views one pane.
+        // A pane is adopted by its command alone only when its view is given no core (`hc_core::adoptable_by_command`):
+        // with a core, another core's terminal at the same address runs the same command, so only a valid descriptor's
+        // pane is the view. Nor is a pane another member's view tagged (`@agent-id`) as its own: it may attach that
+        // member's terminal on another core. (rmux leaves tags in place on `rotate-window`, so a tag can name another
+        // member's pane after one; such a pane is then only not adopted, and a new view is opened beside it.)
         if !crate::hc_core::adoptable_by_command(r) {
             return None;
         }
-        let first = candidates.iter().find(|row| row.tag.is_empty())?;
+        let first = candidates
+            .iter()
+            .find(|row| row.tag.is_empty() || row.tag == self.id)?;
         Some(Located {
             pane: self.pane_of(first, r),
             adopted: true,
@@ -836,52 +834,43 @@ pub(crate) mod tests {
             id.view(&by_session, &[row9()], &key()).is_none(),
             "a damaged descriptor core"
         );
-        // No valid descriptor: a subject whose view gets a core adopts nothing by command; any other one still does.
+        // No valid descriptor: a subject whose view gets a core, or whose core is damaged, adopts nothing by command;
+        // any other one still does, but never a pane another member's view tagged as its own.
         let mut bare = life_record();
         bare["viewServerKey"] = json!("gone");
-        bare["subjectHcCore"] = b;
-        assert!(
-            id.search(&bare, &[row9()], &key()).is_none(),
-            "no adoption by command"
-        );
-        bare["subjectHcCore"] = json!({"session": "b", "socket": null});
-        assert!(
-            id.search(&bare, &[row9()], &key())
-                .is_some_and(|l| l.adopted)
-        );
-        bare["subjectHcCore"] = json!({"session": null, "socket": 42});
-        assert!(
-            id.search(&bare, &[row9()], &key()).is_none(),
-            "a damaged subject core adopts nothing by command"
-        );
-        bare.as_object_mut().unwrap().remove("subjectHcCore");
-        assert!(
-            id.search(&bare, &[row9()], &key())
-                .is_some_and(|l| l.adopted),
-            "an earlier build's generation adopts as before"
-        );
-        // A pane a view claims (tagged) is never adopted by command: another member's view, or this member's view of
-        // an earlier generation, may attach the same address on another core. Only an untagged pane (a crash between
-        // attach and tag) is.
-        for tag in ["bbbbbbbbbbbb", id.id.as_str()] {
-            let mut claimed = row9();
-            claimed.tag = tag.into();
+        for core in [b, json!({"session": null, "socket": 42})] {
+            bare["subjectHcCore"] = core.clone();
             assert!(
-                id.search(&bare, &[claimed], &key()).is_none(),
-                "a pane tagged {tag} adopted by command"
+                id.search(&bare, &[row9()], &key()).is_none(),
+                "adopted by command under {core}"
             );
         }
-        // A saved descriptor whose pane another member's view tagged since is no view: its own tag, or none, is.
-        let mut r = life_record();
-        r.as_object_mut().unwrap().remove("subjectHcCore");
-        let mut taken = row9();
-        taken.tag = "bbbbbbbbbbbb".into();
-        assert!(
-            id.view(&r, std::slice::from_ref(&taken), &key()).is_none(),
-            "another member's tagged pane"
-        );
-        taken.tag = id.id.clone();
-        assert!(id.view(&r, &[taken], &key()).is_some());
+        for core in [
+            Some(json!({"session": "b", "socket": null})),
+            Some(json!({"session": null, "socket": null})),
+            None,
+        ] {
+            match &core {
+                Some(c) => bare["subjectHcCore"] = c.clone(),
+                None => {
+                    bare.as_object_mut().unwrap().remove("subjectHcCore");
+                }
+            }
+            assert!(
+                id.search(&bare, &[row9()], &key())
+                    .is_some_and(|l| l.adopted),
+                "not adopted under {core:?}"
+            );
+            let mut claimed = row9();
+            claimed.tag = "bbbbbbbbbbbb".into();
+            assert!(
+                id.search(&bare, std::slice::from_ref(&claimed), &key())
+                    .is_none(),
+                "another member's view adopted under {core:?}"
+            );
+            claimed.tag = id.id.clone();
+            assert!(id.search(&bare, &[claimed], &key()).is_some());
+        }
         assert!(id.view(&life_record(), &[row9()], &key()).is_some());
     }
 

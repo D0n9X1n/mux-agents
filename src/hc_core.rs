@@ -115,9 +115,9 @@ pub fn damaged(record: &Value) -> bool {
 }
 
 /// Whether a pane of a presented record may be adopted by its `hc attach <address>` command alone: only when its
-/// subject's view is given no core because the subject names none, by session alone, or the default core. A view that is
-/// given a core, and a subject core that is present but damaged, never are: a pane attaching another core's terminal at
-/// the same address runs the same command.
+/// subject's view is given no core because the subject names none, by session alone, or the default core (0.5.1's
+/// rule, as for its view: see Limits in the wiki). A view that is given a core, and a subject core that is present but
+/// damaged, never are: a pane attaching another core's terminal at the same address runs the same command.
 pub fn adoptable_by_command(record: &Value) -> bool {
     match record.get(crate::agents::team_state::SUBJECT_CORE) {
         None => true,

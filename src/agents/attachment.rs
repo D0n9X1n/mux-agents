@@ -149,6 +149,12 @@ pub fn clean(ctx: &Ctx, view: &Created) -> Res<bool> {
     let _ = bound(ctx, view, format!("kill-pane -t {}", view.pane));
     registry::pane_gone(ctx, &view.pane)
 }
+/// Tags an adopted view (`view::adopt`) as `record`'s, as `attach` tags a new one: another member's command-only
+/// adoption then skips it (`Identity::search`), so two members never take one untagged pane.
+pub fn tag_adopted(ctx: &Ctx, caller: &Caller, record: &Value, view: &Created) -> Res<()> {
+    decorate(ctx, caller, record, view)
+}
+
 fn decorate(ctx: &Ctx, caller: &Caller, record: &Value, view: &Created) -> Res<()> {
     let field = |key| {
         record
