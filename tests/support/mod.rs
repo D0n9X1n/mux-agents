@@ -299,7 +299,7 @@ impl Server {
     /// new key. The private core keeps running, so members's terminals survive (only their views die).
     pub fn restart(&mut self) {
         let old = self.pid;
-        let _ = self.try_call(&["kill-server"]);
+        let _ = self.quiet_call(&["kill-server"]);
         self.wait("the old server to exit", || (!alive(old)).then_some(()));
         self.boot();
     }
@@ -350,6 +350,12 @@ impl Server {
     /// One client call to this server, run with the same cleared environment the server started with: a pane
     /// a client call creates must not take the test process's PATH, which lacks `<dir>/bin` and its fake clients.
     pub fn try_call(&self, args: &[&str]) -> Output {
+        self.quiet_call(args).unwrap()
+    }
+
+    /// `try_call` that answers the error a call could not run with instead of panicking: teardown runs while a test
+    /// unwinds, where a second panic aborts the process before the rest of the fixture is cleaned.
+    fn quiet_call(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut command = Command::new(&self.bin);
         if let Some(core) = &self.core {
             core.apply(&mut command);
@@ -358,7 +364,6 @@ impl Server {
             command.arg("-S").arg(&self.socket).arg("-N").args(args),
             crate::support::bounded::LIMIT,
         )
-        .unwrap()
     }
 
     /// Types `text` literally into the root pane, then Enter.
@@ -683,7 +688,7 @@ impl Server {
             Vec::new()
         };
         let _ = std::fs::write(self.dir.join("quit"), "");
-        let _ = self.try_call(&["kill-server"]);
+        let _ = self.quiet_call(&["kill-server"]);
         let end = Instant::now() + Duration::from_secs(5);
         while same_process(self.pid, self.start) && Instant::now() < end {
             std::thread::sleep(POLL);
@@ -716,8 +721,11 @@ impl Server {
     /// The server's session ids (`$0`, …), plus `$0`-`$3` in case it no longer answers.
     fn sessions(&self) -> Vec<String> {
         let mut ids: Vec<String> = (0..4).map(|n| format!("${n}")).collect();
-        let out = self.try_call(&["list-sessions", "-F", "#{session_id}"]);
-        for id in String::from_utf8_lossy(&out.stdout).lines() {
+        let out = self
+            .quiet_call(&["list-sessions", "-F", "#{session_id}"])
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        for id in String::from_utf8_lossy(&out).lines() {
             if !ids.iter().any(|known| known == id) {
                 ids.push(id.to_string());
             }

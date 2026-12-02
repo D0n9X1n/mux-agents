@@ -434,13 +434,14 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        // The core is stopped and swept before anything else, while its folder (inside `dir`) is still there; the
-        // folder is removed only after, and kept when the core may still run.
-        let core_stopped = self.core.finish();
-        // The fake clients quit when this file appears; then the server and its panes go.
+        // The fake clients quit when this file appears; then the server and its panes go. Only then is the core stopped
+        // and swept: a pane or client still running could make an hc call that starts the core again. The sweep runs
+        // while the core's folder (inside `dir`) is still there; the folder is removed only after, and kept when the
+        // core may still run.
         let _ = std::fs::write(self.dir.join("quit"), "");
         std::thread::sleep(Duration::from_millis(500));
         let _ = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
+        let core_stopped = self.core.finish();
         if !core_stopped {
             let message = format!(
                 "private core stop failed; fixture kept at {}",
@@ -452,7 +453,8 @@ impl Drop for Live {
             }
             panic!("{message}");
         }
-        if self.dir.join("core-stop-failed").exists() {
+        // Any core inside the folder that kept it (a second core a test started there) keeps the whole folder.
+        if kept_core(&self.dir) {
             return;
         }
         for _ in 0..20 {
@@ -462,6 +464,17 @@ impl Drop for Live {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+}
+
+/// Whether `dir`, or a folder directly inside it, holds a private core's `core-stop-failed` marker: that core may still
+/// run, so its folder must stay.
+fn kept_core(dir: &Path) -> bool {
+    dir.join("core-stop-failed").exists()
+        || std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().join("core-stop-failed").exists())
 }
 
 /// `NAME=value` for `new-session -e`.
@@ -981,9 +994,28 @@ fn private_core_windows() {
                 .any(|l| l.eq_ignore_ascii_case(&format!("{key}={}", value.to_string_lossy())))
         );
     }
+    // The teardown ends the core before it removes the folder: once the fixture is gone, nothing serves its pipe and
+    // the folder is gone too. Then the folder is made again for the probe, whose `server stop` (which never starts a
+    // core) finds no core.
     let d = live.dir.clone();
+    let pipe = live
+        .core
+        .env
+        .iter()
+        .find(|(k, _)| *k == "HC_SOCKET")
+        .map(|(_, v)| PathBuf::from(v))
+        .unwrap();
     let probe = live.core.command(&["server", "stop", "--json"]);
     drop(live);
+    assert_eq!(
+        private_core::pipe_server(&pipe).unwrap(),
+        None,
+        "a server still serves the fixture's pipe"
+    );
+    assert!(
+        !d.exists(),
+        "the fixture folder is removed once its core is gone"
+    );
     std::fs::create_dir_all(&d).unwrap();
     assert_eq!(private_core::run(probe, &d).unwrap()["stopped"], false);
     std::fs::remove_dir_all(d).unwrap();
@@ -1056,9 +1088,14 @@ fn up_runs_the_leader_with_options_then_session_then_prompt() {
 // drops this process's SeDebugPrivilege, and the rmux server and the pane's mux-agent copy the token as it is then.
 #[test]
 fn an_unreadable_claude_exe_blocks_resume() {
-    let elevated = std::env::temp_dir().join(format!("elevated-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&elevated);
-    std::fs::create_dir_all(elevated.join("it")).unwrap();
+    // A new folder of a fresh name: never one removed first, whose owner may still use it.
+    let elevated = std::env::temp_dir().join(format!(
+        "elevated-{}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&elevated).unwrap();
+    std::fs::create_dir(elevated.join("it")).unwrap();
     let exe = elevated.join("claude.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_fake-client"), &exe).unwrap();
     let mut copy = std::process::Command::new(&exe);
@@ -4337,7 +4374,9 @@ fn a_view_reaches_the_core_its_member_runs_on() {
     );
     live.run(&["stop", "w1"]);
     live.line(&live.root, "set HC_SOCKET=");
-    // B lives in a folder inside the test's own: it stops and sweeps before that folder is removed.
+    // B lives in a folder inside the test's own: it stops and sweeps before that folder is removed, and a B that may
+    // still run keeps the whole folder (`kept_core`).
+    assert!(b.finish(), "core B stopped and swept");
     drop(b);
     drop(live);
 }

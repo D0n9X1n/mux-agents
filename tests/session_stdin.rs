@@ -21,15 +21,21 @@ fn hook(field: &str) -> String {
     cmd.trim_end_matches(" -Quiet").to_string()
 }
 
-/// Runs `command` from the plugin root with `body` on stdin; the exit code, the reply, whether `live/` exists.
-fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, bool) {
-    // A new folder of a fresh name: never one removed first, whose owner may still use it.
+/// A new folder of a fresh name under the temp dir, created here: never one removed first, whose owner may still use
+/// it. Only this folder is removed by its test.
+fn fresh(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "session-stdin-{}-{label}-{}",
+        "{label}-{}-{}",
         std::process::id(),
         mux_agent::util::hex_id().unwrap()
     ));
     std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// Runs `command` from the plugin root with `body` on stdin; the exit code, the reply, whether `live/` exists.
+fn run(mut command: Command, label: &str, body: &[u8]) -> (Option<i32>, Value, bool) {
+    let dir = fresh(&format!("session-stdin-{label}"));
     for v in [
         "TMUX",
         "RMUX",
@@ -176,7 +182,7 @@ fn a_terminal_stdin_is_refused_without_reading() {
             std::fs::File::from_raw_fd(slave),
         )
     };
-    let dir = std::env::temp_dir().join(format!("session-tty-{}", std::process::id()));
+    let dir = fresh("session-tty");
     let mut child = binary()
         .env("MUX_AGENTS_STATE", dir.join("state"))
         .env_remove("TMUX")
@@ -237,7 +243,7 @@ fn the_unix_sidebar_hook_reads_its_source_from_stdin() {
     // As Copilot runs it: quiet, and success whatever happens.
     let mut sh = Command::new("sh");
     sh.arg("-c").arg(&cmd);
-    let dir = std::env::temp_dir().join(format!("session-stdin-{}-quiet", std::process::id()));
+    let dir = fresh("session-stdin-quiet");
     let out = sh
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("MUX_AGENTS_BIN", env!("CARGO_BIN_EXE_mux-agent"))

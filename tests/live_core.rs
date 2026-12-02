@@ -527,14 +527,22 @@ fn a_socket_is_found_by_its_exact_path_among_names_that_are_not_utf8() {
     table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 111 /tmp/odd\xff\xfe.sock\n");
     table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 222 /tmp/x/h.sock\n");
     table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 333 /tmp/x/h.sock.old\n");
+    // A path with a space whose first word is the wanted path.
+    table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 444 /tmp/x/h.sock backup\n");
+    // An unbound socket has no path.
+    table.extend_from_slice(b"0: 00000002 00000000 00010000 0001 01 555\n");
     assert_eq!(
         private_core::socket_inodes(&table, b"/tmp/x/h.sock"),
         ["socket:[222]"]
     );
+    assert_eq!(
+        private_core::socket_inodes(&table, b"/tmp/x/h.sock backup"),
+        ["socket:[444]"]
+    );
 }
 
-// A started private core is the one process holding its socket, and a process that only names that path in its
-// arguments holds nothing.
+// A started private core is the one process holding its socket, and a process that only names that path, or a holder
+// socket's path, in its arguments holds nothing: the fixture's teardown leaves it running.
 #[cfg(unix)]
 #[test]
 fn a_cores_socket_is_held_by_the_core_alone() {
@@ -545,21 +553,50 @@ fn a_cores_socket_is_held_by_the_core_alone() {
         &std::env::var_os("PATH").unwrap(),
     );
     core.start();
+    // A kept shell, so the core has a holder and a holder socket.
+    private_core::run(
+        core.command(&["run", "--bg", "--keep", "--json", "--", "/bin/sh"]),
+        &d,
+    )
+    .expect("a kept shell");
     let status = private_core::run(core.command(&["server", "status", "--json"]), &d).unwrap();
     let pid = status["pid"].as_u64().unwrap() as u32;
     let socket = d.join("h.sock");
-    // A process whose argv names the socket's path, which it never opens.
+    let holder = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("h.holder.") && n.ends_with(".sock")
+        })
+        .expect("a holder socket");
+    // A process whose argv names the socket's path and the holder socket's path (the shell's `$1` and `$2`), which it
+    // never opens. It is not a child of the test's own core, so only its argv could tie it to the fixture.
     let mut named = bounded::spawn(
         std::process::Command::new("/bin/sh")
-            .args(["-c", "exec sleep 30", "sh"])
-            .arg(&socket),
-        std::time::Duration::from_secs(60),
+            .args(["-c", "exec sleep 60", "sh"])
+            .arg(&socket)
+            .arg(&holder),
+        std::time::Duration::from_secs(120),
     )
     .unwrap();
+    let start = mux_agent::proc::host().open(named.id()).map(|o| o.start);
     assert_eq!(private_core::socket_holders(&socket), Some(vec![pid]));
+    assert!(
+        !private_core::socket_holders(&holder)
+            .unwrap()
+            .contains(&named.id()),
+        "a process naming the holder socket holds it"
+    );
+    assert!(core.finish(), "the fixture's core stopped and swept");
+    assert_eq!(
+        mux_agent::proc::host().open(named.id()).map(|o| o.start),
+        start,
+        "the teardown ended a process that only names the fixture's sockets"
+    );
     let _ = named.kill();
     let _ = named.wait();
-    assert!(core.stop());
     drop(core);
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -613,9 +650,148 @@ esac
         .open(pid)
         .filter(|o| Some(o.start) == start)
     {
-        let _ = private_core::kill_pid(opened.pid);
+        private_core::end(opened);
     }
     private_core::wait_gone(&[(pid, start)], std::time::Duration::from_secs(10));
     std::mem::forget(core);
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+// The delayed bind: a fake core whose start returns before its detached process binds the socket, whose status names
+// no core, and whose stop prints `{}` and exits 0. Nothing identifies a core when the stop runs, and the stop says
+// nothing of what it stopped: that is no proof, so the fixture keeps its folder; and once the process binds, the
+// teardown finds it serving the socket and ends it before the folder could go.
+#[cfg(unix)]
+#[test]
+fn a_stop_before_a_delayed_bind_is_no_stop() {
+    let d = root();
+    std::fs::create_dir(&d).unwrap();
+    let core_dir = d.join("core");
+    let fake = d.join("fake-hc");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1 $2" in
+"server start")
+  nohup /usr/bin/python3 -c 'import os,socket,sys,time
+open(sys.argv[2],"w").write(str(os.getpid()))
+time.sleep(1.5)
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+time.sleep(120)' "$HC_SOCKET" "$MUX_IT_DIR/fake.pid" >/dev/null 2>&1 &
+  i=0; while [ ! -s "$MUX_IT_DIR/fake.pid" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  echo '{}' ;;
+"server stop") echo '{}' ;;
+*) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = PrivateCore::new(fake, &core_dir, "/usr/bin:/bin".as_ref());
+    core.start();
+    let pid: u32 = std::fs::read_to_string(core_dir.join("fake.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let start = mux_agent::proc::host().open(pid).map(|o| o.start);
+    assert_eq!(
+        core.socket_servers(),
+        Some(Vec::new()),
+        "nothing serves the socket yet"
+    );
+    assert!(
+        !core.stop(),
+        "a stop that identified nothing and said nothing"
+    );
+    assert!(
+        core_dir.join("core-stop-failed").exists(),
+        "the folder is kept"
+    );
+    // Once the late process binds, it serves the socket: the sweep ends it.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while core.socket_servers() != Some(vec![pid]) {
+        assert!(std::time::Instant::now() < end, "the fake never bound");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!core.finish(), "a fixture whose stop failed is not clean");
+    let gone = mux_agent::proc::host().open(pid).map(|o| o.start) != start;
+    if !gone {
+        // Ended here, by its proven identity, should the sweep have failed.
+        if let Some(opened) = mux_agent::proc::host()
+            .open(pid)
+            .filter(|o| Some(o.start) == start)
+        {
+            private_core::end(opened);
+        }
+    }
+    private_core::wait_gone(&[(pid, start)], std::time::Duration::from_secs(10));
+    drop(core);
+    std::fs::remove_dir_all(&d).unwrap();
+    assert!(gone, "the sweep left the late-bound process running");
+}
+
+// An ordinary hc call that finds no core starts one, and that core outlives the call: `ls` through mux-agent's own
+// bounded call (`spawn::captured`, a job object on Windows, a process group on Unix), from a child that has exactly
+// the private core's environment. Nothing serves the fixture's socket before the call; right after it and a moment
+// later the same core serves it and answers `server status`.
+#[test]
+fn a_core_an_ordinary_call_starts_outlives_the_call() {
+    let d = root();
+    let bin = PrivateCore::installed();
+    let mut core = PrivateCore::new(bin.clone(), &d, &std::env::var_os("PATH").unwrap());
+    assert_eq!(
+        core.socket_servers(),
+        Some(Vec::new()),
+        "a core already serves the fixture's socket"
+    );
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    core.apply(&mut child);
+    child
+        .args([
+            "an_autostart_probe",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MUX_AUTOSTART_HC", &bin)
+        .current_dir(&d);
+    // From here the core on the fixture's socket is the fixture's to stop and sweep, whatever the probe did.
+    core.own();
+    let out = bounded::output(&mut child, bounded::LIMIT).unwrap();
+    assert!(out.status.success(), "the probe failed: {out:?}");
+    let first = core
+        .socket_servers()
+        .expect("the fixture's socket can be read");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let served = core.running_core().map(|o| o.pid);
+    let clean = core.finish();
+    drop(core);
+    if clean {
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    assert_eq!(first.len(), 1, "one core serves the socket after the call");
+    assert_eq!(
+        served,
+        Some(first[0]),
+        "the core the call started is gone, or another serves the socket"
+    );
+    assert!(clean, "the fixture's core stopped and swept");
+}
+
+#[test]
+#[ignore = "a child of a_core_an_ordinary_call_starts_outlives_the_call"]
+fn an_autostart_probe() {
+    let Some(hc) = std::env::var_os("MUX_AUTOSTART_HC") else {
+        return;
+    };
+    let out = mux_agent::spawn::captured(
+        std::path::Path::new(&hc),
+        &["ls", "--json"],
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(out.code, 0, "{out:?}");
 }
