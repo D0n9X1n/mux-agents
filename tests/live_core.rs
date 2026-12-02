@@ -305,12 +305,21 @@ fn core_drop_ends_a_holder_whose_core_is_gone() {
 #[test]
 fn an_unreadable_table_shows_nothing_gone() {
     use std::time::Duration;
-    let me = std::process::id();
-    let start = mux_agent::proc::host().open(me).map(|o| o.start);
+    let gone = (10, Some(100));
+    // Every read fails: the process is still listed at the bound.
     assert_eq!(
-        private_core::wait_gone_known(&[(me, start)], Duration::from_millis(200)),
-        [(me, start)],
-        "this running process was taken for gone"
+        private_core::wait_gone_known_in(
+            || Err(std::io::Error::other("unreadable")),
+            &[gone],
+            Duration::from_millis(200),
+        ),
+        [gone],
+        "a failed read was taken for gone"
+    );
+    // A readable table that no longer lists it shows it gone.
+    assert!(
+        private_core::wait_gone_known_in(|| Ok(Vec::new()), &[gone], Duration::from_millis(200))
+            .is_empty()
     );
 }
 

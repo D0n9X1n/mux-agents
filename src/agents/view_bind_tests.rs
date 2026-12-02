@@ -405,6 +405,75 @@ fn an_old_view_on_another_core_is_never_adopted_on_a_later_focus() {
     assert_eq!(new_windows(&w), 2, "each focus opened its own view");
 }
 
+// An earlier build of this change gave a view its core in the pane environment, so its pane runs a plain
+// `hc attach t1` and only its descriptor names the core. With the next generation on the default core at the same
+// address, the first focus opens a new view; once that view closes, a second focus still never adopts the old pane:
+// the descriptor the first focus wrote carries it forward (`superseded`). A third focus is the same.
+#[test]
+fn an_upgraded_plain_view_on_another_core_is_never_adopted_on_a_later_focus() {
+    let w = World::human("");
+    let f = promoted(&w);
+    view_file(&w, &f, 0, "%8", "t1", &lf::hc_name(0));
+    let mut v = read(&f.join("view.json"));
+    v["hcCore"] = json!({"session": null, "socket": "/run/elsewhere.sock"});
+    write(&f.join("view.json"), v);
+    let open = std::rc::Rc::new(std::cell::Cell::new(false));
+    let o = open.clone();
+    let plain = hc_attach(&w, "t1");
+    w.fakes.mux_script("list-panes", move |argv| {
+        let row = |pane: &str, window: &str| super::fixture::Listed {
+            pane: pane.into(),
+            window: window.into(),
+            pid: "300".into(),
+            dead: false,
+            command: plain.clone(),
+            tag: ID.into(),
+            name: "worker".into(),
+        };
+        let mut rows = vec![row("%8", "@5")];
+        if o.get() {
+            rows.push(row("%19", "@8"));
+        }
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: super::fixture::listed_rows(argv, &rows, "\n"),
+            stderr: String::new(),
+        })
+    });
+    let made = open.clone();
+    let reply = hc_attach(&w, "t1");
+    w.fakes.mux_script("new-window", move |_| {
+        made.set(true);
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: format!("%19|@8|{reply}\n"),
+            stderr: String::new(),
+        })
+    });
+    w.fakes.mux_rule("#{window_active}", 0, "%19|1|1|1\n", "");
+    w.launches_hold();
+    super::core_fixture::online(&w);
+    let core = crate::hc::connect(&w.ctx).unwrap();
+    for round in 0..3 {
+        open.set(false);
+        let got = super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap();
+        let Member::Focused(new) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            new.pane, "%19",
+            "round {round}: a new view, never the old pane"
+        );
+        let v = read(&f.join("view.json"));
+        assert_eq!(v["pane"], "%19", "round {round}");
+        assert_eq!(
+            v["superseded"],
+            json!(["%8"]),
+            "round {round}: the old pane carried forward"
+        );
+    }
+}
+
 // Spec: capture refuses n's descriptor for n+1. Only `gen` differs (audit 1-5 F10): pane, address, hc name and key
 // are generation 1's, so only generation ownership refuses it.
 #[test]

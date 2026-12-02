@@ -792,6 +792,15 @@ pub fn wait_gone_known(
     limit: Duration,
 ) -> Vec<(u32, Option<i64>)> {
     let host = mux_agent::proc::host();
+    wait_gone_known_in(|| host.table(), processes, limit)
+}
+
+/// `wait_gone_known` on the tables `table` reads.
+pub fn wait_gone_known_in(
+    mut table: impl FnMut() -> io::Result<Vec<mux_agent::proc::Row>>,
+    processes: &[(u32, Option<i64>)],
+    limit: Duration,
+) -> Vec<(u32, Option<i64>)> {
     let all: Vec<mux_agent::proc::Row> = processes
         .iter()
         .map(|&(pid, start)| mux_agent::proc::Row {
@@ -803,11 +812,7 @@ pub fn wait_gone_known(
             image: None,
         })
         .collect();
-    wait_gone_in(
-        || host.table().unwrap_or_else(|_| all.clone()),
-        processes,
-        limit,
-    )
+    wait_gone_in(|| table().unwrap_or_else(|_| all.clone()), processes, limit)
 }
 
 /// Reads `table` every 50 ms until it lists none of `processes` (`still_listed`), for at most `limit`: those it still

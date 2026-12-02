@@ -162,6 +162,17 @@ pub fn damaged(record: &Value) -> bool {
         .is_some_and(|v| CoreKey::from_json(v).is_none())
 }
 
+/// The core an existing view of a presented record may have been given: the subject's, when it names an absolute
+/// socket, whether or not a new view would be given it now (`for_view`). A view made before views were given their
+/// core only in their command carried it in its pane environment, recorded in its descriptor; it stays that member's
+/// view after an upgrade.
+pub fn of_existing_view(record: &Value) -> Option<CoreKey> {
+    record
+        .get(crate::agents::team_state::SUBJECT_CORE)
+        .and_then(CoreKey::from_json)
+        .filter(|c| c.socket.as_deref().is_some_and(absolute))
+}
+
 /// Whether a pane of a presented record may be adopted by its `hc attach <address>` command alone: only when its
 /// subject's view is given no core because the subject names none, by session alone, or the default core (0.5.1's
 /// rule, as for its view: see Limits in the wiki). A view that is given a core, and a subject core that is present but
@@ -253,6 +264,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_core_named_by_its_socket_is_given_to_a_view() {
         let presented = |core: Value| json!({"subjectHcCore": core});

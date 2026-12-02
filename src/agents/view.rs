@@ -393,10 +393,7 @@ pub(crate) fn view_locked(
         // panes on `rotate-window`, so a tag alone does not show which member a pane is.
         // Views that cannot be read claim every candidate: nothing is adopted by command then. The pane this member's
         // own view.json names, when that descriptor is not this generation's (`team_state::STALE_VIEW`), is claimed too.
-        let stale = record
-            .get(super::team_state::STALE_VIEW)
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let stale: Vec<String> = superseded(&record);
         let claimed = || {
             let mut claimed: Vec<String> = match super::split::views(ctx, caller) {
                 Some(views) => views
@@ -484,7 +481,7 @@ fn adopt(
         &super::team_state::Scope::of(caller),
         &id.id,
         // Only a record that names no core adopts by command (`Identity::search`), so the pane's core is unknown.
-        &descriptor(caller, id, n, &name, &at, None),
+        &replacing(descriptor(caller, id, n, &name, &at, None), &p.record),
     )?;
     // Tagged as this member's, as a new view is: another member's command-only adoption skips a tagged pane, so two
     // members never take one. A tag that cannot be set leaves the view as it is (its descriptor stands).
@@ -552,6 +549,38 @@ pub(crate) fn descriptor(
     v
 }
 
+/// The panes of earlier views this member's view must never adopt by command (`team_state::STALE_VIEW`, from the
+/// presented record).
+fn superseded(record: &Value) -> Vec<String> {
+    record
+        .get(super::team_state::STALE_VIEW)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `descriptor`, carrying the earlier views it replaces (`superseded`, other than its own pane) so a later focus
+/// still never adopts them by command once this descriptor stands in for theirs. At most the 8 most recent.
+fn replacing(mut v: Value, record: &Value) -> Value {
+    let pane = v["pane"].as_str().unwrap_or("").to_string();
+    let mut kept: Vec<String> = superseded(record)
+        .into_iter()
+        .filter(|p| *p != pane)
+        .collect();
+    if kept.len() > 8 {
+        kept.drain(..kept.len() - 8);
+    }
+    if !kept.is_empty() {
+        v["superseded"] = json!(kept);
+    }
+    v
+}
+
 /// The one place a view pane is made (v6f call 5), by a holder of the member lock: the subject's name is read first
 /// (re-audit 1-3 F6), then the pane is attached and its descriptor written through A3c's writer. The panic boundary
 /// sits here, around attachment, where the created pane is still in scope (v6f call 15): any failure cleans it.
@@ -601,7 +630,7 @@ fn create(
             ctx,
             &super::team_state::Scope::of(caller),
             &id.id,
-            &descriptor(caller, id, n, &name, &at, on.as_ref()),
+            &replacing(descriptor(caller, id, n, &name, &at, on.as_ref()), &record),
         )?;
         Ok(v)
     });

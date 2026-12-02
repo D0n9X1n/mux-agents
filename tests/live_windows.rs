@@ -498,10 +498,9 @@ fn no_server(stderr: &[u8]) -> bool {
     text.contains("no server running")
         || (text.contains("error connecting")
             && [
-                "no such file",
-                "cannot find the file",
-                "os error 2",
-                "not found",
+                "(no such file or directory)",
+                "cannot find the file specified",
+                "(os error 2)",
             ]
             .iter()
             .any(|cause| text.contains(cause)))
@@ -521,6 +520,7 @@ fn no_server_reads_only_an_absent_endpoint() {
         "access is denied\n",
         "error connecting to x (timed out)\n",
         "can't find session: s\n",
+        "error connecting to \\\\.\\pipe\\x (All pipe instances are busy. (os error 231))\n",
     ] {
         assert!(!no_server(other.as_bytes()), "{other:?}");
     }
@@ -4407,28 +4407,25 @@ fn a_view_reaches_the_core_its_member_runs_on() {
     );
     // A terminal B runs has B's folder as its MUX_IT_DIR, so the client's record and commands are there.
     let sid = s(&w["sessionId"]);
-    let pid = live.wait("B's member client", || {
+    live.wait("B's member client", || {
         let log = std::fs::read_to_string(other.join("clients.log")).ok()?;
         log.lines().find_map(|p| {
             let r: Value = serde_json::from_str(
                 &std::fs::read_to_string(other.join(format!("client.{}.json", p.trim()))).ok()?,
             )
             .ok()?;
-            (r["sessionId"] == sid.as_str()).then(|| p.trim().to_string())
+            (r["sessionId"] == sid.as_str()).then_some(())
         })
     });
-    let held = other.join(format!("cmd.{pid}.part"));
-    std::fs::write(&held, "@say\tMEMBER-ON-B\n").unwrap();
-    std::fs::rename(&held, other.join(format!("cmd.{pid}"))).unwrap();
     let pane = s(&w["pane"]);
-    live.wait("the view shows B's member", || {
-        let shown = live.screen(&pane);
-        assert!(
-            !shown.contains("DECOY-ON-A"),
-            "the view shows A's decoy:\n{shown}"
-        );
-        shown.contains("MEMBER-ON-B").then_some(())
+    live.wait("the view shows A's decoy, as in 0.5.1", || {
+        live.screen(&pane).contains("DECOY-ON-A").then_some(())
     });
+    let view = member_file(&live, &s(&w["id"]), "gens/0/view.json");
+    assert!(
+        view.get("hcCore").is_none(),
+        "a Windows view records no core: {view}"
+    );
     let again = live.run(&["focus", "w1"]);
     assert_eq!(
         s(&again["pane"]),

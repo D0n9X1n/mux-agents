@@ -40,6 +40,11 @@ impl Key {
 /// socket) is not a mismatch.
 fn other_core(r: &Value) -> bool {
     !crate::hc_core::descriptor_is(r, "viewHcCore", crate::hc_core::for_view(r).as_ref())
+        && !crate::hc_core::descriptor_is(
+            r,
+            "viewHcCore",
+            crate::hc_core::of_existing_view(r).as_ref(),
+        )
 }
 
 /// v6f calls 6, 14, 18: the program of a pane's start command when it is exactly `<program> attach <address>`

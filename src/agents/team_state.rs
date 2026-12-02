@@ -353,7 +353,7 @@ pub const VIEW_FIELDS: [&str; 3] = ["pane", "window", "startCommand"];
 pub const SUBJECT_CORE: &str = "subjectHcCore";
 /// The pane a member's view.json names when that descriptor is not presented (an earlier generation's view, or one
 /// given another core): never this generation's view, so never adopted by its command alone (`view::view_locked`).
-pub const STALE_VIEW: &str = "staleViewPane";
+pub const STALE_VIEW: &str = "staleViewPanes";
 
 pub const VIEW_KEY: [(&str, &str); 4] = [
     ("serverKey", "viewServerKey"),
@@ -468,7 +468,12 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
     // subject whose recorded core is damaged: which core its member runs on is not known.
     if subject_gen(g, s)?.is_some_and(|sub| sub.owns(&v))
         && !crate::hc_core::damaged(&record)
-        && crate::hc_core::descriptor_is(&v, "hcCore", crate::hc_core::for_view(&record).as_ref())
+        && (crate::hc_core::descriptor_is(&v, "hcCore", crate::hc_core::for_view(&record).as_ref())
+            || crate::hc_core::descriptor_is(
+                &v,
+                "hcCore",
+                crate::hc_core::of_existing_view(&record).as_ref(),
+            ))
     {
         for k in VIEW_FIELDS {
             if let Some(x) = v.get(k) {
@@ -480,13 +485,25 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
                 record[to] = x.clone();
             }
         }
-    } else if let Some(pane) = v.get("pane").and_then(Value::as_str)
+    }
+    // The panes this member's view must never adopt by command: those of the views a descriptor replaced
+    // (`superseded`, carried by each new descriptor), and this descriptor's own pane when it is whole (it has a
+    // generation, or a core) but not presented: an earlier generation's view, or one given another core, still
+    // attaching that generation's or that core's terminal, maybe at the same address. A descriptor that is not whole
+    // names no view and claims nothing.
+    let mut stale: Vec<Value> = v
+        .get("superseded")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|p| p.is_string()).cloned().collect())
+        .unwrap_or_default();
+    if record.get("pane").is_none()
+        && let Some(pane) = v.get("pane").filter(|p| p.is_string())
         && (v.get("gen").and_then(Value::as_u64).is_some() || v.get("hcCore").is_some())
     {
-        // A whole descriptor of an earlier generation, or one given another core: its pane may still attach that
-        // generation's or that core's terminal at the same address, so it is never adopted by command for this one. A
-        // descriptor that is not whole (no generation) names no view at all and claims nothing.
-        record[STALE_VIEW] = Value::String(pane.to_string());
+        stale.push(pane.clone());
+    }
+    if !stale.is_empty() {
+        record[STALE_VIEW] = Value::Array(stale);
     }
     Ok(record)
 }

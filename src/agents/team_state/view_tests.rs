@@ -452,6 +452,31 @@ fn a_presented_record_carries_its_subjects_core() {
 // A descriptor given another core than its subject's view is given attaches another core's terminal at the same
 // address: its pane is not presented, so the board, the bar and `peek` never take it for the member's view. One given
 // the subject's view core (or, for a subject whose view gets none, one given none) is.
+// A view an earlier build made carried its core in its pane environment, recorded in its descriptor. A core whose
+// path has a space is one a new view is no longer given (`hc_core::for_view`), but that existing view is still the
+// member's after an upgrade (`hc_core::of_existing_view`); one given another core still is not.
+#[test]
+fn an_upgraded_view_with_a_recorded_core_is_still_presented() {
+    let (w, s) = world();
+    let mut v = at_gen(&w, &s, 0);
+    let spaced = if cfg!(windows) {
+        json!({"session": null, "socket": r"\\.\pipe\a b"})
+    } else {
+        json!({"session": null, "socket": "/Users/u/Application Support/h.sock"})
+    };
+    open(&w.ctx, &s, |tx| {
+        tx.patch(ID, &[("hcCore", spaced.clone())], &[])
+    })
+    .unwrap();
+    let at = w.folder(ID).join("view.json");
+    v["hcCore"] = spaced;
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert_eq!(present(&w)["pane"], "%9", "the upgraded view");
+    v["hcCore"] = json!({"session": null, "socket": crate::hc_core::tests::OTHER});
+    crate::state::fs::write_json(&at, &v).unwrap();
+    assert!(present(&w).get("pane").is_none(), "another core's view");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_descriptor_of_another_core_is_not_presented() {

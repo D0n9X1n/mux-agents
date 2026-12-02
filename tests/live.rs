@@ -5466,6 +5466,43 @@ hc {}:
             (0, &json!(pane)),
             "{mux:?}: focus keeps the view {again}"
         );
+        // The core rides in the view's own command, never in its pane's environment: a shell a person splits from the
+        // view has the session's core (A), not B's. rmux gives a split the
+        // environment of the pane it splits, so a core there would reach it.
+        let probe = live.dir.join("split-env");
+        live.call(&[
+            "split-window",
+            "-d",
+            "-t",
+            &pane,
+            "sh",
+            "-c",
+            &format!(
+                "printf '[%s]' \"$HC_SOCKET\" > {}; exec sleep 600",
+                probe.display()
+            ),
+        ]);
+        let seen = live.server.wait("the split shell's HC_SOCKET", || {
+            std::fs::read_to_string(&probe)
+                .ok()
+                .filter(|t| t.ends_with(']'))
+        });
+        let a = live
+            .server
+            .core
+            .as_ref()
+            .unwrap()
+            .env
+            .iter()
+            .find(|(k, _)| *k == "HC_SOCKET")
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .unwrap();
+        assert_eq!(
+            seen,
+            format!("[{a}]"),
+            "{mux:?}: a shell split from the view has the session's core (A), not B's ({})",
+            b.socket
+        );
         let (code, stopped) = live.server.run(&["stop", "w1"], &on_b);
         assert_eq!(
             (code, &stopped["stopped"]),
