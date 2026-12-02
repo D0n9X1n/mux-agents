@@ -16,8 +16,10 @@ fn failure_contains_launch_artifacts() {
         "mux-evidence-{}",
         mux_agent::util::hex_id().unwrap()
     )));
+    // The root is made new here (a fresh name), so the guard removes only what this test made.
+    fs::create_dir(&t.0).unwrap();
     let folder = t.0.join("agent");
-    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
     fs::write(folder.join("launcher.json"), "launcher-exit-1").unwrap();
     fs::write(folder.join("abort.json"), "abort-reason").unwrap();
     fs::write(t.0.join("client.12.json"), "client-session").unwrap();

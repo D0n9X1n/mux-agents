@@ -1042,7 +1042,8 @@ fn private_core_windows() {
         !d.exists(),
         "the fixture folder is removed once its core is gone"
     );
-    std::fs::create_dir_all(&d).unwrap();
+    // Made again here, new (it was shown gone above): only this folder is removed after.
+    std::fs::create_dir(&d).unwrap();
     assert_eq!(private_core::run(probe, &d).unwrap()["stopped"], false);
     std::fs::remove_dir_all(d).unwrap();
 }

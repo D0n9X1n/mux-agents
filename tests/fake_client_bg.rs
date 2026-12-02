@@ -20,7 +20,7 @@ fn the_fake_client_runs_a_bg_line_without_blocking() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("fake-bg-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-client"))
         .env("MUX_IT_DIR", &dir)
         .stdin(std::process::Stdio::null())
@@ -63,7 +63,8 @@ fn a_resume_of_a_gone_conversation_exits_1_with_the_clients_message() {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("fake-gone-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("bin")).unwrap();
         let exe = dir
             .join("bin")
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -124,7 +125,7 @@ fn piped(name: &str, raw: bool) -> (std::path::PathBuf, std::process::Child) {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("fake-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     if raw {
         std::fs::write(dir.join("raw-input"), "").unwrap();
     }
@@ -216,7 +217,7 @@ fn a_resumed_client_recalls_its_first_conversation() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("fake-conv-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("quit"), "").unwrap(); // leave at once
     let sid = "3e33fc2f-2032-48ef-a920-4af2a8e5af53";
     let start = |args: &[&str]| -> serde_json::Value {
