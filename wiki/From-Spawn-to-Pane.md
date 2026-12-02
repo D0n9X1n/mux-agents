@@ -195,6 +195,14 @@ A refusal is one JSON line instead, with `ok: false`, its `check` and its `messa
 | a crash after `pending` | an undecided generation, which holds the member's name and slot | settle's replay (`src/agents/settle.rs`) finishes it, or voids it with the claim `abandoned` |
 | the view or the side bar | `viewError` or `sidebarError` | the agent runs; `focus` or `sidebar` opens them later |
 
+### Limits: which hc core a pane reaches
+
+A pane mux-agents opens gets the multiplexer session's environment, and hc picks its core from the environment, so the pane may ask another core than the one its member runs on, where the same address (`t1`) names another terminal:
+
+- A view reaches its member's core only on Unix, and only when the member's launch named that core by an absolute socket (`HC_SOCKET`): the view is then given it in its own start command. A member named by its session alone (`HC_SESSION`) or the default core, every view on Windows, and the side bar ask the core the session's environment names.
+- For a member whose view is given no core, a pane is still adopted by its `hc attach <address>` command alone, as in 0.5.1, so a pane made by hand that attaches another core's terminal at that address can be taken for the view. Requiring the pane's `@agent-id` tag instead would lose the pane a crash leaves between the view's start and its tag.
+- mux-agents cannot close these alone. Up to hc 0.1.23, no routine answer (`server status`, `get`, `ls`) names a core's socket and no option takes one; a terminal's name means whoever holds it now; `<state>/core.lock` is hc's own file, locked while the core runs on Windows; and `hc server status` may start a core on Unix. An hc answer that names the core it comes from would let a view and the side bar be given it.
+
 ### Source map
 
 | step | source |

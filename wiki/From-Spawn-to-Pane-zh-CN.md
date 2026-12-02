@@ -195,6 +195,14 @@ sequenceDiagram
 | `pending` 之后崩溃 | 一个未决代次，它占用成员的名称和名额 | settle 的重放（`src/agents/settle.rs`）完成它，或以认领 `abandoned` 使其作废 |
 | 视图或侧边栏 | `viewError` 或 `sidebarError` | 智能体照常运行；之后由 `focus` 或 `sidebar` 打开它们 |
 
+### 限制：窗格连到哪个 hc core
+
+mux-agents 打开的窗格得到的是复用器会话的环境，而 hc 依据环境选择 core，所以窗格可能问到的不是其成员所在的 core；在另一个 core 上，同一地址（`t1`）指向另一个终端：
+
+- 只有在 Unix 上、且成员启动时用绝对套接字（`HC_SOCKET`）指明了 core，视图才会连到成员的 core：此时这个 core 写在视图自己的启动命令里。只用会话名（`HC_SESSION`）或默认 core 指明的成员、Windows 上的所有视图，以及侧边栏，问的都是会话环境所指的 core。
+- 对视图没有得到 core 的成员，窗格仍会仅凭其 `hc attach <address>` 命令被接管，与 0.5.1 相同，所以手工创建、连到另一个 core 上同一地址终端的窗格可能被当作视图。若改为要求窗格的 `@agent-id` 标记，就会丢掉视图启动后、打上标记前崩溃留下的窗格。
+- 这些无法只靠 mux-agents 解决。直到 hc 0.1.23，常用应答（`server status`、`get`、`ls`）都不给出 core 的套接字，也没有选项可以指定；终端名指的是当前持有它的终端；`<state>/core.lock` 是 hc 自己的文件，Windows 上 core 运行时被锁定；Unix 上 `hc server status` 可能启动一个 core。若 hc 的应答能指明它来自哪个 core，视图和侧边栏就能得到它。
+
 ### 源码索引
 
 | 步骤 | 源码 |
