@@ -345,9 +345,8 @@ impl PrivateCore {
                     }
                 }
             },
-            None if reply["stopped"] == false
-                && let Some((pid, start)) = self.identified.get() =>
-            {
+            None if reply["stopped"] == false && self.identified.get().is_some() => {
+                let (pid, start) = self.identified.get().expect("checked above");
                 // The core this fixture saw must have left the table, not only its socket.
                 loop {
                     match host.table() {

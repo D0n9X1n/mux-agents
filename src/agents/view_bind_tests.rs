@@ -475,6 +475,64 @@ fn an_upgraded_plain_view_on_another_core_is_never_adopted_on_a_later_focus() {
     }
 }
 
+// `superseded` keeps every replaced pane still live in the session, however many, and drops only panes that are gone:
+// nine live old views and one gone one are carried into the next descriptor as the nine live ones, oldest first.
+#[test]
+fn every_live_superseded_pane_is_carried_and_a_gone_one_dropped() {
+    let w = World::human("");
+    let f = promoted(&w);
+    let live: Vec<String> = (20..29).map(|n| format!("%{n}")).collect();
+    view_file(&w, &f, 0, "%8", "t1", &lf::hc_name(0));
+    let mut v = read(&f.join("view.json"));
+    v["hcCore"] = json!({"session": null, "socket": "/run/elsewhere.sock"});
+    let mut carried: Vec<Value> = live.iter().map(|p| json!(p)).collect();
+    carried.insert(4, json!("%99"));
+    v["superseded"] = Value::Array(carried);
+    write(&f.join("view.json"), v);
+    let plain = hc_attach(&w, "t1");
+    let panes = live.clone();
+    w.fakes.mux_script("list-panes", move |argv| {
+        let mut rows: Vec<super::fixture::Listed> = panes
+            .iter()
+            .chain(std::iter::once(&"%8".to_string()))
+            .map(|p| super::fixture::Listed {
+                pane: p.clone(),
+                window: "@5".into(),
+                pid: "300".into(),
+                dead: false,
+                command: plain.clone(),
+                tag: ID.into(),
+                name: "worker".into(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.pane.cmp(&b.pane));
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: super::fixture::listed_rows(argv, &rows, "\n"),
+            stderr: String::new(),
+        })
+    });
+    let reply = hc_attach(&w, "t1");
+    w.fakes
+        .mux_rule("new-window", 0, &format!("%40|@8|{reply}\n"), "");
+    w.fakes.mux_rule("#{window_active}", 0, "%40|1|1|1\n", "");
+    w.launches_hold();
+    super::core_fixture::online(&w);
+    let core = crate::hc::connect(&w.ctx).unwrap();
+    let got = super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap();
+    let Member::Focused(new) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(new.pane, "%40", "a new view, never an old one");
+    let mut want: Vec<Value> = live.iter().map(|p| json!(p)).collect();
+    want.push(json!("%8"));
+    assert_eq!(
+        read(&f.join("view.json"))["superseded"],
+        Value::Array(want),
+        "all nine live old views and the replaced one are kept, the gone one dropped"
+    );
+}
+
 // Spec: capture refuses n's descriptor for n+1. Only `gen` differs (audit 1-5 F10): pane, address, hc name and key
 // are generation 1's, so only generation ownership refuses it.
 #[test]
