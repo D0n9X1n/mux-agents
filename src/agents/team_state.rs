@@ -450,7 +450,7 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
     // The core the subject generation runs on, which its view must reach (`hc_core::of_subject`); none for one an
     // earlier build launched. From the record itself: no file is read for it.
     if let Some(core) = crate::hc_core::of_subject(g.record(), s.held) {
-        record[SUBJECT_CORE] = core.to_json();
+        record[SUBJECT_CORE] = core.clone();
     }
     let Some(v) = super::gens::walk(g.folder(), &["view.json"]).known()? else {
         return Ok(record);

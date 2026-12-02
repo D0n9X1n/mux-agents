@@ -74,14 +74,14 @@ pub fn caller(ctx: &Ctx) -> CoreKey {
 
 /// The core the subject generation runs on (`team_state::subject_gen`: the pending generation only while it is held):
 /// `pending.hcCore` while held, else the record's `hcCore`, which `promote` sets from the active generation's
-/// launch.json. None for a generation an earlier build launched, which records none.
-pub fn of_subject(record: &Value, held: bool) -> Option<CoreKey> {
-    let recorded = if held {
+/// launch.json, as recorded (a damaged one too, so it never reads as absent). None for a generation an earlier build
+/// launched, which records none.
+pub fn of_subject(record: &Value, held: bool) -> Option<&Value> {
+    if held {
         record.get("pending").and_then(|p| p.get("hcCore"))
     } else {
         record.get("hcCore")
-    };
-    recorded.and_then(CoreKey::from_json)
+    }
 }
 
 /// Whether a descriptor's recorded core (`field`) is exactly `want`: an absent field is no core (a view given none, or
@@ -103,6 +103,19 @@ pub fn for_view(record: &Value) -> Option<CoreKey> {
         .get(crate::agents::team_state::SUBJECT_CORE)
         .and_then(CoreKey::from_json)
         .filter(|c| c.socket.as_deref().is_some_and(absolute))
+}
+
+/// Whether a pane of a presented record may be adopted by its `hc attach <address>` command alone: only when its
+/// subject's view is given no core because the subject names none, by session alone, or the default core. A view that is
+/// given a core, and a subject core that is present but damaged, never are: a pane attaching another core's terminal at
+/// the same address runs the same command.
+pub fn adoptable_by_command(record: &Value) -> bool {
+    match record.get(crate::agents::team_state::SUBJECT_CORE) {
+        None => true,
+        Some(v) => {
+            CoreKey::from_json(v).is_some_and(|c| !c.socket.as_deref().is_some_and(absolute))
+        }
+    }
 }
 
 /// Whether `socket` is an absolute path on this OS: on Windows a named pipe (`\\.\pipe\...`) is one too; elsewhere a
@@ -215,14 +228,15 @@ pub(crate) mod tests {
     fn the_subject_is_the_pending_generation_only_while_held() {
         let r = json!({"hcCore": {"session": null, "socket": "/a"},
             "pending": {"gen": 2, "hcCore": {"session": null, "socket": "/b"}}});
-        assert_eq!(of_subject(&r, true), Some(key(None, Some("/b"))));
+        let core = |v: Option<&Value>| v.and_then(CoreKey::from_json);
+        assert_eq!(core(of_subject(&r, true)), Some(key(None, Some("/b"))));
         assert_eq!(
-            of_subject(&r, false),
+            core(of_subject(&r, false)),
             Some(key(None, Some("/a"))),
             "aborted, not yet cleared"
         );
         let legacy = json!({"pending": {"gen": 2, "hcCore": {"session": null, "socket": "/b"}}});
-        assert_eq!(of_subject(&legacy, true), Some(key(None, Some("/b"))));
+        assert_eq!(core(of_subject(&legacy, true)), Some(key(None, Some("/b"))));
         assert_eq!(
             of_subject(&legacy, false),
             None,

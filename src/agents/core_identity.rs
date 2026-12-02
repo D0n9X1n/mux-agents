@@ -368,7 +368,7 @@ impl Identity {
         }
         // A pane is adopted by its command alone only for a record that names no core: with a core, another core's
         // terminal at the same address runs the same command, so only a valid descriptor's pane is the view.
-        if crate::hc_core::for_view(r).is_some() {
+        if !crate::hc_core::adoptable_by_command(r) {
             return None;
         }
         let first = candidates.first()?;
@@ -841,6 +841,11 @@ pub(crate) mod tests {
         assert!(
             id.search(&bare, &[row9()], &key())
                 .is_some_and(|l| l.adopted)
+        );
+        bare["subjectHcCore"] = json!({"session": null, "socket": 42});
+        assert!(
+            id.search(&bare, &[row9()], &key()).is_none(),
+            "a damaged subject core adopts nothing by command"
         );
         bare.as_object_mut().unwrap().remove("subjectHcCore");
         assert!(
