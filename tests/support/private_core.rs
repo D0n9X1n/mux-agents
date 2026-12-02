@@ -17,6 +17,10 @@ pub struct PrivateCore {
     // `finish` ran (its answer in `clean`): the drop does not tear down again.
     finished: bool,
     clean: bool,
+    // `running_core` proved a core serving this fixture's socket since the last start: only then may a later stop
+    // that finds none count, since the core this fixture started was seen (and is gone). A start whose core was never
+    // seen (one that has not bound yet) proves nothing.
+    identified: std::cell::Cell<bool>,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -118,6 +122,7 @@ impl PrivateCore {
             started: false,
             finished: false,
             clean: false,
+            identified: std::cell::Cell::new(false),
         }
     }
     pub fn apply(&self, c: &mut Command) {
@@ -210,8 +215,9 @@ impl PrivateCore {
                 Err(e) => panic!("the private core did not start again: {e}"),
             }
         }
-        self.owned = true;
-        self.started = true;
+        self.own();
+        self.identified.set(false);
+        let _ = self.running_core();
     }
     /// This fixture's running core: the pid `server status` names, opened with its start, proven to serve this
     /// fixture's socket — not merely a process with that number. On Unix it is the one process holding the socket open;
@@ -240,7 +246,11 @@ impl PrivateCore {
             return None;
         }
         // The identity read after the proof is the one opened before it: the pid was not reused in between.
-        (mux_agent::proc::host().open(pid).map(|o| o.start) == Some(opened.start)).then_some(opened)
+        let proven = mux_agent::proc::host().open(pid).map(|o| o.start) == Some(opened.start);
+        if proven {
+            self.identified.set(true);
+        }
+        proven.then_some(opened)
     }
 
     /// Ends this fixture's core, proven by `running_core`, through that opened identity (`end`), then waits until the
@@ -256,7 +266,11 @@ impl PrivateCore {
 
     pub fn start(&mut self) {
         self.own();
+        self.identified.set(false);
         run(self.command(&["server", "start", "--json"]), &self.dir).expect("private core start");
+        // The core a start made serves the socket once the start returns (hc binds before it answers); seen here, a
+        // later stop that finds none may count (`identified`).
+        let _ = self.running_core();
     }
 
     /// The core on this fixture's socket is this fixture's to stop and sweep: a test that started it some other way
@@ -275,9 +289,10 @@ impl PrivateCore {
     /// pid and start, serving the socket: `running_core`; a status naming a pid that does not serve it yet is asked
     /// again for a moment, as a core may bind late). The stop then counts only once that process is gone from a process
     /// table that could be read. A core started on the socket after that (a pane's hc call) is another core, the
-    /// sweep's (`sweep`). When no core was identified, only a stop that answers it stopped nothing (`"stopped":
-    /// false`) while nothing serves the socket counts: one that stopped something, or says nothing, stopped a process
-    /// nobody identified. A stop that does not count keeps the folder.
+    /// sweep's (`sweep`). When no core is identified now, only a stop that answers it stopped nothing (`"stopped":
+    /// false`) while nothing serves the socket counts, and only once the core this fixture started was identified
+    /// (`identified`): a start whose core was never seen may have left one that binds later. A stop that does not
+    /// count keeps the folder.
     pub fn stop(&mut self) -> bool {
         if !self.owned {
             return true;
@@ -330,10 +345,10 @@ impl PrivateCore {
                     }
                 }
             },
-            None if reply["stopped"] == false => {}
+            None if reply["stopped"] == false && self.identified.get() => {}
             None => {
                 return Err(io::Error::other(format!(
-                    "the stop answered {reply}, but no core of this fixture's was identified"
+                    "the stop answered {reply}, but the core this fixture started was never identified"
                 )));
             }
         }
@@ -417,22 +432,36 @@ impl PrivateCore {
     /// from the same process table as the holders (so a pid reused after this read is never taken for one of them):
     /// none once its core and every holder are gone. None when that cannot be read.
     fn serving(&self) -> Option<Vec<(u32, Option<i64>)>> {
-        // The socket is asked before the table is read (as `holders` does): a server found is in that table unless it
-        // exited since. Read the other way, a core started between the reads would be missed here and found serving
-        // by the next check.
-        let servers = self.socket_servers()?;
-        let mut found: Vec<(u32, Option<i64>)> =
-            self.holders()?.iter().map(|r| (r.pid, r.start)).collect();
-        let table = mux_agent::proc::host().table().ok()?;
-        for pid in servers {
-            // A server the table no longer lists has exited since; one listed under a start is that process.
-            if let Some(r) = table.iter().find(|r| r.pid == pid) {
-                found.push((r.pid, r.start));
+        // Each candidate is opened (its identity held where the OS gives a handle) and only then is ownership asked
+        // again: a pid the sockets named that exited and was reused before the open names the new process, which the
+        // second ask does not name. Read the other way, a reused pid would carry the stranger's start. A second ask
+        // that names a process the first did not (one started in between) asks again; one that never settles is
+        // unknown.
+        let host = mux_agent::proc::host();
+        let ask = || -> Option<Vec<u32>> {
+            let mut pids = self.socket_servers()?;
+            pids.extend(self.holders()?.iter().map(|r| r.pid));
+            pids.sort_unstable();
+            pids.dedup();
+            Some(pids)
+        };
+        let mut pids = ask()?;
+        for _ in 0..3 {
+            let opened: Vec<_> = pids.iter().filter_map(|&pid| host.open(pid)).collect();
+            let again = ask()?;
+            if again.iter().all(|p| pids.contains(p)) {
+                return Some(
+                    opened
+                        .iter()
+                        .filter(|o| again.contains(&o.pid))
+                        .filter(|o| host.open(o.pid).map(|n| n.start) == Some(o.start))
+                        .map(|o| (o.pid, Some(o.start)))
+                        .collect(),
+                );
             }
+            pids = again;
         }
-        found.sort_unstable();
-        found.dedup();
-        Some(found)
+        None
     }
 
     /// The pids serving this fixture's own socket now (on Unix, holding it open under the path as given or its real
@@ -768,11 +797,16 @@ pub fn kill_pid(pid: u32) -> bool {
 /// Ends `opened` through the identity it was opened with, never by a bare pid: through its handle where the OS gives
 /// one (Linux pidfd, Windows). macOS gives none, and its kill by `Os::kill` sends nothing; there the signal goes by pid,
 /// only while the pid still opens with the same start (`shortcut`: the window is the instant between that check and
-/// the signal). Whether it ended.
+/// the signal). On Linux or Windows an identity without a handle is not ended (false). Whether it ended.
 pub fn end(opened: mux_agent::proc::Opened) -> bool {
     let host = mux_agent::proc::host();
     if opened.handle().is_some() {
         return host.kill(opened);
+    }
+    // Only macOS lacks a handle by design; elsewhere an identity without one (a pidfd that could not be opened) is
+    // not ended by pid.
+    if !cfg!(target_os = "macos") {
+        return false;
     }
     let (pid, start) = (opened.pid, opened.start);
     drop(opened);
@@ -848,19 +882,27 @@ pub fn socket_holders(path: &Path) -> Option<Vec<u32>> {
         if inodes.is_empty() {
             return Some(Vec::new());
         }
-        fs::read_dir("/proc")
-            .ok()?
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| {
-                fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
-                    fds.flatten().any(|fd| {
+        // A process whose descriptors cannot be read may hold the socket: with an inode bound there, that is unknown,
+        // not none (a process that exits while it is read holds nothing).
+        let mut found = Vec::new();
+        for e in fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            match fs::read_dir(format!("/proc/{pid}/fd")) {
+                Ok(fds) => {
+                    if fds.flatten().any(|fd| {
                         fs::read_link(fd.path())
                             .is_ok_and(|l| inodes.iter().any(|i| l.as_os_str() == i.as_str()))
-                    })
-                })
-            })
-            .collect()
+                    }) {
+                        found.push(pid);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        found
     };
     holders.sort_unstable();
     holders.dedup();

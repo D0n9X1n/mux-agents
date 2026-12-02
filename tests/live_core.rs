@@ -667,9 +667,9 @@ esac
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-// The delayed bind, with a stop that answers it stopped nothing: the process `start` left is not shown to be this
-// fixture's (it serves nothing yet), so it is never ended here; but it still works in the fixture's folder, so the
-// fixture is not clean and keeps its folder.
+// The delayed bind, with a stop that answers it stopped nothing, from a process that left the fixture's folder: the
+// core this start made was never seen, so nothing shows it gone, and the fixture keeps its folder. The process serves
+// nothing yet, so it is not shown to be the fixture's and is never ended here.
 #[cfg(unix)]
 #[test]
 fn a_stopped_false_reply_before_a_delayed_bind_is_no_stop() {
@@ -683,7 +683,7 @@ case "$1 $2" in
 "server start")
   nohup /usr/bin/python3 -c 'import os,socket,sys,time
 open(sys.argv[2],"w").write(str(os.getpid()))
-os.chdir(os.environ["HOME"])
+os.chdir("/")
 time.sleep(30)
 s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
 time.sleep(120)' "$HC_SOCKET" "$MUX_IT_DIR/fake.pid" >/dev/null 2>&1 &
