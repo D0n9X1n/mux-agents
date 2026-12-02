@@ -3519,8 +3519,13 @@ fn no_powershell_needed() {
 /// Runs `sh scripts/release/gate.sh <args>` with a green CI push run for `sha`: (exit code, stdout).
 #[cfg(unix)]
 fn run_gate(args: &[&str]) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("mux-gate-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // A new folder of a fresh name: never one that exists, whose owner may still use it.
+    let dir = std::env::temp_dir().join(format!(
+        "mux-gate-{}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
     let runs = dir.join("runs.json");
     std::fs::write(
         &runs,

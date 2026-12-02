@@ -461,7 +461,11 @@ mod tests {
 
     #[test]
     fn quit_file_owns_exit_code() {
-        let d = std::env::temp_dir().join(format!("mux-quit-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "mux-quit-{}-{}",
+            std::process::id(),
+            mux_agent::util::hex_id().unwrap()
+        ));
         std::fs::create_dir(&d).unwrap();
         assert_eq!(super::quit_code(&d, 7, 3), 3);
         for (text, want) in [("7\n", 7), ("", 3), ("invalid", 3)] {

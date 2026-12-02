@@ -667,9 +667,9 @@ esac
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-// The delayed bind, with a stop that answers it stopped nothing: what `start` left running in the fixture's folder
-// counts, whether or not it serves the socket yet. The stop is no stop while that process runs, and the sweep ends it
-// before the folder could go.
+// The delayed bind, with a stop that answers it stopped nothing: the process `start` left is not shown to be this
+// fixture's (it serves nothing yet), so it is never ended here; but it still works in the fixture's folder, so the
+// fixture is not clean and keeps its folder.
 #[cfg(unix)]
 #[test]
 fn a_stopped_false_reply_before_a_delayed_bind_is_no_stop() {
@@ -683,6 +683,7 @@ case "$1 $2" in
 "server start")
   nohup /usr/bin/python3 -c 'import os,socket,sys,time
 open(sys.argv[2],"w").write(str(os.getpid()))
+os.chdir(os.environ["HOME"])
 time.sleep(30)
 s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
 time.sleep(120)' "$HC_SOCKET" "$MUX_IT_DIR/fake.pid" >/dev/null 2>&1 &
@@ -709,9 +710,11 @@ esac
         Some(Vec::new()),
         "nothing serves yet"
     );
-    let clean = core.finish();
-    let gone = mux_agent::proc::host().open(pid).map(|o| o.start) != start;
-    if !gone
+    // A teardown that cannot show its folder free reports it (a panic outside an unwind).
+    let clean =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.finish())).unwrap_or(false);
+    let running = mux_agent::proc::host().open(pid).map(|o| o.start) == start;
+    if running
         && let Some(opened) = mux_agent::proc::host()
             .open(pid)
             .filter(|o| Some(o.start) == start)
@@ -721,13 +724,52 @@ esac
     private_core::wait_gone(&[(pid, start)], std::time::Duration::from_secs(10));
     assert!(
         !clean,
-        "a stop that left the started process running counted"
+        "a fixture whose folder is still in use counted clean"
     );
     assert!(
         core_dir.join("core-stop-failed").exists(),
         "the folder is kept"
     );
-    assert!(gone, "the sweep left the started process running");
+    assert!(
+        running,
+        "the teardown ended a process not shown to be its own"
+    );
+    drop(core);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+// A process working in the fixture's folder that serves none of its sockets is never ended by the teardown: only
+// what serves those sockets is proven the fixture's. The folder is kept while it runs.
+#[cfg(unix)]
+#[test]
+fn a_stranger_in_the_fixture_folder_is_spared_and_keeps_it() {
+    let d = root();
+    let mut core = PrivateCore::new(
+        PrivateCore::installed(),
+        &d,
+        &std::env::var_os("PATH").unwrap(),
+    );
+    core.start();
+    let mut stranger = bounded::spawn(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(&d),
+        std::time::Duration::from_secs(120),
+    )
+    .unwrap();
+    let start = mux_agent::proc::host().open(stranger.id()).map(|o| o.start);
+    // A teardown that cannot show its folder free reports it (a panic outside an unwind).
+    let clean =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.finish())).unwrap_or(false);
+    let spared = mux_agent::proc::host().open(stranger.id()).map(|o| o.start) == start;
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(
+        spared,
+        "the teardown ended a process that serves none of its sockets"
+    );
+    assert!(!clean, "a folder still in use counted clean");
+    assert!(d.join("core-stop-failed").exists(), "the folder is kept");
     drop(core);
     std::fs::remove_dir_all(&d).unwrap();
 }

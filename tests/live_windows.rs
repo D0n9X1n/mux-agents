@@ -445,16 +445,18 @@ impl Drop for Live {
         let _ = std::fs::write(self.dir.join("quit"), "");
         std::thread::sleep(Duration::from_millis(500));
         let _ = crate::bounded::output(self.rmux().arg("kill-server"), crate::bounded::LIMIT);
-        // The server answers no call once it is gone; one that still answers has panes that could start a core
-        // after the sweep, so the folder is kept and nothing is swept as if it were done.
+        // The server is gone once a client call that ran to its end is refused (no server to connect to). One that
+        // still answers has panes that could start a core after the sweep, and a call that could not run or did not
+        // end (no rmux to start, a timeout) shows nothing: either way the folder is kept and nothing is swept as if it
+        // were done.
         let gone = (0..40).any(|_| {
-            let answers =
+            let refused =
                 crate::bounded::output(self.rmux().arg("list-sessions"), crate::bounded::LIMIT)
-                    .is_ok_and(|out| out.status.success());
-            if answers {
+                    .is_ok_and(|out| !out.status.success());
+            if !refused {
                 std::thread::sleep(Duration::from_millis(250));
             }
-            !answers
+            refused
         });
         let mut core_stopped = gone;
         for core in self.others.iter_mut().chain([&mut self.core]) {

@@ -424,8 +424,13 @@ fn hold_runs_until_its_release_file() {
         thread::sleep,
         time::{Duration, Instant},
     };
-    let dir = std::env::temp_dir().join(format!("mux-hold-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // A new folder of a fresh name: never one that exists, whose owner may still use it.
+    let dir = std::env::temp_dir().join(format!(
+        "mux-hold-{}-{}",
+        std::process::id(),
+        mux_agent::util::hex_id().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
     let release = dir.join("r.release");
     let mut child = Command::new(env!("CARGO_BIN_EXE_mux-agent"))
         .arg("hold")

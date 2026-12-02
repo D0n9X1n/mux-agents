@@ -8167,8 +8167,9 @@ mod tests {
     #[test]
     fn windows_popup_command_shows_then_deletes_the_file() {
         use crate::state::root::OsKind;
-        let dir = std::env::temp_dir().join(format!("mux peek {}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // A new folder of a fresh name, with a space: never one removed first, whose owner may still use it.
+        let dir = std::env::temp_dir().join(format!("mux peek {}", crate::util::hex_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
         let file = dir.join("peek-1.txt");
         std::fs::write(&file, "line one\n-- peek: w1 (q closes) --\n").unwrap();
         let path = file.to_str().unwrap();
@@ -11100,8 +11101,8 @@ mod tests {
     // exit evidence), each a rename into its folder.
     #[test]
     fn the_stamp_moves_with_a_generations_write() {
-        let dir = std::env::temp_dir().join(format!("ma-stamp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = crate::testing::TempDir::new();
+        let dir = temp.path().to_path_buf();
         let generation = dir.join("agents").join(ID).join("gens").join("0");
         std::fs::create_dir_all(&generation).unwrap();
         std::fs::create_dir_all(dir.join("mail")).unwrap();
@@ -11109,7 +11110,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         write(&generation.join("exit.json"), json!({"code": 0}));
         let after = stamp(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(after > before, "{before:?} {after:?}");
     }
 

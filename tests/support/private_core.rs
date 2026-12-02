@@ -17,9 +17,6 @@ pub struct PrivateCore {
     // `finish` ran (its answer in `clean`): the drop does not tear down again.
     finished: bool,
     clean: bool,
-    // What each `start` left running in this fixture's folder (`launched_by`), with its start: a stop counts only once
-    // each is gone, whether or not it ever served the socket (a core that binds late serves nothing yet).
-    launched: Vec<(u32, Option<i64>)>,
 }
 impl PrivateCore {
     pub fn installed() -> PathBuf {
@@ -121,7 +118,6 @@ impl PrivateCore {
             started: false,
             finished: false,
             clean: false,
-            launched: Vec::new(),
         }
     }
     pub fn apply(&self, c: &mut Command) {
@@ -260,9 +256,7 @@ impl PrivateCore {
 
     pub fn start(&mut self) {
         self.own();
-        let begun = std::time::SystemTime::now();
         run(self.command(&["server", "start", "--json"]), &self.dir).expect("private core start");
-        self.launched.extend(launched_by(&self.dir, begun));
     }
 
     /// The core on this fixture's socket is this fixture's to stop and sweep: a test that started it some other way
@@ -300,8 +294,7 @@ impl PrivateCore {
         }
         let running = running.map(|o| (o.pid, Some(o.start)));
         let stopped = run(self.command(&["server", "stop", "--json"]), &self.dir)
-            .and_then(|v| self.proven_stopped(running, &v))
-            .and_then(|()| self.launched_gone());
+            .and_then(|v| self.proven_stopped(running, &v));
         match stopped {
             Ok(()) => {
                 self.owned = false;
@@ -312,35 +305,6 @@ impl PrivateCore {
                 note(&format!("private core retained: {e}"));
                 false
             }
-        }
-    }
-
-    /// Whether every process a `start` left running (`launched`) is gone from a process table that could be read,
-    /// waited for up to 10 s. One still running is a core that may yet bind: its folder must stay.
-    fn launched_gone(&self) -> io::Result<()> {
-        let host = mux_agent::proc::host();
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            match host.table() {
-                Ok(table) => {
-                    let left = still_listed(&table, &self.launched);
-                    if left.is_empty() {
-                        return Ok(());
-                    }
-                    if Instant::now() >= end {
-                        return Err(io::Error::other(format!(
-                            "the stop exited 0, but what the start left running still runs: {left:?}"
-                        )));
-                    }
-                }
-                Err(e) if Instant::now() >= end => {
-                    return Err(io::Error::other(format!(
-                        "what the start left running cannot be shown gone: {e}"
-                    )));
-                }
-                Err(_) => {}
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -421,17 +385,14 @@ impl PrivateCore {
     /// one of its holder sockets open (`held_by`); on Windows this core's `hold` processes on its holder pipes. None
     /// when the table or the sockets' holders cannot be read.
     fn holders(&self) -> Option<Vec<mux_agent::proc::Row>> {
-        let table = mux_agent::proc::host().table().ok()?;
-        self.holders_in(&table)
-    }
-
-    /// `holders`, from the rows of `table`.
-    fn holders_in(&self, table: &[mux_agent::proc::Row]) -> Option<Vec<mux_agent::proc::Row>> {
+        // The sockets are asked first and the table read after: a holder found is in that table unless it exited
+        // since, so none that starts between the two reads is missed.
         #[cfg(unix)]
         let holds = {
             let pids = held_by(&self.dir, &self.holder_marks())?;
             move |r: &mux_agent::proc::Row| pids.contains(&r.pid)
         };
+        let table = mux_agent::proc::host().table().ok()?;
         // Windows lists no pipe's holders. A holder there is this core's own binary whose first argument is `hold`
         // and whose `--socket` operand is one of this fixture's holder pipes (whose names carry its unique session),
         // as the core starts it: `herdr-core hold --socket <pipe>`. A process that only names the pipe elsewhere in its
@@ -449,20 +410,20 @@ impl PrivateCore {
                     && marks.iter().any(|m| argv[3].starts_with(m.as_str()))
             }
         };
-        Some(table.iter().filter(|r| holds(r)).cloned().collect())
+        Some(table.into_iter().filter(|r| holds(r)).collect())
     }
 
     /// The processes that serve this fixture's socket or hold one of its holder sockets now, each with the start read
     /// from the same process table as the holders (so a pid reused after this read is never taken for one of them):
     /// none once its core and every holder are gone. None when that cannot be read.
     fn serving(&self) -> Option<Vec<(u32, Option<i64>)>> {
-        let table = mux_agent::proc::host().table().ok()?;
+        // The socket is asked before the table is read (as `holders` does): a server found is in that table unless it
+        // exited since. Read the other way, a core started between the reads would be missed here and found serving
+        // by the next check.
         let servers = self.socket_servers()?;
-        let mut found: Vec<(u32, Option<i64>)> = self
-            .holders_in(&table)?
-            .iter()
-            .map(|r| (r.pid, r.start))
-            .collect();
+        let mut found: Vec<(u32, Option<i64>)> =
+            self.holders()?.iter().map(|r| (r.pid, r.start)).collect();
+        let table = mux_agent::proc::host().table().ok()?;
         for pid in servers {
             // A server the table no longer lists has exited since; one listed under a start is that process.
             if let Some(r) = table.iter().find(|r| r.pid == pid) {
@@ -500,33 +461,37 @@ impl PrivateCore {
     /// reporting) starts a new core on this socket. Each round stops such a core again, then ends every process serving
     /// this fixture's socket or holder sockets (`serving`, read from the OS: never by an hc call, which could start a
     /// core) and each of its descendants, through the identity it was opened with (`end`), and waits for them to leave
-    /// the table. A process found in an earlier round is kept until it is gone, so a descendant whose parent exited in
-    /// between is not forgotten. What still runs after the rounds is returned, so a failed kill is reported rather
-    /// than leaked; an inventory that cannot be read, or something still serving the sockets, fails the sweep
-    /// (`Err`): nothing then shows the folder is free.
+    /// the table. Nothing else is ever ended: a process is this fixture's only by the sockets it serves. The sweep is
+    /// done only once nothing serves the sockets in two reads 500 ms apart, so a core an hc call started again in
+    /// between is swept too. What still runs after the rounds is returned, so a failed kill is reported rather than
+    /// leaked; an inventory that cannot be read, or something still serving the sockets, fails the sweep (`Err`):
+    /// nothing then shows the folder is free.
     fn sweep(&mut self) -> Result<Vec<(u32, Option<i64>)>, String> {
         let host = mux_agent::proc::host();
-        let mut left = Vec::new();
-        for _ in 0..3 {
+        let mut left: Vec<(u32, Option<i64>)> = Vec::new();
+        for _ in 0..5 {
             if self.started {
                 let _ = run(self.command(&["server", "stop", "--json"]), &self.dir);
             }
             let serving = self
                 .serving()
                 .ok_or("who serves this fixture's sockets cannot be read")?;
+            if serving.is_empty() && left.is_empty() {
+                std::thread::sleep(Duration::from_millis(500));
+                let again = self
+                    .serving()
+                    .ok_or("who serves this fixture's sockets cannot be read")?;
+                if again.is_empty() {
+                    return Ok(left);
+                }
+                continue;
+            }
             let table = host.table().map_err(|e| format!("process table: {e}"))?;
-            // By identity: a row of a serving pid under another start is another process that took the pid. What a
-            // `start` left running is this fixture's whether or not it serves anything yet.
-            let ours = |r: &mux_agent::proc::Row| {
-                serving.contains(&(r.pid, r.start)) || self.launched.contains(&(r.pid, r.start))
-            };
-            for p in leftovers(&table, ours) {
+            // By identity: a row of a serving pid under another start is another process that took the pid.
+            for p in leftovers(&table, |r| serving.contains(&(r.pid, r.start))) {
                 if !left.contains(&p) {
                     left.push(p);
                 }
-            }
-            if left.is_empty() {
-                break;
             }
             for &(pid, start) in &left {
                 if let Some(opened) = start.and(host.open(pid)).filter(|o| Some(o.start) == start) {
@@ -538,15 +503,46 @@ impl PrivateCore {
                 &left,
                 Duration::from_secs(10),
             );
-        }
-        if !left.is_empty() {
-            return Ok(left);
+            if !left.is_empty() {
+                return Ok(left);
+            }
         }
         match self.serving() {
             Some(serving) if serving.is_empty() => Ok(left),
             Some(serving) => Err(format!("{serving:?} still serve this fixture's sockets")),
             None => Err("who serves this fixture's sockets cannot be read".into()),
         }
+    }
+
+    /// The processes, other than this one, whose working folder is this fixture's folder or inside it (as given or
+    /// its real path), read from the OS: what may still use the folder, a core not yet serving its socket among them.
+    /// None when the table cannot be read. Windows does not read another process's folder here: none there, where a
+    /// core that has not created its pipe yet is not seen.
+    fn occupants(&self) -> Option<Vec<(u32, Option<i64>)>> {
+        #[cfg(unix)]
+        {
+            let host = mux_agent::proc::host();
+            let table = host.table().ok()?;
+            let mut roots = vec![self.dir.clone()];
+            if let Ok(real) = fs::canonicalize(&self.dir)
+                && real != self.dir
+            {
+                roots.push(real);
+            }
+            Some(
+                table
+                    .iter()
+                    .filter(|r| r.pid != std::process::id())
+                    .filter(|r| {
+                        host.cwd(r.pid)
+                            .is_some_and(|c| roots.iter().any(|d| Path::new(&c).starts_with(d)))
+                    })
+                    .map(|r| (r.pid, r.start))
+                    .collect(),
+            )
+        }
+        #[cfg(windows)]
+        Some(Vec::new())
     }
 }
 impl PrivateCore {
@@ -560,9 +556,31 @@ impl PrivateCore {
         self.finished = true;
         let stopped = self.stop();
         let swept = self.sweep();
-        self.clean = stopped && swept.as_ref().is_ok_and(Vec::is_empty);
+        // A process still working in the folder may be a core that serves nothing yet: it is never ended here (it is
+        // not proven this fixture's), but the folder is kept while it runs. One that ends within the wait (a pane's
+        // call outliving its multiplexer) frees it.
+        let occupied = match swept {
+            Ok(ref left) if left.is_empty() => {
+                let end = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match self.occupants() {
+                        Some(o) if o.is_empty() => break None,
+                        o if Instant::now() >= end => {
+                            break Some(
+                                o.map_or("who uses the folder cannot be read".into(), |o| {
+                                    format!("processes still work in the fixture folder: {o:?}")
+                                }),
+                            );
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(100)),
+                    }
+                }
+            }
+            _ => None,
+        };
+        self.clean = stopped && swept.as_ref().is_ok_and(Vec::is_empty) && occupied.is_none();
         let failure = match swept {
-            Ok(left) if left.is_empty() => None,
+            Ok(left) if left.is_empty() => occupied,
             Ok(left) => Some(format!("private core processes still running: {left:?}")),
             Err(e) => Some(format!("private core sweep failed: {e}")),
         };
@@ -582,56 +600,6 @@ impl Drop for PrivateCore {
         self.finish();
     }
 }
-/// The processes running now that started at or after `begun` with `dir` (or its real path) as their working folder:
-/// what an hc call run in `dir` (`command`) left running, a detached core among them, whether or not it serves a socket
-/// yet. Each with its start; a row without a start, or whose folder cannot be read, is not chosen. On Windows, where
-/// another process's folder is not read here, none.
-fn launched_by(dir: &Path, begun: std::time::SystemTime) -> Vec<(u32, Option<i64>)> {
-    #[cfg(unix)]
-    {
-        let host = mux_agent::proc::host();
-        let Ok(table) = host.table() else {
-            return Vec::new();
-        };
-        let mut dirs = vec![dir.to_string_lossy().into_owned()];
-        if let Ok(real) = fs::canonicalize(dir) {
-            dirs.push(real.to_string_lossy().into_owned());
-        }
-        let since = begun
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_micros() as i64);
-        table
-            .iter()
-            .filter(|r| r.pid != std::process::id())
-            .filter(|r| started_since(r.start, since))
-            .filter(|r| host.cwd(r.pid).is_some_and(|c| dirs.contains(&c)))
-            .map(|r| (r.pid, r.start))
-            .collect()
-    }
-    #[cfg(windows)]
-    {
-        let _ = (dir, begun);
-        Vec::new()
-    }
-}
-
-/// Whether a process start (`Row::start`) is at or after `since` µs past the epoch. macOS starts are µs since the
-/// epoch; Linux starts are clock ticks since boot, compared through the boot time.
-#[cfg(unix)]
-fn started_since(start: Option<i64>, since: i64) -> bool {
-    let Some(start) = start else { return false };
-    if cfg!(target_os = "macos") {
-        return start >= since;
-    }
-    // Linux: ticks since boot (USER_HZ 100); the boot time from /proc/stat's `btime`.
-    let btime = fs::read_to_string("/proc/stat").ok().and_then(|t| {
-        t.lines()
-            .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<i64>().ok())
-    });
-    // A second of slack for the tick rounding: a process of the same second still counts.
-    btime.is_some_and(|b| (b + start / 100 + 1) * 1_000_000 >= since)
-}
-
 /// The file name `r` runs, lower case: its path, else its first argument.
 fn row_name(r: &mux_agent::proc::Row) -> Option<String> {
     let p = r
