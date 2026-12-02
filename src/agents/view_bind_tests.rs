@@ -281,6 +281,55 @@ fn focus_opens_a_new_view_for_the_next_generation_and_leaves_the_old_pane() {
     w.fakes.hc_done().unwrap();
 }
 
+// An earlier generation's view given another core (an explicit socket) at the same address as the next generation's
+// terminal on the default core: its descriptor is not the view, and its pane, tagged as this member's, is never
+// adopted by command either. Focus opens a new view and counts the old pane as a duplicate.
+#[test]
+fn an_earlier_generations_view_on_another_core_is_never_adopted() {
+    let w = World::human("");
+    let f = promoted(&w);
+    view_file(&w, &f, 0, "%8", "t1", &lf::hc_name(0));
+    let mut v = read(&f.join("view.json"));
+    v["hcCore"] = json!({"session": null, "socket": crate::hc_core::tests::ABSOLUTE});
+    write(&f.join("view.json"), v);
+    let rows = vec![super::fixture::Listed {
+        pane: "%8".into(),
+        window: "@5".into(),
+        pid: "300".into(),
+        dead: false,
+        command: hc_attach(&w, "t1"),
+        tag: ID.into(),
+        name: "worker".into(),
+    }];
+    w.fakes.mux_script("list-panes", move |argv| {
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: super::fixture::listed_rows(argv, &rows, "\n"),
+            stderr: String::new(),
+        })
+    });
+    w.launches_hold();
+    w.fakes.mux_rule(
+        "new-window",
+        0,
+        &format!("%19|@8|{}\n", hc_attach(&w, "t1")),
+        "",
+    );
+    w.fakes.mux_rule("#{window_active}", 0, "%19|1|1|1\n", "");
+    super::core_fixture::online(&w);
+    let core = crate::hc::connect(&w.ctx).unwrap();
+    let got = super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap();
+    let Member::Focused(new) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(
+        (new.pane.as_str(), new.duplicates),
+        ("%19", 1),
+        "a new view; the earlier generation's pane is counted, never adopted"
+    );
+    assert_eq!(read(&f.join("view.json"))["pane"], "%19");
+}
+
 // Spec: capture refuses n's descriptor for n+1. Only `gen` differs (audit 1-5 F10): pane, address, hc name and key
 // are generation 1's, so only generation ownership refuses it.
 #[test]

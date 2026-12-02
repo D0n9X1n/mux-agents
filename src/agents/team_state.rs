@@ -351,6 +351,9 @@ pub const VIEW_FIELDS: [&str; 3] = ["pane", "window", "startCommand"];
 /// presented record under names record.json never uses (record.json's own `session` is the team's).
 /// The presented record's subject generation's hc core (`presented`), under a name record.json never uses.
 pub const SUBJECT_CORE: &str = "subjectHcCore";
+/// The pane a member's view.json names when that descriptor is not presented (an earlier generation's view, or one
+/// given another core): never this generation's view, so never adopted by its command alone (`view::view_locked`).
+pub const STALE_VIEW: &str = "staleViewPane";
 
 pub const VIEW_KEY: [(&str, &str); 4] = [
     ("serverKey", "viewServerKey"),
@@ -443,6 +446,7 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
             r.remove(k);
         }
         r.remove(SUBJECT_CORE);
+        r.remove(STALE_VIEW);
     }
     if s.subject.is_none() {
         return Ok(record);
@@ -476,6 +480,13 @@ pub fn presented(g: &super::gens::Gen, s: &super::gens::Status) -> Res<Value> {
                 record[to] = x.clone();
             }
         }
+    } else if let Some(pane) = v.get("pane").and_then(Value::as_str)
+        && (v.get("gen").and_then(Value::as_u64).is_some() || v.get("hcCore").is_some())
+    {
+        // A whole descriptor of an earlier generation, or one given another core: its pane may still attach that
+        // generation's or that core's terminal at the same address, so it is never adopted by command for this one. A
+        // descriptor that is not whole (no generation) names no view at all and claims nothing.
+        record[STALE_VIEW] = Value::String(pane.to_string());
     }
     Ok(record)
 }

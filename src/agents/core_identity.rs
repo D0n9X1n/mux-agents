@@ -49,6 +49,45 @@ fn other_core(r: &Value) -> bool {
 /// `[A-Za-z0-9_.:-]`, then the end. The program's file name is an hc install name (`hc::INSTALL_NAMES`), at any path
 /// (case-insensitive and without `.exe` on Windows). Everything else is "not an attach".
 pub fn attach_program(command: &str, address: &str, os: OsKind) -> Option<String> {
+    attach_of(command, address, os).map(|(program, _)| program)
+}
+
+/// `attach_program`, with the core the command gives its `hc attach` (`hc_core::CoreKey::in_command`): a Unix start
+/// command may begin `/usr/bin/env [HC_SESSION=<v>] HC_SOCKET=<path> ` before the program, each value unquoted. None
+/// for the core when it begins otherwise.
+pub fn attach_of(
+    command: &str,
+    address: &str,
+    os: OsKind,
+) -> Option<(String, Option<crate::hc_core::CoreKey>)> {
+    if os == OsKind::Unix {
+        // rmux renders the whole command in one pair of double quotes; its inside is the bare form.
+        let bare = command
+            .strip_prefix('"')
+            .and_then(|c| c.strip_suffix('"'))
+            .and_then(rmux_unquoted)
+            .unwrap_or_else(|| command.to_string());
+        if bare.starts_with(&format!("{} ", crate::hc_core::CoreKey::ENV)) {
+            // `/usr/bin/env [HC_SESSION=..] HC_SOCKET=.. <program> attach <address>`: two or three plain words, then
+            // the attach in either form the multiplexers render a program in (rmux quotes a spaced one in `'`).
+            for n in [3, 2] {
+                let words: Vec<String> = bare.splitn(n + 1, ' ').map(str::to_string).collect();
+                if words.len() != n + 1 {
+                    continue;
+                }
+                if let Some((core, _)) = crate::hc_core::CoreKey::from_command(&words[..n])
+                    && core.in_command().as_deref() == Some(&words[..n])
+                {
+                    return plain_attach(&words[n], address, os).map(|p| (p, Some(core)));
+                }
+            }
+            return None;
+        }
+    }
+    plain_attach(command, address, os).map(|p| (p, None))
+}
+
+fn plain_attach(command: &str, address: &str, os: OsKind) -> Option<String> {
     let unix = os == OsKind::Unix;
     let path = |c: char| c.is_ascii_alphanumeric() || "_./:+-".contains(c) || (!unix && c == '\\');
     let token = |c: char| c.is_ascii_alphanumeric() || "_.:-".contains(c);
@@ -64,7 +103,7 @@ pub fn attach_program(command: &str, address: &str, os: OsKind) -> Option<String
             [program, verb, addr]
                 if verb == "attach" && addr == address && !program.contains(quotes) =>
             {
-                attach_program(&format!("\"{program}\" attach {address}"), address, os)
+                plain_attach(&format!("\"{program}\" attach {address}"), address, os)
             }
             _ => None,
         };
@@ -78,7 +117,7 @@ pub fn attach_program(command: &str, address: &str, os: OsKind) -> Option<String
         .and_then(rmux_unquoted)
         .filter(|i| !i.is_empty() && !i.contains(quotes))
     {
-        return attach_program(&inner, address, os);
+        return plain_attach(&inner, address, os);
     }
     let first = command.chars().next()?;
     let (program, tail) = if quotes.contains(&first) {
@@ -403,9 +442,13 @@ impl Identity {
         if !crate::hc_core::adoptable_by_command(r) {
             return None;
         }
-        let first = candidates
-            .iter()
-            .find(|row| row.tag.is_empty() || row.tag == self.id)?;
+        // A pane whose own command gives it a core (`attach_of`) attaches that core, not the session's: never this
+        // member's view, which is given none.
+        let first = candidates.iter().find(|row| {
+            (row.tag.is_empty() || row.tag == self.id)
+                && attach_of(&row.command, &self.address, HOST)
+                    .is_some_and(|(_, core)| core.is_none())
+        })?;
         Some(Located {
             pane: self.pane_of(first, r),
             adopted: true,
@@ -646,6 +689,61 @@ pub(crate) mod tests {
                 want,
                 "{os:?} {command:?}"
             );
+        }
+    }
+
+    // A Unix view given a core runs `/usr/bin/env [HC_SESSION=<v>] HC_SOCKET=<path> <hc> attach <address>`: read in
+    // tmux's form and rmux's quoted form, with the core it gives; a prefix that is not exactly that form is no attach.
+    #[test]
+    fn attach_of_reads_a_core_given_in_the_command() {
+        use crate::state::root::OsKind::Unix;
+        let socket = "/tmp/mxit-1/h.sock";
+        let core = |session: Option<&str>| crate::hc_core::CoreKey {
+            session: session.map(str::to_string),
+            socket: Some(socket.into()),
+        };
+        for (command, session) in [
+            (
+                format!("/usr/bin/env HC_SOCKET={socket} /bin/hc attach t1"),
+                None,
+            ),
+            (
+                format!("\"/usr/bin/env HC_SOCKET={socket} /bin/hc attach t1\""),
+                None,
+            ),
+            (
+                format!("/usr/bin/env HC_SESSION=t-1 HC_SOCKET={socket} /bin/hc attach t1"),
+                Some("t-1"),
+            ),
+            (
+                format!("/usr/bin/env HC_SOCKET={socket} \"/opt/my hc/hc\" attach t1"),
+                None,
+            ),
+            (
+                format!("\"/usr/bin/env HC_SOCKET={socket} '/opt/my hc/hc' attach t1\""),
+                None,
+            ),
+        ] {
+            let got = attach_of(&command, "t1", Unix);
+            assert_eq!(
+                got.as_ref().map(|(_, c)| c.clone()),
+                Some(Some(core(session))),
+                "{command}"
+            );
+            assert!(attach_program(&command, "t1", Unix).is_some(), "{command}");
+        }
+        assert_eq!(
+            attach_of("/bin/hc attach t1", "t1", Unix),
+            Some(("/bin/hc".into(), None))
+        );
+        for not in [
+            format!("/usr/bin/env HC_SOCKET={socket} /bin/sh -c x"),
+            format!("/usr/bin/env FOO=1 HC_SOCKET={socket} /bin/hc attach t1"),
+            "/usr/bin/env HC_SESSION=a /bin/hc attach t1".to_string(),
+            format!("env HC_SOCKET={socket} /bin/hc attach t1"),
+            format!("/usr/bin/env HC_SOCKET={socket} /bin/hc attach t2"),
+        ] {
+            assert_eq!(attach_of(&not, "t1", Unix), None, "{not}");
         }
     }
 
@@ -906,6 +1004,23 @@ pub(crate) mod tests {
     // rmux moves `@agent-id` tags off panes on `rotate-window`, so an untagged pane may be another member's view. A
     // pane another member's descriptor proves (`claimed`) is never adopted by command; the next untagged candidate is,
     // and the claimed one counts as a duplicate. With nothing else, nothing is adopted.
+    // A pane whose command gives it a core attaches that core's terminal: a member whose view is given none never adopts
+    // it by command.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_given_a_core_in_its_command_is_never_adopted_by_command() {
+        let id = identity();
+        let mut bare = life_record();
+        bare["viewServerKey"] = json!("gone");
+        bare.as_object_mut().unwrap().remove("subjectHcCore");
+        let mut cored = row9();
+        cored.command = format!(
+            "/usr/bin/env HC_SOCKET={} hc attach t1",
+            crate::hc_core::tests::ABSOLUTE
+        );
+        assert!(id.search(&bare, &[cored], &key()).is_none());
+    }
+
     #[test]
     fn a_pane_another_members_view_claims_is_never_adopted_by_command() {
         let id = identity();

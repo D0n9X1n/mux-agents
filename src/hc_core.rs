@@ -57,6 +57,9 @@ impl CoreKey {
         })
     }
 
+    /// The program a Unix view's start command begins with when it is given a core (`in_command`).
+    pub const ENV: &str = "/usr/bin/env";
+
     /// `NAME=value` for a multiplexer's `-e`: the socket, which wins over whatever the pane inherits, and the session
     /// when one is named. Never an empty value (whether rmux 0.10 on Windows passes one is not known).
     pub fn pane_vars(&self) -> Vec<String> {
@@ -64,6 +67,57 @@ impl CoreKey {
             .into_iter()
             .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
             .collect()
+    }
+}
+
+/// Whether `value` renders unquoted in every multiplexer's start command (`[A-Za-z0-9_./:+-]`, not empty): only such a
+/// core is given in a view's command (`CoreKey::in_command`); any other goes in the pane environment.
+fn plain(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:+-".contains(c))
+}
+
+impl CoreKey {
+    /// The words a Unix view's start command begins with to give it this core (`/usr/bin/env [HC_SESSION=<v>]
+    /// HC_SOCKET=<path>`), when every value renders unquoted; None otherwise (the core then goes in the pane
+    /// environment). In the command, the core reaches that one `hc attach` alone: rmux 0.10 gives a split the
+    /// environment of the pane it splits, so a core in a view's pane environment would reach every pane split from it.
+    pub fn in_command(&self) -> Option<Vec<String>> {
+        let socket = self.socket.as_deref().filter(|s| plain(s))?;
+        if self.session.as_deref().is_some_and(|s| !plain(s)) {
+            return None;
+        }
+        let mut words = vec![Self::ENV.to_string()];
+        words.extend(self.session.as_ref().map(|s| format!("HC_SESSION={s}")));
+        words.push(format!("HC_SOCKET={socket}"));
+        Some(words)
+    }
+
+    /// The core a start command's leading words give (`in_command`'s form), and the words after them; None when the
+    /// words do not begin that way.
+    pub fn from_command(words: &[String]) -> Option<(CoreKey, &[String])> {
+        let (first, mut rest) = words.split_first()?;
+        if first != Self::ENV {
+            return None;
+        }
+        let mut take = |name: &str| -> Option<String> {
+            let v = rest.first()?.strip_prefix(&format!("{name}="))?;
+            plain(v).then(|| {
+                rest = &rest[1..];
+                v.to_string()
+            })
+        };
+        let session = take("HC_SESSION");
+        let socket = take("HC_SOCKET")?;
+        Some((
+            CoreKey {
+                session,
+                socket: Some(socket),
+            },
+            rest,
+        ))
     }
 }
 
@@ -266,6 +320,42 @@ pub(crate) mod tests {
             None,
             "the legacy active generation"
         );
+    }
+
+    #[test]
+    fn a_core_in_a_command_round_trips_and_only_plain_values_go_there() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let k = key(Some("team-1"), Some("/tmp/mxit-1/h.sock"));
+        let w = k.in_command().unwrap();
+        assert_eq!(
+            w,
+            words(&[
+                "/usr/bin/env",
+                "HC_SESSION=team-1",
+                "HC_SOCKET=/tmp/mxit-1/h.sock"
+            ])
+        );
+        let mut full = w.clone();
+        full.extend(words(&["/bin/hc", "attach", "t1"]));
+        let (got, rest) = CoreKey::from_command(&full).unwrap();
+        assert_eq!((got, rest), (k, &words(&["/bin/hc", "attach", "t1"])[..]));
+        let socket_only = key(None, Some("/s.sock")).in_command().unwrap();
+        assert_eq!(socket_only, words(&["/usr/bin/env", "HC_SOCKET=/s.sock"]));
+        for bad in [
+            key(None, Some("/Application Support/h.sock")),
+            key(Some("a b"), Some("/s")),
+            key(Some("a"), None),
+        ] {
+            assert_eq!(bad.in_command(), None, "{bad:?}");
+        }
+        for not in [
+            words(&["/bin/hc", "attach", "t1"]),
+            words(&["/usr/bin/env", "HC_SESSION=a", "/bin/hc"]),
+            words(&["/usr/bin/env", "HC_SOCKET=", "/bin/hc"]),
+            words(&["env", "HC_SOCKET=/s", "/bin/hc"]),
+        ] {
+            assert!(CoreKey::from_command(&not).is_none(), "{not:?}");
+        }
     }
 
     #[test]

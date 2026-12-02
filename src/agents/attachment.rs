@@ -55,13 +55,21 @@ pub fn attach(
     });
     // A pane gets the server's environment, not the caller's: the state root and the member's hc core reach the view
     // (`spawn::pane_env`).
-    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, on, crate::state::root::HOST);
-    // rmux 0.10 gives a split the environment of the pane it splits, and so does any pane split from it: once a view in
-    // this session is given a core, or the caller itself names a socket, a pane here may carry another core than the
-    // session's. A view given no core then opens as a tab, which gets the session's environment.
+    // On Unix a core whose values render unquoted is given in the view's own start command (`env HC_SOCKET=..
+    // hc attach ..`), so it reaches that `hc attach` alone: rmux 0.10 gives a split the environment of the pane it
+    // splits, so a core in the pane environment would reach every pane split from the view, and the side bar. Any
+    // other core (Windows, or a value that needs quoting) goes in the pane environment.
+    let in_command = on
+        .filter(|_| crate::state::root::HOST == crate::state::root::OsKind::Unix)
+        .and_then(crate::hc_core::CoreKey::in_command);
+    let pane_core = if in_command.is_some() { None } else { on };
+    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, pane_core, crate::state::root::HOST);
+    // A core in the pane environment spreads on rmux to what is split from the view: a view given no core then opens
+    // as a tab, once any view of the session may carry one (or the caller names a socket).
     if on.is_none()
         && plan.is_some()
         && ctx.mux.borrow().as_ref().map(|m| m.kind()) == Some(crate::mux::Kind::Rmux)
+        && crate::state::root::HOST == crate::state::root::OsKind::Windows
         && (crate::hc_core::caller(ctx).socket.is_some()
             || views.as_ref().is_none_or(|views| {
                 views
@@ -90,7 +98,9 @@ pub fn attach(
             args.extend(["-n", name]);
         }
         let tail: Vec<&str> = (env.iter().map(String::as_str))
-            .chain(["-c", directory, program, "attach", address])
+            .chain(["-c", directory])
+            .chain(in_command.iter().flatten().map(String::as_str))
+            .chain([program, "attach", address])
             .collect();
         let sized: Vec<&str> = (args.iter().copied())
             .chain(plan.map(|_| ["-l", "50%"]).into_iter().flatten())
@@ -482,63 +492,32 @@ mod tests {
             .find(|c| c[1] == "split-window")
             .expect("a split");
         let at = split.iter().position(|t| t == "-c").unwrap();
-        assert_eq!(
-            &split[at - 4..at],
-            [
-                "-e".to_string(),
-                "HC_SESSION=b".into(),
-                "-e".into(),
-                format!("HC_SOCKET={}", crate::hc_core::tests::ABSOLUTE)
-            ],
-            "{split:?}"
-        );
+        let socket = format!("HC_SOCKET={}", crate::hc_core::tests::ABSOLUTE);
+        if crate::state::root::HOST == crate::state::root::OsKind::Unix {
+            // In the view's own command: no pane split from the view, nor the side bar, gets it.
+            assert_eq!(
+                &split[at + 2..at + 5],
+                ["/usr/bin/env".to_string(), "HC_SESSION=b".into(), socket],
+                "{split:?}"
+            );
+            assert!(
+                !split[..at].iter().any(|a| a.starts_with("HC_")),
+                "{split:?}"
+            );
+        } else {
+            assert_eq!(
+                &split[at - 4..at],
+                ["-e".to_string(), "HC_SESSION=b".into(), "-e".into(), socket],
+                "{split:?}"
+            );
+        }
     }
 
-    /// rmux 0.10 gives a split the environment of the pane it splits, and so does any pane split from it: on rmux a view
-    /// given no core opens as a tab (the session's environment) once any view in the session is given a core, even when
-    /// the split would not go beside that view; tmux splits as before.
+    /// On Unix a view's core goes in its own command, so nothing split from it carries the core and a view given no
+    /// core splits as before, on rmux too.
+    #[cfg(unix)]
     #[test]
-    fn an_rmux_view_given_no_core_never_splits_beside_a_cored_session() {
-        for (kind, splits) in [
-            (crate::mux::Kind::Rmux, false),
-            (crate::mux::Kind::Tmux, true),
-        ] {
-            let w = World::human("");
-            w.fakes.mux_kind(kind);
-            let caller = w.caller();
-            core_fixture::online(&w);
-            let first = core_fixture::member(
-                &w,
-                "bbbbbbbbbbbb",
-                serde_json::json!({"pane":"%9", "subjectHcCore": {"session": null, "socket": crate::hc_core::tests::ABSOLUTE}}),
-            );
-            let mut row = crate::agents::fixture::row_of("%9|@1|300||", &[]);
-            row.command = first["startCommand"].as_str().unwrap().into();
-            w.pane_rows(&[row]);
-            let core = hc::connect(&w.ctx).unwrap();
-            w.fakes.mux_first(
-                crate::agents::split::GEOMETRY,
-                0,
-                "%1|119|60|240|||\n%9|120|60|240|||\n",
-                "",
-            );
-            let probe = "#{pane_id}|#{&&:#{==:#{pane_dead},0},#{==:#{pane_start_command},hc attach tbbbbbbbbbbbb}}";
-            w.fakes.mux_rule(probe, 0, "%9|1\n", "");
-            w.fakes
-                .mux_rule("split-window", 0, "%12|@1|hc attach t1\n", "");
-            w.fakes
-                .mux_rule("new-window", 0, "%12|@2|hc attach t1\n", "");
-            w.launches_hold();
-            w.fakes.mux_rule("#{pane_id}|#{@agent-id}", 0, "|\n", "");
-            let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
-            attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut None).unwrap();
-            let calls = w.fakes.mux_calls();
-            let split = calls.iter().any(|c| c[1] == "split-window");
-            let tab = calls.iter().any(|c| c[1] == "new-window");
-            assert_eq!((split, tab), (splits, !splits), "{kind:?} {calls:?}");
-        }
-        // The split would go beside the caller's own pane, not the cored view: on rmux any pane may have been split from
-        // a cored view and carry its core, so the view still opens as a tab.
+    fn a_view_given_no_core_splits_on_rmux_beside_a_cored_view() {
         let w = World::human("");
         w.fakes.mux_kind(crate::mux::Kind::Rmux);
         let caller = w.caller();
@@ -548,25 +527,34 @@ mod tests {
             "bbbbbbbbbbbb",
             serde_json::json!({"pane":"%9", "subjectHcCore": {"session": null, "socket": crate::hc_core::tests::ABSOLUTE}}),
         );
-        let mut row = crate::agents::fixture::row_of("%9|@2|300||", &[]);
+        let mut row = crate::agents::fixture::row_of("%9|@1|300||", &[]);
         row.command = first["startCommand"].as_str().unwrap().into();
         w.pane_rows(&[row]);
         let core = hc::connect(&w.ctx).unwrap();
-        w.fakes
-            .mux_first(crate::agents::split::GEOMETRY, 0, "%1|240|60|240|||\n", "");
+        w.fakes.mux_first(
+            crate::agents::split::GEOMETRY,
+            0,
+            "%1|119|60|240|||\n%9|120|60|240|||\n",
+            "",
+        );
+        let probe = "#{pane_id}|#{&&:#{==:#{pane_dead},0},#{==:#{pane_start_command},hc attach tbbbbbbbbbbbb}}";
+        w.fakes.mux_rule(probe, 0, "%9|1\n", "");
         w.fakes
             .mux_rule("split-window", 0, "%12|@1|hc attach t1\n", "");
-        w.fakes
-            .mux_rule("new-window", 0, "%12|@3|hc attach t1\n", "");
         w.launches_hold();
         w.fakes.mux_rule("#{pane_id}|#{@agent-id}", 0, "|\n", "");
         let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
         attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut None).unwrap();
         let calls = w.fakes.mux_calls();
+        let split = calls
+            .iter()
+            .find(|c| c[1] == "split-window")
+            .expect("a split");
         assert!(
-            !calls.iter().any(|c| c[1] == "split-window")
-                && calls.iter().any(|c| c[1] == "new-window"),
-            "{calls:?}"
+            !split
+                .iter()
+                .any(|a| a.starts_with("HC_") || a == "/usr/bin/env"),
+            "{split:?}"
         );
     }
 
