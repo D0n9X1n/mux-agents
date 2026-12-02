@@ -377,6 +377,10 @@ pub(crate) fn view_locked(
     split: impl FnOnce() -> Option<String>,
 ) -> Res<Option<super::core_identity::Located>> {
     let record = super::member_target::current(ctx, caller, id)?;
+    // A damaged subject core says nothing of which core the member runs on: no view is found or made by a guess.
+    if crate::hc_core::damaged(&record) {
+        return Err(crate::state::evidence::unreadable());
+    }
     let rows = registry::rows(ctx, caller)?;
     let key = super::core_identity::Key::of(caller);
     // Pre-lifecycle keeps main's rule: its descriptor or nothing.

@@ -105,6 +105,15 @@ pub fn for_view(record: &Value) -> Option<CoreKey> {
         .filter(|c| c.socket.as_deref().is_some_and(absolute))
 }
 
+/// Whether a presented record names a subject core that is present but not a core (a damaged `subjectHcCore`). Such a
+/// record is no legacy record: its view must never be made or found as if it named none (`view::view_locked` refuses
+/// it), since that view would attach whatever core the session's environment names.
+pub fn damaged(record: &Value) -> bool {
+    record
+        .get(crate::agents::team_state::SUBJECT_CORE)
+        .is_some_and(|v| CoreKey::from_json(v).is_none())
+}
+
 /// Whether a pane of a presented record may be adopted by its `hc attach <address>` command alone: only when its
 /// subject's view is given no core because the subject names none, by session alone, or the default core. A view that is
 /// given a core, and a subject core that is present but damaged, never are: a pane attaching another core's terminal at
@@ -222,6 +231,21 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(for_view(&json!({})), None, "an earlier build's generation");
+    }
+
+    #[test]
+    fn a_present_subject_core_that_is_not_a_core_is_damaged() {
+        assert!(!damaged(&json!({})), "an earlier build's generation");
+        assert!(!damaged(
+            &json!({"subjectHcCore": {"session": "b", "socket": null}})
+        ));
+        for bad in [
+            json!({"session": null, "socket": 42}),
+            json!("b"),
+            json!(null),
+        ] {
+            assert!(damaged(&json!({"subjectHcCore": bad})), "{bad}");
+        }
     }
 
     #[test]

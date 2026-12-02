@@ -367,11 +367,15 @@ impl Identity {
             });
         }
         // A pane is adopted by its command alone only for a record that names no core: with a core, another core's
-        // terminal at the same address runs the same command, so only a valid descriptor's pane is the view.
+        // terminal at the same address runs the same command, so only a valid descriptor's pane is the view. Nor is a
+        // pane another member's view claims (its `@agent-id` tag names that member): on another core the same address
+        // names that member's terminal, so taking it would give two members one pane.
         if !crate::hc_core::adoptable_by_command(r) {
             return None;
         }
-        let first = candidates.first()?;
+        let first = candidates
+            .iter()
+            .find(|row| row.tag.is_empty() || row.tag == self.id)?;
         Some(Located {
             pane: self.pane_of(first, r),
             adopted: true,
@@ -852,6 +856,20 @@ pub(crate) mod tests {
             id.search(&bare, &[row9()], &key())
                 .is_some_and(|l| l.adopted),
             "an earlier build's generation adopts as before"
+        );
+        // A pane another member's view claims (tagged with that member's id) is never adopted by command: on another
+        // core the same address is that member's terminal. One tagged with this member's id, or untagged, still is.
+        let mut claimed = row9();
+        claimed.tag = "bbbbbbbbbbbb".into();
+        assert!(
+            id.search(&bare, std::slice::from_ref(&claimed), &key())
+                .is_none(),
+            "another member's view adopted by command"
+        );
+        claimed.tag = id.id.clone();
+        assert!(
+            id.search(&bare, &[claimed], &key())
+                .is_some_and(|l| l.adopted)
         );
         assert!(id.view(&life_record(), &[row9()], &key()).is_some());
     }
