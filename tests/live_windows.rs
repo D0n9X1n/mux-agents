@@ -463,10 +463,7 @@ impl Drop for Live {
             core_stopped &= core.finish();
         }
         if !gone {
-            let _ = std::fs::write(
-                self.dir.join("core-stop-failed"),
-                "the rmux server still answers",
-            );
+            private_core::keep(&self.dir, "the rmux server still answers");
         }
         if !core_stopped {
             let message = format!(
@@ -495,7 +492,7 @@ impl Drop for Live {
 /// Whether `dir`, or a folder directly inside it, holds a private core's `core-stop-failed` marker: that core may still
 /// run, so its folder must stay.
 fn kept_core(dir: &Path) -> bool {
-    dir.join("core-stop-failed").exists()
+    private_core::kept(dir)
         || std::fs::read_dir(dir)
             .into_iter()
             .flatten()

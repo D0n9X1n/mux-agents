@@ -155,7 +155,7 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        if !self.join("core-stop-failed").exists() {
+        if !private_core::kept(&self.0) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }

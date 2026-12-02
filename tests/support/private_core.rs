@@ -316,7 +316,7 @@ impl PrivateCore {
                 true
             }
             Err(e) => {
-                let _ = fs::write(self.dir.join("core-stop-failed"), e.to_string());
+                keep(&self.dir, &e.to_string());
                 note(&format!("private core retained: {e}"));
                 false
             }
@@ -467,6 +467,14 @@ impl PrivateCore {
             let opened: Vec<_> = pids.iter().filter_map(|&pid| host.open(pid)).collect();
             let again = ask()?;
             if again.iter().all(|p| pids.contains(p)) {
+                // Named both times but not opened: a server this process may not open (another user's, or one that
+                // refuses the access asked for) still serves the sockets: unknown, not absent.
+                if again
+                    .iter()
+                    .any(|p| !opened.iter().any(|o| o.pid == *p) && host.row(*p).is_some())
+                {
+                    return None;
+                }
                 return Some(
                     opened
                         .iter()
@@ -516,12 +524,27 @@ impl PrivateCore {
         let host = mux_agent::proc::host();
         let mut left: Vec<(u32, Option<i64>)> = Vec::new();
         for _ in 0..5 {
+            // Who serves the sockets is read before the stop: a core that closes its socket on the stop but lingers
+            // is then still known, and must leave the table like any other.
+            let before = self
+                .serving()
+                .ok_or("who serves this fixture's sockets cannot be read")?;
+            for p in before {
+                if !left.contains(&p) {
+                    left.push(p);
+                }
+            }
             if self.started {
                 let _ = run(self.command(&["server", "stop", "--json"]), &self.dir);
             }
             let serving = self
                 .serving()
                 .ok_or("who serves this fixture's sockets cannot be read")?;
+            left = wait_gone_in(
+                || host.table().unwrap_or_default(),
+                &left,
+                Duration::from_secs(5),
+            );
             if serving.is_empty() && left.is_empty() {
                 std::thread::sleep(Duration::from_millis(500));
                 let again = self
@@ -631,7 +654,7 @@ impl PrivateCore {
             Err(e) => Some(format!("private core sweep failed: {e}")),
         };
         if let Some(message) = failure {
-            let _ = fs::write(self.dir.join("core-stop-failed"), &message);
+            keep(&self.dir, &message);
             if std::thread::panicking() {
                 note(&message);
             } else {
@@ -657,6 +680,28 @@ fn row_name(r: &mux_agent::proc::Row) -> Option<String> {
 
 /// A line on stderr from a fixture's teardown, which may run while a test unwinds: a write that fails (stderr closed or
 /// a broken pipe) is ignored, since `eprintln!` would panic, and a panic while unwinding aborts the whole test binary.
+/// Marks `dir` kept: a core of this fixture may still run there. The marker file (`core-stop-failed`) is written for
+/// a person to find, and the folder is also recorded in this process (`kept`), so a marker that cannot be written
+/// never lets the folder be removed.
+pub fn keep(dir: &Path, why: &str) {
+    let _ = fs::write(dir.join("core-stop-failed"), why);
+    KEPT.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(dir.to_path_buf());
+}
+
+/// Whether `dir` is, or is inside, a folder this process marked kept (`keep`), or holds the marker file.
+pub fn kept(dir: &Path) -> bool {
+    dir.join("core-stop-failed").exists()
+        || KEPT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|k| k.starts_with(dir) || dir.starts_with(k))
+}
+
+static KEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 pub fn note(message: &str) {
     use std::io::Write;
     let _ = writeln!(io::stderr(), "{message}");
