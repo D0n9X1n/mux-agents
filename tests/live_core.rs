@@ -300,6 +300,20 @@ fn core_drop_ends_a_holder_whose_core_is_gone() {
     );
 }
 
+// `wait_gone_known` treats a process table that cannot be read as showing nothing gone: a process it named is still
+// listed at its bound, never taken for gone because a read failed.
+#[test]
+fn an_unreadable_table_shows_nothing_gone() {
+    use std::time::Duration;
+    let me = std::process::id();
+    let start = mux_agent::proc::host().open(me).map(|o| o.start);
+    assert_eq!(
+        private_core::wait_gone_known(&[(me, start)], Duration::from_millis(200)),
+        [(me, start)],
+        "this running process was taken for gone"
+    );
+}
+
 // `still_listed` decides by identity, (pid, start) as read before the kill: the same pid and start is still listed, and
 // so is that pid without a start (macOS lists a zombie not yet reaped without one); the pid with another start is
 // another process that took the pid, and an absent pid is gone.

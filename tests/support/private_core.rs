@@ -540,11 +540,7 @@ impl PrivateCore {
             let serving = self
                 .serving()
                 .ok_or("who serves this fixture's sockets cannot be read")?;
-            left = wait_gone_in(
-                || host.table().unwrap_or_default(),
-                &left,
-                Duration::from_secs(5),
-            );
+            left = wait_gone_known(&left, Duration::from_secs(5));
             if serving.is_empty() && left.is_empty() {
                 std::thread::sleep(Duration::from_millis(500));
                 let again = self
@@ -567,11 +563,7 @@ impl PrivateCore {
                     end(opened);
                 }
             }
-            left = wait_gone_in(
-                || host.table().unwrap_or_else(|_| table.clone()),
-                &left,
-                Duration::from_secs(10),
-            );
+            left = wait_gone_known(&left, Duration::from_secs(10));
             if !left.is_empty() {
                 return Ok(left);
             }
@@ -782,11 +774,40 @@ pub fn still_listed(
         .collect()
 }
 
-/// Whether `pid` with `start` is in the process table now. Not whether the pid opens: on Windows a process that
+/// Whether `pid` with `start` is in the process table now (true when the table cannot be read). Not whether the pid
+/// opens: on Windows a process that
 /// exited still opens, with its start, while any handle to it is held (a test holds one so its pid is not reused).
 pub fn listed(pid: u32, start: Option<i64>) -> bool {
-    let table = mux_agent::proc::host().table().unwrap_or_default();
+    // A table that cannot be read shows nothing gone.
+    let Ok(table) = mux_agent::proc::host().table() else {
+        return true;
+    };
     !still_listed(&table, &[(pid, start)]).is_empty()
+}
+
+/// `wait_gone_in` on this host's table, where a read that fails shows nothing gone: every process is still listed
+/// until a table that could be read no longer lists it.
+pub fn wait_gone_known(
+    processes: &[(u32, Option<i64>)],
+    limit: Duration,
+) -> Vec<(u32, Option<i64>)> {
+    let host = mux_agent::proc::host();
+    let all: Vec<mux_agent::proc::Row> = processes
+        .iter()
+        .map(|&(pid, start)| mux_agent::proc::Row {
+            pid,
+            ppid: 0,
+            start,
+            path: None,
+            argv: None,
+            image: None,
+        })
+        .collect();
+    wait_gone_in(
+        || host.table().unwrap_or_else(|_| all.clone()),
+        processes,
+        limit,
+    )
 }
 
 /// Reads `table` every 50 ms until it lists none of `processes` (`still_listed`), for at most `limit`: those it still
@@ -877,13 +898,7 @@ pub fn end(opened: mux_agent::proc::Opened) -> bool {
     }
     // shortcut: macOS has no process handle (no pidfd); the signal goes by pid right after the start check above, the
     // narrowest window there is without one.
-    kill_pid(pid)
-        && wait_gone_in(
-            || host.table().unwrap_or_default(),
-            &[(pid, Some(start))],
-            Duration::from_secs(5),
-        )
-        .is_empty()
+    kill_pid(pid) && wait_gone_known(&[(pid, Some(start))], Duration::from_secs(5)).is_empty()
 }
 
 /// The `socket:[<inode>]` links of the Unix sockets bound at exactly `want` in a `/proc/net/unix` table, read as bytes:
