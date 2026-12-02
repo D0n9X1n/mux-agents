@@ -615,14 +615,24 @@ impl PrivateCore {
         }
         self.finished = true;
         let stopped = self.stop();
-        let swept = self.sweep();
-        // A process still working in the folder may be a core that serves nothing yet: it is never ended here (it is
-        // not proven this fixture's), but the folder is kept while it runs. One that ends within the wait (a pane's
-        // call outliving its multiplexer) frees it.
+        let mut swept = self.sweep();
+        // A process still working in the folder may be a core that serves nothing yet: it is never ended for that (it
+        // is not proven this fixture's), but the folder is kept while it runs. One that ends within the wait (a pane's
+        // call outliving its multiplexer) frees it. One that binds this fixture's socket during the wait (a core a
+        // pane's hc call started while the teardown ran) is then proven the fixture's: the sweep runs again and ends
+        // it. A sweep starts only before the wait's end; one started just before it may run past it, by its own bounds.
         let occupied = match swept {
             Ok(ref left) if left.is_empty() => {
                 let end = Instant::now() + Duration::from_secs(10);
+                // The wait's start, marked in the folder for a test that must act inside it.
+                let _ = fs::write(self.dir.join(OCCUPANT_WAIT), "");
                 loop {
+                    if Instant::now() < end && self.serving().is_none_or(|s| !s.is_empty()) {
+                        swept = self.sweep();
+                        if !swept.as_ref().is_ok_and(Vec::is_empty) {
+                            break None;
+                        }
+                    }
                     match self.occupants() {
                         Some(o) if o.is_empty() => break None,
                         o if Instant::now() >= end => {
@@ -655,6 +665,9 @@ impl PrivateCore {
         self.clean
     }
 }
+/// The file `finish` writes in the fixture's folder when it starts waiting for the folder's occupants.
+pub const OCCUPANT_WAIT: &str = "occupant-wait";
+
 impl Drop for PrivateCore {
     fn drop(&mut self) {
         self.finish();

@@ -871,6 +871,77 @@ esac
     assert!(gone, "the sweep left the late-bound process running");
 }
 
+// A core started while the teardown runs: a pane's hc call that outlives the stop starts one on the fixture's socket,
+// and it binds only after the sweep has read nothing serving. It works in the fixture's folder, so the wait for the
+// folder's occupants sees it; once it serves the socket it is proven the fixture's and is ended there, so the teardown
+// never fails on a core of its own still working in the folder.
+#[cfg(unix)]
+#[test]
+fn a_core_that_binds_after_the_sweep_is_ended_by_the_occupant_wait() {
+    let d = root();
+    let core_dir = d.join("core");
+    let fake = d.join("fake-hc");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1 $2" in
+"server stop") echo '{"stopped":false}' ;;
+"server status") exit 1 ;;
+*) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = PrivateCore::new(fake, &core_dir, "/usr/bin:/bin".as_ref());
+    core.own();
+    // The fixture's own socket, as its environment names it.
+    let socket =
+        std::path::PathBuf::from(&core.env.iter().find(|(k, _)| *k == "HC_SOCKET").unwrap().1);
+    // Started before the teardown, in the fixture's folder; binds the socket only once the teardown waits for the
+    // folder's occupants (its mark), so the first sweep found nothing serving, then says it bound.
+    let mut late = bounded::spawn(
+        std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import os,socket,sys,time\nwhile not os.path.exists(sys.argv[2]): time.sleep(0.05)\ns=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\nopen(sys.argv[3],'w').close()\ntime.sleep(120)",
+            ])
+            .arg(&socket)
+            .arg(core_dir.join(private_core::OCCUPANT_WAIT))
+            .arg(core_dir.join("late-bound"))
+            .current_dir(&core_dir),
+        std::time::Duration::from_secs(180),
+    )
+    .unwrap();
+    let start = mux_agent::proc::host().open(late.id()).map(|o| o.start);
+    // The stop finds no core and is no proof (the fixture is kept for that); what this checks is the occupant wait.
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.finish()));
+    let bound = core_dir.join("late-bound").exists();
+    let ended = mux_agent::proc::host().open(late.id()).map(|o| o.start) != start;
+    // Ended by the teardown's signal, not by its own exit (a bind that failed).
+    let signalled = {
+        use std::os::unix::process::ExitStatusExt;
+        late.try_wait()
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.signal().is_some())
+    };
+    let _ = late.kill();
+    let _ = late.wait();
+    drop(core);
+    std::fs::remove_dir_all(&d).unwrap();
+    assert!(bound, "the late core never bound inside the occupant wait");
+    assert!(
+        ended && signalled,
+        "the core that bound after the sweep was left running"
+    );
+    assert!(
+        finished.is_ok(),
+        "the teardown panicked on its own late core still working in the folder"
+    );
+}
+
 // An ordinary hc call that finds no core starts one, and that core outlives the call: `ls` through mux-agent's own
 // bounded call (`spawn::captured`, a job object on Windows, a process group on Unix), from a child that has exactly
 // the private core's environment. Nothing serves the fixture's socket before the call; right after it and a moment
