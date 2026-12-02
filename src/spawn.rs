@@ -42,7 +42,7 @@ pub fn captured(path: &Path, args: &[&str], timeout: Duration) -> io::Result<Out
     let deadline = Instant::now() + timeout;
     let [stdout, stderr] = collect(&mut child, &tree, deadline)?;
     let code = exit_code(child.wait()?);
-    tree.release();
+    tree.release()?;
     Ok(Out {
         code,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -309,7 +309,9 @@ impl Tree {
     }
 
     // What the child left running (its own group) outlives a call that ended in time.
-    fn release(self) {}
+    fn release(self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// On Windows a job object holding the child. The child starts suspended (`own_group`) and is assigned before its one
@@ -356,15 +358,23 @@ impl Tree {
         assigned.then_some(job)
     }
 
-    // The call ended in time: the job no longer kills on close, so closing it here leaves its processes running. Should
-    // clearing the limit fail, the handle is kept open instead (never closed by this process), so the job, and the
-    // processes in it, end only with this process.
-    fn release(self) {
-        if let Some(job) = self.0
-            && !limit(&job, 0)
-        {
-            std::mem::forget(job);
+    // The call ended in time: the job no longer kills on close, so closing it here leaves its processes running.
+    // Should clearing the limit fail, the call fails rather than report success: the handle is kept open (closing it
+    // would end what the call left running at once), but what it started still ends with this process, so the caller
+    // learns the call did not leave it running.
+    fn release(self) -> io::Result<()> {
+        let Some(job) = self.0 else {
+            return Ok(());
+        };
+        if limit(&job, 0) {
+            return Ok(());
         }
+        let error = io::Error::last_os_error();
+        // Kept open: closing it now would end what the call left running, a started core among them.
+        std::mem::forget(job);
+        Err(io::Error::other(format!(
+            "mux-agent: the call's job still kills on close, so what it started ends with this process: {error}"
+        )))
     }
 }
 
@@ -818,10 +828,11 @@ mod tests {
         // this probe's stdio is made non-inheritable first, as a core's start would leave no pipe of the call open.
         #[cfg(windows)]
         unsafe_no_inherit_stdio();
-        // Never waited on: it must outlive this probe, which exits at once.
+        // Never waited on: it must outlive this probe, which exits at once. It carries the test's folder in its argv,
+        // so the test proves it is this run's sleeper, never another's that took the pid.
         #[allow(clippy::zombie_processes)]
         let child = Std::new(me())
-            .args(probe_args("probe_sleep", &[]))
+            .args(probe_args("probe_sleep", &[dir.to_str().unwrap()]))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -865,28 +876,31 @@ mod tests {
         // Ended by the call's job, it would be gone within moments.
         std::thread::sleep(Duration::from_millis(500));
         // The sleeper is known by its identity, never by the pid alone: a pid it left could name another process.
-        let survived = sleeper(pid);
+        let survived = sleeper(pid, dir.path());
         let ended = survived.is_some();
         if let Some(opened) = survived {
-            end(opened);
+            end(opened, dir.path());
         }
         assert!(ended, "descendant {pid} ended with the call");
     }
 
     // The probe's sleeper at `pid`, proven by its identity: open, with the start its row lists, running this binary's
-    // `probe_sleep` probe. None when the pid names nothing, or another process.
-    fn sleeper(pid: u32) -> Option<crate::proc::Opened> {
+    // `probe_sleep` probe with this test's own folder `dir` as its argument (no other run's sleeper has it). None when
+    // the pid names nothing, or another process.
+    fn sleeper(pid: u32, dir: &Path) -> Option<crate::proc::Opened> {
         let host = crate::proc::host();
         let opened = host.open(pid)?;
         let row = host.row(pid)?;
+        let argv = row.argv?;
         let ours = host.same_start(opened.start, row.start?)
-            && row.argv?.iter().any(|a| a == "spawn::tests::probe_sleep");
+            && argv.iter().any(|a| a == "spawn::tests::probe_sleep")
+            && argv.iter().any(|a| Path::new(a) == dir);
         ours.then_some(opened)
     }
 
     // Ends the sleeper this test proved (`sleeper`): through its handle where the OS gives one; macOS gives none, and
     // there the signal goes by pid right after the identity is proven again.
-    fn end(opened: crate::proc::Opened) {
+    fn end(opened: crate::proc::Opened, dir: &Path) {
         let host = crate::proc::host();
         if opened.handle().is_some() {
             host.kill(opened);
@@ -894,12 +908,12 @@ mod tests {
             let pid = opened.pid;
             drop(opened);
             #[cfg(unix)]
-            if sleeper(pid).is_some() {
+            if sleeper(pid, dir).is_some() {
                 // SAFETY: a plain signal to the sleeper just proven to be this test's.
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
             }
             #[cfg(windows)]
-            let _ = pid;
+            let _ = (pid, dir);
         }
     }
 
