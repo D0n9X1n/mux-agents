@@ -323,11 +323,12 @@ fn scoped_launcher_runs_once_with_explicit_context() {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let t = Temp(
-        fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("mux-scope-{}", mux_agent::util::hex_id().unwrap())),
-    );
+    let root = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("mux-scope-{}", mux_agent::util::hex_id().unwrap()));
+    // Made new here before the guard owns it: the guard removes only what this test made.
+    fs::create_dir(&root).unwrap();
+    let t = Temp(root);
     // A server key is 16 lowercase hex (`gens::plain_key`); a generation spec under any other folder names no member.
     const KEY: &str = "0123456789abcdef";
     for sub in ["bin", "work", &format!("state/{KEY}/agents/aaaaaaaaaaaa")] {

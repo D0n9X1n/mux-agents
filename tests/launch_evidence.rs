@@ -12,12 +12,13 @@ fn failure_contains_launch_artifacts() {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let t = Temp(std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir().join(format!(
         "mux-evidence-{}",
         mux_agent::util::hex_id().unwrap()
-    )));
-    // The root is made new here (a fresh name), so the guard removes only what this test made.
-    fs::create_dir(&t.0).unwrap();
+    ));
+    // The root is made new here (a fresh name) before the guard owns it, so the guard removes only what this test made.
+    fs::create_dir(&root).unwrap();
+    let t = Temp(root);
     let folder = t.0.join("agent");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("launcher.json"), "launcher-exit-1").unwrap();

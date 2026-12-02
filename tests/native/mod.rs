@@ -309,14 +309,21 @@ pub fn copy_as(dir: &Path, name: &str, args: &[&str]) -> Reap {
         name.to_string()
     });
     std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
-    let child = std::process::Command::new(&file)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    Reap(child)
+    // Linux refuses to run a just-copied program as "text file busy" (ETXTBSY, 26) while a child another test forked
+    // during the copy still holds its write open: retried for up to 2 s.
+    for _ in 0..100 {
+        match std::process::Command::new(&file)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
+            child => return Reap(child.unwrap()),
+        }
+    }
+    panic!("{} stayed busy for 2 s", file.display())
 }
 
 /// Polls `ready` every 50 ms for at most 10 s.
