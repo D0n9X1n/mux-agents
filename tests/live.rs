@@ -9320,7 +9320,9 @@ fn check_private_core_stop_failure(unwinding: bool) {
             &std::env::var_os("PATH").unwrap(),
         );
         assert!(catch_unwind(AssertUnwindSafe(|| failed.start())).is_err());
-        server.core = Some(failed);
+        // The real core is held until the server is gone, as a server's own teardown does: its folder is the
+        // server's, where the server and its panes still work until then.
+        let real = server.core.replace(failed);
         let result = catch_unwind(AssertUnwindSafe(|| {
             if unwinding {
                 let _guard = KillOnUnwind(&mut server);
@@ -9333,6 +9335,7 @@ fn check_private_core_stop_failure(unwinding: bool) {
         // Recover even against the old early-return teardown before making assertions.
         server.core = None;
         server.kill();
+        drop(real);
         drop(server);
         drop(dir);
         let kept = path.is_dir() && path.join("core-stop-failed").is_file();
