@@ -452,6 +452,7 @@ fn a_presented_record_carries_its_subjects_core() {
 // A descriptor given another core than its subject's view is given attaches another core's terminal at the same
 // address: its pane is not presented, so the board, the bar and `peek` never take it for the member's view. One given
 // the subject's view core (or, for a subject whose view gets none, one given none) is.
+#[cfg(unix)]
 #[test]
 fn a_descriptor_of_another_core_is_not_presented() {
     let (w, s) = world();

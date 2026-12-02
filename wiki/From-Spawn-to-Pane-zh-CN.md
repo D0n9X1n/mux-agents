@@ -156,7 +156,7 @@ sequenceDiagram
 提升之后，仍在团队锁下，`forward` 调用 `view::launch_view`。它在成员锁下查找或创建视图（`view_locked`），所以期间运行过的 `focus` 会被接管，而不会出现两个视图。新视图由 `attachment::attach`（`src/agents/attachment.rs`）创建：
 
 - 不分屏时，在调用方的会话中创建以智能体命名的 `new-window -d`；使用 `h` 或 `v` 时，在主对话保留最多空间的位置创建 50% 的 `split-window`（`split::plan`），没有空间时则新建窗口。
-- 窗格在成员的目录中运行 `<hc binary> attach <hcAddress>`；在 Unix 上，状态根目录通过其环境传入。成员启动时若用绝对路径的 socket（`HC_SOCKET`，记录为 `hcCore`）指定 hc core，窗格也会得到这个 socket：窗格继承的是多路复用器会话的环境，那里可能指向另一个 core，而 hc 地址只在自己的 core 上指向某个终端（`src/hc_core.rs`）。在 Unix 上，core 写在视图自己的启动命令里（`/usr/bin/env HC_SOCKET=<path> <hc> attach <address>`），只作用于这一个 `hc attach`：rmux 0.10 拆分窗格时沿用被拆分窗格的环境，若把 core 放进窗格环境，就会传给从该视图拆分出的每个窗格，包括侧边栏。路径需要加引号的 core，以及 Windows 上的所有 core，仍放在窗格环境中；此时在 rmux 上，未指定 core 的视图以新标签页打开，而不是拆分。
+- 窗格在成员的目录中运行 `<hc binary> attach <hcAddress>`；在 Unix 上，状态根目录通过其环境传入。在 Unix 上，成员启动时若用绝对路径的 socket（`HC_SOCKET`，记录为 `hcCore`）指定 hc core，视图会在自己的启动命令里得到这个 core（`/usr/bin/env HC_SOCKET=<path> <hc> attach <address>`）：窗格继承的是多路复用器会话的环境，那里可能指向另一个 core，而 hc 地址只在自己的 core 上指向某个终端（`src/hc_core.rs`）。这个 core 只作用于这一个 `hc attach`，不进入窗格环境：rmux 0.10 拆分窗格时沿用被拆分窗格的环境，放在那里就会传给从该视图拆分出的每个窗格，包括侧边栏。值需要加引号的 core（例如带空格的 socket 路径），以及 Windows 上的所有 core，不会传给视图：视图保持 0.5.1 的窗格环境。
 - 它带有 `@agent-id`、`@agent-name` 以及其他 `@agent-*` 选项，以名称为标题，且只有在它自己的启动命令证明它之后才算数。
 
 描述写入成员的 `view.json`：`serverKey`、`session`、`pane`、`window`、`startCommand`、`attachProgram`、`gen`、`hcAddress`、`hcName`，窗格得到 core 时还有 `hcCore`。只有描述的 core 与该代视图应得的 core 相同时，它才是成员的视图；对这样的成员，不会仅凭 `hc attach <address>` 命令就接管一个窗格，因为另一个 core 上同一地址的终端运行的是同一条命令。另一个成员的视图通过其标记或描述认领的窗格也不会被接管。有一种情况未覆盖：两个成员位于不同 core 的同一地址，同时被 focus，其中一个凭命令接管了另一个刚创建、尚未标记或记录的窗格。视图是可选的：失败时关闭它创建的窗格，回复显示 `view: "none"` 和 `viewError`；其他内容不回滚，之后可用 `focus <name>` 打开视图。

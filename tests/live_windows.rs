@@ -449,14 +449,16 @@ impl Drop for Live {
         // still answers has panes that could start a core after the sweep, and a call that could not run or did not
         // end (no rmux to start, a timeout) shows nothing: either way the folder is kept and nothing is swept as if it
         // were done.
+        // Gone means the call ran and was refused for want of a server to connect to: its endpoint is absent. Any other
+        // failure (the client could not start, timed out, or failed some other way) shows nothing.
         let gone = (0..40).any(|_| {
-            let refused =
+            let absent =
                 crate::bounded::output(self.rmux().arg("list-sessions"), crate::bounded::LIMIT)
-                    .is_ok_and(|out| !out.status.success());
-            if !refused {
+                    .is_ok_and(|out| !out.status.success() && no_server(&out.stderr));
+            if !absent {
                 std::thread::sleep(Duration::from_millis(250));
             }
-            refused
+            absent
         });
         let mut core_stopped = gone;
         for core in self.others.iter_mut().chain([&mut self.core]) {
@@ -486,6 +488,41 @@ impl Drop for Live {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+}
+
+/// Whether an rmux client's stderr says no server answers at its endpoint: "no server running", or a connect that
+/// found no pipe or socket there ("error connecting to ..." with a not-found cause). Anything else is not proof.
+fn no_server(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("no server running")
+        || (text.contains("error connecting")
+            && [
+                "no such file",
+                "cannot find the file",
+                "os error 2",
+                "not found",
+            ]
+            .iter()
+            .any(|cause| text.contains(cause)))
+}
+
+#[test]
+fn no_server_reads_only_an_absent_endpoint() {
+    for absent in [
+        "no server running on \\\\.\\pipe\\rmux-x\n",
+        "error connecting to \\\\.\\pipe\\rmux-x (The system cannot find the file specified. (os error 2))\n",
+        "error connecting to /tmp/rmux-501/x (No such file or directory)\n",
+    ] {
+        assert!(no_server(absent.as_bytes()), "{absent:?}");
+    }
+    for other in [
+        "",
+        "access is denied\n",
+        "error connecting to x (timed out)\n",
+        "can't find session: s\n",
+    ] {
+        assert!(!no_server(other.as_bytes()), "{other:?}");
     }
 }
 

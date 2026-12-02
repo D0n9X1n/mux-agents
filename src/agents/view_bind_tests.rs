@@ -284,6 +284,7 @@ fn focus_opens_a_new_view_for_the_next_generation_and_leaves_the_old_pane() {
 // An earlier generation's view given another core (an explicit socket) at the same address as the next generation's
 // terminal on the default core: its descriptor is not the view, and its pane, tagged as this member's, is never
 // adopted by command either. Focus opens a new view and counts the old pane as a duplicate.
+#[cfg(unix)]
 #[test]
 fn an_earlier_generations_view_on_another_core_is_never_adopted() {
     let w = World::human("");
@@ -328,6 +329,80 @@ fn an_earlier_generations_view_on_another_core_is_never_adopted() {
         "a new view; the earlier generation's pane is counted, never adopted"
     );
     assert_eq!(read(&f.join("view.json"))["pane"], "%19");
+}
+
+// An earlier generation's view given another core runs that core in its own command (`/usr/bin/env HC_SOCKET=..
+// hc attach t1`). With the next generation on the default core at the same address, a focus opens a new view; once
+// that view closes, a second focus still never adopts the old pane (its command names another core) and opens another.
+#[cfg(unix)]
+#[test]
+fn an_old_view_on_another_core_is_never_adopted_on_a_later_focus() {
+    let w = World::human("");
+    let f = promoted(&w);
+    let old = format!(
+        "/usr/bin/env HC_SOCKET={} {}",
+        crate::hc_core::tests::ABSOLUTE,
+        hc_attach(&w, "t1")
+    );
+    let open = std::rc::Rc::new(std::cell::Cell::new(false));
+    let o = open.clone();
+    let rows_old = old.clone();
+    let mine = hc_attach(&w, "t1");
+    w.fakes.mux_script("list-panes", move |argv| {
+        let mut rows = vec![super::fixture::Listed {
+            pane: "%8".into(),
+            window: "@5".into(),
+            pid: "300".into(),
+            dead: false,
+            command: rows_old.clone(),
+            tag: ID.into(),
+            name: "worker".into(),
+        }];
+        if o.get() {
+            rows.push(super::fixture::Listed {
+                pane: "%19".into(),
+                window: "@8".into(),
+                pid: "301".into(),
+                dead: false,
+                command: mine.clone(),
+                tag: ID.into(),
+                name: "worker".into(),
+            });
+        }
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: super::fixture::listed_rows(argv, &rows, "\n"),
+            stderr: String::new(),
+        })
+    });
+    let made = open.clone();
+    let reply = hc_attach(&w, "t1");
+    w.fakes.mux_script("new-window", move |_| {
+        made.set(true);
+        Ok(crate::mux::Output {
+            code: 0,
+            stdout: format!("%19|@8|{reply}\n"),
+            stderr: String::new(),
+        })
+    });
+    w.fakes.mux_rule("#{window_active}", 0, "%19|1|1|1\n", "");
+    w.launches_hold();
+    super::core_fixture::online(&w);
+    let core = crate::hc::connect(&w.ctx).unwrap();
+    for round in 0..2 {
+        // The view the first round opened is closed before the second.
+        open.set(false);
+        let got = super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap();
+        let Member::Focused(new) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            new.pane, "%19",
+            "round {round}: a new view, never the old pane"
+        );
+        assert_eq!(read(&f.join("view.json"))["pane"], "%19", "round {round}");
+    }
+    assert_eq!(new_windows(&w), 2, "each focus opened its own view");
 }
 
 // Spec: capture refuses n's descriptor for n+1. Only `gen` differs (audit 1-5 F10): pane, address, hc name and key
@@ -669,6 +744,7 @@ fn a_launch_beside_a_torn_view_file_creates_nothing() {
 // A member whose view gets a core (its subject names an absolute socket) adopts no pane by command alone: another
 // core's terminal at the same address runs the same command. `focus` opens its own view and reports the pane it left
 // alone as a duplicate in that first reply.
+#[cfg(unix)]
 #[test]
 fn a_pane_attaching_another_cores_terminal_is_left_and_counted() {
     let w = World::human("");

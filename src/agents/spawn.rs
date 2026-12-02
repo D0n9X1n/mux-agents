@@ -848,24 +848,13 @@ fn decimal_digit(c: char) -> bool {
         .any(|&zero| (zero..zero + 10).contains(&code))
 }
 
-/// What a pane mux-agent opens gets with `-e`: a pane gets the multiplexer's environment, not the caller's. On Unix the
-/// state root, so a root chosen by MUX_AGENTS_STATE or XDG_STATE_HOME in the caller's shell reaches it (a Windows pane
-/// inherits it). On every OS `core`, when given (`hc_core`): a view's `hc attach` reaches its member's core and the
-/// side bar's `watch` its opener's, whatever the session's environment names; rmux 0.10 on Windows gives a split the
-/// base environment of the pane it splits, so it needs them too.
-pub fn pane_env(
-    state_root: &str,
-    core: Option<&crate::hc_core::CoreKey>,
-    os: OsKind,
-) -> Vec<String> {
-    let mut env = Vec::new();
-    if os == OsKind::Unix {
-        env.extend(["-e".into(), format!("MUX_AGENTS_STATE={state_root}")]);
+/// Mounts the state root into a Unix pane: a pane gets the server's environment, not the caller's, so a root chosen
+/// by MUX_AGENTS_STATE or XDG_STATE_HOME in the caller's shell would not reach it. Windows panes need none.
+pub fn pane_env(state_root: &str, os: OsKind) -> Vec<String> {
+    match os {
+        OsKind::Windows => Vec::new(),
+        OsKind::Unix => vec!["-e".into(), format!("MUX_AGENTS_STATE={state_root}")],
     }
-    for var in core.map(|c| c.pane_vars()).into_iter().flatten() {
-        env.extend(["-e".into(), var]);
-    }
-    env
 }
 
 // Unicode 17.0.0 (std's char::UNICODE_VERSION on the toolchain that generated them). An older std knows fewer
@@ -2703,7 +2692,6 @@ mod tests {
         // Windows.
         expected.extend(pane_env(
             w.ctx.state_root.to_str().unwrap(),
-            None,
             crate::state::root::HOST,
         ));
         expected.extend([
@@ -2783,7 +2771,6 @@ mod tests {
             .to_vec();
             expected.extend(pane_env(
                 w.ctx.state_root.to_str().unwrap(),
-                None,
                 crate::state::root::HOST,
             ));
             expected.extend([
@@ -3476,34 +3463,20 @@ mod tests {
     }
 
     #[test]
-    fn panes_get_the_state_root_on_unix_and_a_given_core_everywhere() {
-        let root = "/home/u/.local/state/mux agents/state";
+    fn unix_pane_env_e_state_root() {
         assert_eq!(
-            pane_env(root, None, OsKind::Unix),
+            pane_env("/home/u/.local/state/mux agents/state", OsKind::Unix),
             [
                 "-e",
                 "MUX_AGENTS_STATE=/home/u/.local/state/mux agents/state"
             ]
         );
-        assert!(pane_env(r"C:\Users\u\state", None, OsKind::Windows).is_empty());
-        let core = crate::hc_core::CoreKey {
-            session: Some("b".into()),
-            socket: Some(r"\\.\pipe\b".into()),
-        };
-        assert_eq!(
-            pane_env(root, Some(&core), OsKind::Unix),
-            [
-                "-e",
-                "MUX_AGENTS_STATE=/home/u/.local/state/mux agents/state",
-                "-e",
-                "HC_SESSION=b",
-                "-e",
-                r"HC_SOCKET=\\.\pipe\b"
-            ]
-        );
-        assert_eq!(
-            pane_env(r"C:\Users\u\state", Some(&core), OsKind::Windows),
-            ["-e", "HC_SESSION=b", "-e", r"HC_SOCKET=\\.\pipe\b"]
+        assert!(
+            pane_env(
+                r"C:\Users\u\AppData\Local\mux-agents\state",
+                OsKind::Windows
+            )
+            .is_empty()
         );
     }
 

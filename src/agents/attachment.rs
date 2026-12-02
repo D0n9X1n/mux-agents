@@ -55,30 +55,11 @@ pub fn attach(
     });
     // A pane gets the server's environment, not the caller's: the state root and the member's hc core reach the view
     // (`spawn::pane_env`).
-    // On Unix a core whose values render unquoted is given in the view's own start command (`env HC_SOCKET=..
-    // hc attach ..`), so it reaches that `hc attach` alone: rmux 0.10 gives a split the environment of the pane it
-    // splits, so a core in the pane environment would reach every pane split from the view, and the side bar. Any
-    // other core (Windows, or a value that needs quoting) goes in the pane environment.
-    let in_command = on
-        .filter(|_| crate::state::root::HOST == crate::state::root::OsKind::Unix)
-        .and_then(crate::hc_core::CoreKey::in_command);
-    let pane_core = if in_command.is_some() { None } else { on };
-    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, pane_core, crate::state::root::HOST);
-    // A core in the pane environment spreads on rmux to what is split from the view: a view given no core then opens
-    // as a tab, once any view of the session may carry one (or the caller names a socket).
-    if on.is_none()
-        && plan.is_some()
-        && ctx.mux.borrow().as_ref().map(|m| m.kind()) == Some(crate::mux::Kind::Rmux)
-        && crate::state::root::HOST == crate::state::root::OsKind::Windows
-        && (crate::hc_core::caller(ctx).socket.is_some()
-            || views.as_ref().is_none_or(|views| {
-                views
-                    .iter()
-                    .any(|v| crate::hc_core::for_view(&v.record).is_some())
-            }))
-    {
-        plan = None;
-    }
+    // The core is given in the view's own start command (`env HC_SOCKET=.. hc attach ..`), so it reaches that
+    // `hc attach` alone: rmux 0.10 gives a split the environment of the pane it splits. `hc_core::for_view` gives a
+    // view only a core its command can carry, so the pane environment never holds one.
+    let in_command = on.and_then(crate::hc_core::CoreKey::in_command);
+    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, crate::state::root::HOST);
     let program = utf8(core.binary())?;
     let session = format!("{}:", caller.session);
     let create = |plan: Option<&super::split::Plan>| -> Res<Created> {
@@ -448,6 +429,7 @@ mod tests {
 
     /// A view given a core (its subject names an absolute socket) carries it on the split itself, beside the state root,
     /// before the pane's command: whatever the session's environment names, the pane's `hc attach` reaches that core.
+    #[cfg(unix)]
     #[test]
     fn a_split_view_carries_its_members_core() {
         let w = World::human("");

@@ -5,9 +5,10 @@
 //! inherits the caller's environment, so a member runs on the caller's core; but a pane mux-agent opens gets the
 //! multiplexer session's environment, which may name another core. A view's `hc attach <address>` and the side bar's
 //! `watch` then asked that other core: the view attached to nothing, or to the other core's terminal at the same
-//! address (`t1` names a terminal only on its own core), and the bar listed nothing. So every pane mux-agent opens is
-//! given the caller's core (`pane_vars`), and a view records the core it attaches to (`view::descriptor`) so a pane
-//! attached to another core is never taken for it.
+//! address (`t1` names a terminal only on its own core), and the bar listed nothing. So on Unix a member's view is given
+//! its member's core in its own start command (`CoreKey::in_command`), never in its pane's environment, which rmux 0.10
+//! passes on to every pane split from it; and a view records the core it attaches to (`view::descriptor`) so a pane
+//! attached to another core is never taken for it. The side bar, and Windows views, keep 0.5.1's environment.
 
 use serde_json::{Value, json};
 
@@ -59,19 +60,10 @@ impl CoreKey {
 
     /// The program a Unix view's start command begins with when it is given a core (`in_command`).
     pub const ENV: &str = "/usr/bin/env";
-
-    /// `NAME=value` for a multiplexer's `-e`: the socket, which wins over whatever the pane inherits, and the session
-    /// when one is named. Never an empty value (whether rmux 0.10 on Windows passes one is not known).
-    pub fn pane_vars(&self) -> Vec<String> {
-        [("HC_SESSION", &self.session), ("HC_SOCKET", &self.socket)]
-            .into_iter()
-            .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
-            .collect()
-    }
 }
 
 /// Whether `value` renders unquoted in every multiplexer's start command (`[A-Za-z0-9_./:+-]`, not empty): only such a
-/// core is given in a view's command (`CoreKey::in_command`); any other goes in the pane environment.
+/// core is given in a view's command (`CoreKey::in_command`); a view is given no other.
 fn plain(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -81,8 +73,7 @@ fn plain(value: &str) -> bool {
 
 impl CoreKey {
     /// The words a Unix view's start command begins with to give it this core (`/usr/bin/env [HC_SESSION=<v>]
-    /// HC_SOCKET=<path>`), when every value renders unquoted; None otherwise (the core then goes in the pane
-    /// environment). In the command, the core reaches that one `hc attach` alone: rmux 0.10 gives a split the
+    /// HC_SOCKET=<path>`), when every value renders unquoted; None otherwise (the view is then given no core). In the command, the core reaches that one `hc attach` alone: rmux 0.10 gives a split the
     /// environment of the pane it splits, so a core in a view's pane environment would reach every pane split from it.
     pub fn in_command(&self) -> Option<Vec<String>> {
         let socket = self.socket.as_deref().filter(|s| plain(s))?;
@@ -148,15 +139,18 @@ pub fn descriptor_is(v: &Value, field: &str, want: Option<&CoreKey>) -> bool {
 }
 
 /// The core a view of a presented record is given (`team_state::presented` carries the subject's as
-/// `subjectHcCore`): only one that names an absolute socket, which wins over whatever the pane inherits. Otherwise the
-/// pane keeps the session's environment, as before: a session name may resolve to another core in the multiplexer
-/// server's runtime folders, and a relative socket names a path in the folder hc runs in (home for mux-agent's calls,
-/// the member's folder for a view).
+/// `subjectHcCore`): only on Unix, only one that names an absolute socket, which wins over whatever the pane inherits,
+/// and only one whose values a view's start command can carry unquoted (`CoreKey::in_command`): the core reaches that
+/// one `hc attach`, never the pane's environment, which rmux 0.10 passes on to every pane split from it. Otherwise the
+/// view gets 0.5.1's pane environment: a session name may resolve to another core in the multiplexer server's runtime
+/// folders, a relative socket names a path in the folder hc runs in (home for mux-agent's calls, the member's folder
+/// for a view), and on Windows (no `env` prefix) a core could only go in the pane environment.
 pub fn for_view(record: &Value) -> Option<CoreKey> {
     record
         .get(crate::agents::team_state::SUBJECT_CORE)
         .and_then(CoreKey::from_json)
         .filter(|c| c.socket.as_deref().is_some_and(absolute))
+        .filter(|c| cfg!(unix) && c.in_command().is_some())
 }
 
 /// Whether a presented record names a subject core that is present but not a core (a damaged `subjectHcCore`). Such a
@@ -260,16 +254,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn panes_get_the_socket_and_a_named_session_never_an_empty_value() {
-        assert!(CoreKey::default().pane_vars().is_empty());
-        assert_eq!(
-            key(Some("a b"), Some("/s")).pane_vars(),
-            ["HC_SESSION=a b", "HC_SOCKET=/s"]
-        );
-        assert_eq!(key(None, Some("/s")).pane_vars(), ["HC_SOCKET=/s"]);
-    }
-
-    #[test]
     fn only_a_core_named_by_its_socket_is_given_to_a_view() {
         let presented = |core: Value| json!({"subjectHcCore": core});
         assert_eq!(
@@ -322,6 +306,23 @@ pub(crate) mod tests {
         );
     }
 
+    // A view is given a core only where its start command carries it (Unix, plain values): on Windows, and for a
+    // value that needs quoting, it is given none, so no pane environment ever holds one.
+    #[test]
+    fn a_view_is_given_a_core_only_where_its_command_carries_it() {
+        let presented =
+            |socket: &str| json!({"subjectHcCore": {"session": null, "socket": socket}});
+        assert_eq!(for_view(&presented(ABSOLUTE)).is_some(), cfg!(unix));
+        assert_eq!(
+            for_view(&presented("/Users/u/Application Support/h.sock")),
+            None
+        );
+        assert_eq!(
+            for_view(&json!({"subjectHcCore": {"session": "a b", "socket": ABSOLUTE}})),
+            None
+        );
+    }
+
     #[test]
     fn a_core_in_a_command_round_trips_and_only_plain_values_go_there() {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -358,6 +359,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_view_is_not_given_a_relative_socket() {
         let presented =

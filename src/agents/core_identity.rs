@@ -930,6 +930,7 @@ pub(crate) mod tests {
     // names its socket (`hc_core::for_view`): a descriptor given another core is then no view of it, and no pane is
     // adopted by its `hc attach <address>` alone (another core's terminal at the same address runs the same command).
     // A subject whose core names no socket, or none at all (an earlier build's), keeps today's rules.
+    #[cfg(unix)]
     #[test]
     fn a_view_on_another_core_than_its_subjects_is_never_its_view() {
         let id = identity();
