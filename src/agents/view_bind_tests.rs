@@ -454,7 +454,8 @@ fn an_upgraded_plain_view_on_another_core_is_never_adopted_on_a_later_focus() {
     w.launches_hold();
     super::core_fixture::online(&w);
     let core = crate::hc::connect(&w.ctx).unwrap();
-    for round in 0..3 {
+    // Many replacements in a row: the old pane, still live, is never dropped by age.
+    for round in 0..12 {
         open.set(false);
         let got = super::view::focus_member(&w.ctx, Some(&core), &w.caller(), ID, None).unwrap();
         let Member::Focused(new) = got else {

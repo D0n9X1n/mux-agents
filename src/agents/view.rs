@@ -425,12 +425,12 @@ pub(crate) fn view_locked(
     match (found, core) {
         (Some(l), _) => {
             if l.adopted {
-                adopt(ctx, caller, id, &l.pane)?;
+                adopt(ctx, caller, id, &l.pane, &rows)?;
             }
             Ok(Some(l))
         }
         (None, Some(core)) => {
-            create(ctx, core, caller, id, record, split().as_deref()).map(|mut l| {
+            create(ctx, core, caller, id, record, split().as_deref(), &rows).map(|mut l| {
                 l.duplicates = attaching;
                 Some(l)
             })
@@ -460,6 +460,7 @@ fn adopt(
     caller: &Caller,
     id: &super::core_identity::Identity,
     p: &registry::Pane,
+    rows: &[registry::Row],
 ) -> Res<()> {
     let n = super::gens::plain_gen(&id.generation)
         .ok_or_else(|| crate::error::Refusal::internal("invalid generation"))?;
@@ -481,7 +482,7 @@ fn adopt(
         &super::team_state::Scope::of(caller),
         &id.id,
         // Only a record that names no core adopts by command (`Identity::search`), so the pane's core is unknown.
-        &replacing(descriptor(caller, id, n, &name, &at, None), &p.record),
+        &replacing(descriptor(caller, id, n, &name, &at, None), &p.record, rows),
     )?;
     // Tagged as this member's, as a new view is: another member's command-only adoption skips a tagged pane, so two
     // members never take one. A tag that cannot be set leaves the view as it is (its descriptor stands).
@@ -565,16 +566,15 @@ fn superseded(record: &Value) -> Vec<String> {
 }
 
 /// `descriptor`, carrying the earlier views it replaces (`superseded`, other than its own pane) so a later focus
-/// still never adopts them by command once this descriptor stands in for theirs. At most the 8 most recent.
-fn replacing(mut v: Value, record: &Value) -> Value {
+/// still never adopts them by command once this descriptor stands in for theirs. Only panes still live in the
+/// session (`rows`) are kept: a pane id names nothing once its pane is gone, so the list never grows past the panes
+/// that exist, and a live one is never dropped by age.
+fn replacing(mut v: Value, record: &Value, rows: &[registry::Row]) -> Value {
     let pane = v["pane"].as_str().unwrap_or("").to_string();
-    let mut kept: Vec<String> = superseded(record)
+    let kept: Vec<String> = superseded(record)
         .into_iter()
-        .filter(|p| *p != pane)
+        .filter(|p| *p != pane && rows.iter().any(|r| r.pane == *p))
         .collect();
-    if kept.len() > 8 {
-        kept.drain(..kept.len() - 8);
-    }
     if !kept.is_empty() {
         v["superseded"] = json!(kept);
     }
@@ -591,6 +591,7 @@ fn create(
     id: &super::core_identity::Identity,
     record: Value,
     split: Option<&str>,
+    rows: &[registry::Row],
 ) -> Res<super::core_identity::Located> {
     // Ambiguity 3: the generation is checked before any pane is made.
     let n = super::gens::plain_gen(&id.generation)
@@ -630,7 +631,11 @@ fn create(
             ctx,
             &super::team_state::Scope::of(caller),
             &id.id,
-            &replacing(descriptor(caller, id, n, &name, &at, on.as_ref()), &record),
+            &replacing(
+                descriptor(caller, id, n, &name, &at, on.as_ref()),
+                &record,
+                rows,
+            ),
         )?;
         Ok(v)
     });

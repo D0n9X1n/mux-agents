@@ -4360,7 +4360,7 @@ fn stopping_the_leader_then_up_makes_a_new_team_on_windows() {
 // caller names a second private core B by its pipe, and A runs a decoy at the address the member gets on B. The view,
 // given B's pipe, shows the member's marker and never the decoy.
 #[test]
-fn a_view_reaches_the_core_its_member_runs_on() {
+fn a_windows_view_keeps_the_sessions_core() {
     let Some(mut live) = Live::start() else {
         return;
     };
@@ -4421,7 +4421,7 @@ fn a_view_reaches_the_core_its_member_runs_on() {
     live.wait("the view shows A's decoy, as in 0.5.1", || {
         live.screen(&pane).contains("DECOY-ON-A").then_some(())
     });
-    let view = member_file(&live, &s(&w["id"]), "gens/0/view.json");
+    let view = member_file(&live, &s(&w["id"]), "view.json");
     assert!(
         view.get("hcCore").is_none(),
         "a Windows view records no core: {view}"

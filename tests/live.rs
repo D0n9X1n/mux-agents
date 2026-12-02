@@ -5470,18 +5470,24 @@ hc {}:
         // view has the session's core (A), not B's. rmux gives a split the
         // environment of the pane it splits, so a core there would reach it.
         let probe = live.dir.join("split-env");
-        live.call(&[
-            "split-window",
-            "-d",
-            "-t",
-            &pane,
-            "sh",
-            "-c",
-            &format!(
-                "printf '[%s]' \"$HC_SOCKET\" > {}; exec sleep 600",
-                probe.display()
-            ),
-        ]);
+        let shell = live
+            .call(&[
+                "split-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &pane,
+                "sh",
+                "-c",
+                &format!(
+                    "printf '[%s]' \"$HC_SOCKET\" > {}; exec sh",
+                    probe.display()
+                ),
+            ])
+            .trim()
+            .to_string();
         let seen = live.server.wait("the split shell's HC_SOCKET", || {
             std::fs::read_to_string(&probe)
                 .ok()
@@ -5502,6 +5508,32 @@ hc {}:
             format!("[{a}]"),
             "{mux:?}: a shell split from the view has the session's core (A), not B's ({})",
             b.socket
+        );
+        // Then the view closes and the shell is all that is left of it: a pane split from that shell (as the side bar
+        // or a view opens) still has the session's core.
+        live.call(&["kill-pane", "-t", &pane]);
+        let after = live.dir.join("split-env-after");
+        live.call(&[
+            "split-window",
+            "-d",
+            "-t",
+            &shell,
+            "sh",
+            "-c",
+            &format!(
+                "printf '[%s]' \"$HC_SOCKET\" > {}; exec sleep 600",
+                after.display()
+            ),
+        ]);
+        let later = live.server.wait("a split of the shell's HC_SOCKET", || {
+            std::fs::read_to_string(&after)
+                .ok()
+                .filter(|t| t.ends_with(']'))
+        });
+        assert_eq!(
+            later,
+            format!("[{a}]"),
+            "{mux:?}: once the view closed, a pane split from its shell has the session's core"
         );
         let (code, stopped) = live.server.run(&["stop", "w1"], &on_b);
         assert_eq!(
@@ -7166,7 +7198,12 @@ hc {}:
             );
             // The panic fires inside the view step, after the commit: up succeeds with viewError (PM calls 1, 10).
             assert_eq!(code, 0, "{mux:?} {out}");
-            assert!(s(&out["viewError"]).contains("panicked"), "{mux:?} {out}");
+            assert!(
+                out["viewError"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("panicked")),
+                "{mux:?}: the view step's panic is the reply's viewError: {out}"
+            );
             assert!(!marker.exists(), "{mux:?}");
             let leader = s(&out["leader"]["id"]).to_string();
             assert!(
