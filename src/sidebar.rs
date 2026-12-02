@@ -5250,6 +5250,44 @@ fn new_watch(ctx: &Ctx, pid: u32) -> Option<i64> {
     None
 }
 
+/// `NAME=value` for each of `HC_SESSION` and `HC_SOCKET` the environment of `target`'s session names, as a new pane of
+/// that session gets it: the session's own value, else the global one; an empty value as `NAME=` (hc reads an empty
+/// one as unset), and one neither names as `NAME=` too, so the split inherits no other pane's. A read that fails
+/// gives nothing: the split keeps the multiplexer's own environment.
+pub(crate) fn session_core(ctx: &Ctx, target: &str) -> Vec<String> {
+    let read = |scope: &[&str], name: &str| -> Option<Option<String>> {
+        let args: Vec<&str> = ["show-environment"]
+            .into_iter()
+            .chain(scope.iter().copied())
+            .chain([name])
+            .collect();
+        let out = native(ctx, &args, true).ok()?;
+        let line = out.stdout.lines().next().unwrap_or("");
+        match out.code {
+            0 if line == format!("-{name}") => Some(Some(String::new())),
+            0 => line
+                .strip_prefix(&format!("{name}="))
+                .map(|v| Some(v.to_string())),
+            // "unknown variable": this scope does not name it.
+            _ if out.stderr.contains("unknown variable") => Some(None),
+            _ => None,
+        }
+    };
+    let mut vars = Vec::new();
+    for name in ["HC_SESSION", "HC_SOCKET"] {
+        let value = match read(&["-t", target], name) {
+            Some(Some(v)) => v,
+            Some(None) => match read(&["-g"], name) {
+                Some(v) => v.unwrap_or_default(),
+                None => return Vec::new(),
+            },
+            None => return Vec::new(),
+        };
+        vars.push(format!("{name}={value}"));
+    }
+    vars
+}
+
 /// Splits the bar at the right edge of `window`, full height (`-f -h`), with the pane environment (Unix:
 /// the state root) so watch reads the caller's state. The bar is `bar_width` of the window (its minimum when the width cannot
 /// be read), asked for with -l and set again by a pid-bound resize-pane, since rmux ignores -l; a refused resize is left to
@@ -5260,9 +5298,16 @@ fn new_watch(ctx: &Ctx, pid: u32) -> Option<i64> {
 /// bar is proven, in `window`, as the last step; a pane that fails it is not killed, its record is cleared and the
 /// open refuses.
 fn open(ctx: &Ctx, target: &str) -> Res<(String, String)> {
-    // No hc core: the bar's `watch` asks the core the session's environment names, as before. Steering it to a
-    // recorded core would let its replay tick read another core's answer for a team that moved.
-    let env = pane_env(utf8(&ctx.state_root)?, None, crate::state::root::HOST);
+    // No recorded core: the bar's `watch` asks the core the session's environment names, as before. Steering it to a
+    // recorded core would let its replay tick read another core's answer for a team that moved. On rmux that core is
+    // passed to the split explicitly: rmux 0.10 gives a split the environment of the pane it splits, which a member's
+    // view may have been given another core in (`hc_core::for_view`).
+    let mut env = pane_env(utf8(&ctx.state_root)?, None, crate::state::root::HOST);
+    // tmux gives a split the session's environment whatever the target pane's: only rmux needs the core passed.
+    if ctx.mux.borrow().as_ref().map(|m| m.kind()) == Some(crate::mux::Kind::Rmux) {
+        let session = session_core(ctx, target);
+        env.extend(session.iter().flat_map(|v| ["-e".to_string(), v.clone()]));
+    }
     let (columns, sizing) = window_width(ctx, target);
     let width = bar_width(columns.unwrap_or(0), sizing).to_string();
     let mut split: Vec<&str> = vec![
@@ -15572,6 +15617,80 @@ mod tests {
         );
         expected.push(root_key(&w.ctx));
         assert_eq!(split, [expected]);
+    }
+
+    // rmux 0.10 gives a split the environment of the pane it splits, which a member's view may have been given another
+    // hc core in. On rmux the bar's split is given the session's core as a new pane of the session gets it: the
+    // session's own value, else the global one, an unset one as empty (hc reads empty as unset). tmux needs none.
+    #[test]
+    fn an_rmux_bar_is_given_the_sessions_core() {
+        let (w, _) = sidebar_world("", Mux::default());
+        w.fakes.mux_kind(crate::mux::Kind::Rmux);
+        w.fakes.mux_first(
+            "show-environment -t @1 HC_SESSION",
+            0,
+            "HC_SESSION=team\n",
+            "",
+        );
+        w.fakes.mux_first(
+            "show-environment -t @1 HC_SOCKET",
+            1,
+            "",
+            "unknown variable: HC_SOCKET\n",
+        );
+        w.fakes.mux_first(
+            "show-environment -g HC_SOCKET",
+            0,
+            "HC_SOCKET=/run/a.sock\n",
+            "",
+        );
+        assert!(run(&w, &[]).starts_with("ok "));
+        let split = w
+            .fakes
+            .mux_calls()
+            .into_iter()
+            .find(|c| c[1] == "split-window")
+            .expect("the bar's split");
+        let given: Vec<&String> = split
+            .windows(2)
+            .filter(|p| p[0] == "-e")
+            .map(|p| &p[1])
+            .collect();
+        assert!(
+            given.ends_with(&[
+                &"HC_SESSION=team".to_string(),
+                &"HC_SOCKET=/run/a.sock".to_string()
+            ]),
+            "{split:?}"
+        );
+        // Named nowhere: empty, so the split inherits no view's value.
+        let (w, _) = sidebar_world("", Mux::default());
+        w.fakes.mux_kind(crate::mux::Kind::Rmux);
+        w.fakes
+            .mux_first("show-environment", 1, "", "unknown variable: X\n");
+        assert!(run(&w, &[]).starts_with("ok "));
+        let split = w
+            .fakes
+            .mux_calls()
+            .into_iter()
+            .find(|c| c[1] == "split-window")
+            .unwrap();
+        assert!(
+            split.iter().any(|a| a == "HC_SESSION=") && split.iter().any(|a| a == "HC_SOCKET="),
+            "{split:?}"
+        );
+        // A read that fails some other way: nothing passed, the multiplexer's own environment.
+        let (w, _) = sidebar_world("", Mux::default());
+        w.fakes.mux_kind(crate::mux::Kind::Rmux);
+        w.fakes.mux_first("show-environment", 1, "", "no server\n");
+        assert!(run(&w, &[]).starts_with("ok "));
+        let split = w
+            .fakes
+            .mux_calls()
+            .into_iter()
+            .find(|c| c[1] == "split-window")
+            .unwrap();
+        assert!(!split.iter().any(|a| a.starts_with("HC_")), "{split:?}");
     }
 
     // The session's panes for the watch's view read and board: worker %9 in `window` until the `after`-th probe,

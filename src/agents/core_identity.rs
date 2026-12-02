@@ -346,6 +346,35 @@ impl Identity {
             .count()
     }
 
+    /// `search`, where a command-only adoption skips the panes `claimed` names: other members' views, proven by their
+    /// own descriptors. A tag alone does not show them (rmux moves tags off panes on `rotate-window`), so a pane
+    /// another view's descriptor names is never adopted by command. `claimed` runs only when a pane would be adopted.
+    pub fn search_unclaimed(
+        &self,
+        r: &Value,
+        rows: &[Row],
+        key: &Key,
+        claimed: impl FnOnce() -> Vec<String>,
+    ) -> Option<Located> {
+        match self.search(r, rows, key) {
+            Some(l) if l.adopted => {
+                let claimed = claimed();
+                if !claimed.contains(&l.pane.pane) {
+                    return Some(l);
+                }
+                let free: Vec<Row> = rows
+                    .iter()
+                    .filter(|row| !claimed.contains(&row.pane))
+                    .cloned()
+                    .collect();
+                let mut l = self.search(r, &free, key)?;
+                l.duplicates = self.candidates(rows) - 1;
+                Some(l)
+            }
+            found => found,
+        }
+    }
+
     pub fn search(&self, r: &Value, rows: &[Row], key: &Key) -> Option<Located> {
         let mut candidates: Vec<&Row> = rows
             .iter()
@@ -872,6 +901,40 @@ pub(crate) mod tests {
             assert!(id.search(&bare, &[claimed], &key()).is_some());
         }
         assert!(id.view(&life_record(), &[row9()], &key()).is_some());
+    }
+
+    // rmux moves `@agent-id` tags off panes on `rotate-window`, so an untagged pane may be another member's view. A
+    // pane another member's descriptor proves (`claimed`) is never adopted by command; the next untagged candidate is,
+    // and the claimed one counts as a duplicate. With nothing else, nothing is adopted.
+    #[test]
+    fn a_pane_another_members_view_claims_is_never_adopted_by_command() {
+        let id = identity();
+        let mut bare = life_record();
+        bare["viewServerKey"] = json!("gone");
+        bare.as_object_mut().unwrap().remove("subjectHcCore");
+        let mut other = row9();
+        other.pane = "%12".into();
+        let rows = [row9(), other];
+        let found = id
+            .search_unclaimed(&bare, &rows, &key(), || vec!["%9".into()])
+            .expect("the unclaimed pane");
+        assert_eq!(
+            (found.pane.pane.as_str(), found.adopted, found.duplicates),
+            ("%12", true, 1)
+        );
+        assert!(
+            id.search_unclaimed(&bare, &[row9()], &key(), || vec!["%9".into()])
+                .is_none(),
+            "another member's view adopted by command"
+        );
+        // A valid descriptor of this member keeps its pane whatever is claimed: the claim is never read.
+        let found = id.search_unclaimed(&life_record(), &[row9()], &key(), || {
+            panic!("claims read for a valid descriptor")
+        });
+        assert_eq!(
+            found.map(|l| (l.pane.pane, l.adopted)),
+            Some(("%9".into(), false))
+        );
     }
 
     #[test]

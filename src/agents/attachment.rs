@@ -55,7 +55,17 @@ pub fn attach(
     });
     // A pane gets the server's environment, not the caller's: the state root and the member's hc core reach the view
     // (`spawn::pane_env`).
-    let env = super::spawn::pane_env(utf8(&ctx.state_root)?, on, crate::state::root::HOST);
+    let mut env = super::spawn::pane_env(utf8(&ctx.state_root)?, on, crate::state::root::HOST);
+    // rmux 0.10 gives a split the environment of the pane it splits, which may be another member's view given its
+    // own core: a split view given none takes the session's, as a new window does.
+    let split_target = plan.as_ref().map(|p| p.target.clone());
+    if on.is_none()
+        && let Some(target) = &split_target
+        && ctx.mux.borrow().as_ref().map(|m| m.kind()) == Some(crate::mux::Kind::Rmux)
+    {
+        let session = crate::sidebar::session_core(ctx, target);
+        env.extend(session.into_iter().flat_map(|v| ["-e".to_string(), v]));
+    }
     let program = utf8(core.binary())?;
     let session = format!("{}:", caller.session);
     let create = |plan: Option<&super::split::Plan>| -> Res<Created> {
@@ -475,6 +485,54 @@ mod tests {
                 "-e".into(),
                 format!("HC_SOCKET={}", crate::hc_core::tests::ABSOLUTE)
             ],
+            "{split:?}"
+        );
+    }
+
+    /// rmux 0.10 gives a split the environment of the pane it splits, which may be another member's view given its own
+    /// core: on rmux a split view given no core is given the session's core instead (`sidebar::session_core`).
+    #[test]
+    fn an_rmux_split_view_given_no_core_takes_the_sessions() {
+        let w = World::human("");
+        w.fakes.mux_kind(crate::mux::Kind::Rmux);
+        let caller = w.caller();
+        core_fixture::online(&w);
+        let first = core_fixture::member(&w, "bbbbbbbbbbbb", serde_json::json!({"pane":"%9"}));
+        let mut row = crate::agents::fixture::row_of("%9|@1|300||", &[]);
+        row.command = first["startCommand"].as_str().unwrap().into();
+        w.pane_rows(&[row]);
+        let core = hc::connect(&w.ctx).unwrap();
+        w.fakes.mux_first(
+            crate::agents::split::GEOMETRY,
+            0,
+            "%1|119|60|240|||\n%9|120|60|240|||\n",
+            "",
+        );
+        let probe = "#{pane_id}|#{&&:#{==:#{pane_dead},0},#{==:#{pane_start_command},hc attach tbbbbbbbbbbbb}}";
+        w.fakes.mux_rule(probe, 0, "%9|1\n", "");
+        w.fakes.mux_first(
+            "show-environment -t %9 HC_SESSION",
+            0,
+            "HC_SESSION=team\n",
+            "",
+        );
+        w.fakes
+            .mux_first("show-environment -t %9 HC_SOCKET", 0, "-HC_SOCKET\n", "");
+        w.fakes
+            .mux_rule("split-window", 0, "%12|@1|hc attach t1\n", "");
+        w.launches_hold();
+        w.fakes.mux_rule("#{pane_id}|#{@agent-id}", 0, "|\n", "");
+        let r = serde_json::json!({"id":"aaaaaaaaaaaa","name":"worker","hcAddress":"t1","directory":w.ctx.cwd,"context":"brief","reason":"human"});
+        attach(&w.ctx, &core, &caller, &r, "t1", Some("h"), None, &mut None).unwrap();
+        let calls = w.fakes.mux_calls();
+        let split = calls
+            .iter()
+            .find(|c| c[1] == "split-window")
+            .expect("a split");
+        let at = split.iter().position(|t| t == "-c").unwrap();
+        assert_eq!(
+            &split[at - 4..at],
+            ["-e", "HC_SESSION=team", "-e", "HC_SOCKET="].map(String::from),
             "{split:?}"
         );
     }

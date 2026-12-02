@@ -392,7 +392,18 @@ pub(crate) fn view_locked(
         None => 0,
     };
     let found = if super::gens::lifecycle(&record) {
-        id.search(&record, &rows, &key)
+        // Another member's view (its own valid descriptor) is never taken by command: rmux moves `@agent-id` tags off
+        // panes on `rotate-window`, so a tag alone does not show which member a pane is.
+        // Views that cannot be read claim every candidate: nothing is adopted by command then.
+        let claimed = || match super::split::views(ctx, caller) {
+            Some(views) => views
+                .into_iter()
+                .filter(|p| p.id != id.id)
+                .map(|p| p.pane)
+                .collect(),
+            None => rows.iter().map(|r| r.pane.clone()).collect(),
+        };
+        id.search_unclaimed(&record, &rows, &key, claimed)
     } else {
         id.view(&record, &rows, &key)
             .map(|pane| super::core_identity::Located {
