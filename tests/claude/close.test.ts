@@ -18,6 +18,7 @@ function engine() {
     // A hook with a command matcher is kept under its command too, so each command's hook stays reachable.
     const command = typeof a === 'object' && a !== null ? (a as { command?: string }).command : undefined
     hooks[command ? `${name}:${command}` : name] = typeof a === 'function' ? { fn: a } : { matcher: a as Record<string, unknown>, fn: b as Function }
+    return { catch() {} }
   }) as never)
   const timers: { fn: () => void; cancelled: boolean }[] = []
   const closes: string[] = []

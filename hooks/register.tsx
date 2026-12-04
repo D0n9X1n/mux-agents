@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { activity, reportSession } from './activity'
+import { offerGoal, UNCONFIRMED } from './goal'
 import { argv, arm, onSubmit, run } from './deliver'
 import { EMPTY, formatAge, isSpawn, look, mail, needYou, parseList, sections } from './board'
 
@@ -241,6 +242,12 @@ export const register: Register = on => {
     if (!(await eligible($))) return { text: NOT_HERE }
     return { text: await sidebarCommand($, typeof e.args === 'string' ? e.args : '') }
   })
+  on('command.run', { command: 'goal' }, async ($, e, next) => {
+    if (typeof e.args !== 'string') return { text: 'Goal offer refused. Expected text arguments.' }
+    if (!/^\s*@/u.test(e.args)) return next(e)
+    if (e.origin?.kind !== 'composer') return { text: 'Goal offer refused. Type it in the Claude Code composer.' }
+    return { text: await offerGoal($, e.args, next.signal) }
+  }).catch(($, e, next) => next.called ? next(e) : { text: UNCONFIRMED })
   // A desktop, mobile or IDE client attaching: an open still pending is no longer current, and with the pane open the
   // refresh stops at once and the pane is asked to close, without holding up the attach.
   on('session.attach', async ($, e, next) => {
