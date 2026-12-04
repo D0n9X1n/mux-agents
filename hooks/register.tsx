@@ -3,6 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { activity, reportSession } from './activity'
 import { offerGoal, UNCONFIRMED } from './goal'
+import { checkReceiver, RECEIVER_CHANGED, RECEIVER_UNAVAILABLE, registerReceiver, type Receiver } from './goal-receiver'
 import { argv, arm, onSubmit, run } from './deliver'
 import { EMPTY, formatAge, isSpawn, look, mail, needYou, parseList, sections } from './board'
 
@@ -197,6 +198,8 @@ async function stopRefreshIfGone($: EngineInterface) {
 export const register: Register = on => {
   // Every session in tmux or rmux reports its own activity; only an agent's pane is answered.
   activity(on)
+  let receiver: Receiver | undefined
+  let receiverEpoch = 0
   // report-2b K3: session.start carries no session id; the classic SessionStart (startup, resume, clear, compact)
   // does. Reported without waiting.
   on('classic.SessionStart', async ($, e, next) => {
@@ -208,6 +211,8 @@ export const register: Register = on => {
   // eligible session. A refused registration (another owner of the name) leaves the session and the open-on-spawn
   // path working.
   on('session.start', async ($, e, next) => {
+    const since = ++receiverEpoch
+    receiver = undefined
     const here = await eligible($)
     try {
       if (here) await $.command.register({ name: 'mux-agents-pane', description: 'Show the mux-agents board in a pane' })
@@ -230,6 +235,12 @@ export const register: Register = on => {
     }
     // The wake timer of a member (deliver.ts): armed once per load, never with MUX_AGENTS_WAKE=0.
     await arm($).catch(() => {})
+    // Do not hold up the mail timer or session.start on the receiver's independent membership read.
+    if (here && since === receiverEpoch) {
+      registerReceiver($, e, () => since === receiverEpoch).then(owner => {
+        if (since === receiverEpoch) receiver = owner
+      }).catch(() => {})
+    }
     return next(e)
   })
   // Registered while eligible does not mean eligible now: the command checks again.
@@ -242,6 +253,12 @@ export const register: Register = on => {
     if (!(await eligible($))) return { text: NOT_HERE }
     return { text: await sidebarCommand($, typeof e.args === 'string' ? e.args : '') }
   })
+  on('command.run', { command: 'mux-agents-accept-goal' }, async ($, e, next) => {
+    const owner = receiver
+    if (!owner) return next(e)
+    const text = await checkReceiver($, e, owner)
+    return { text: owner === receiver ? text : RECEIVER_CHANGED }
+  }).catch(($, e, next) => next.called ? next(e) : { text: RECEIVER_UNAVAILABLE })
   on('command.run', { command: 'goal' }, async ($, e, next) => {
     if (typeof e.args !== 'string') return { text: 'Goal offer refused. Expected text arguments.' }
     if (!/^\s*@/u.test(e.args)) return next(e)
