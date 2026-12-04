@@ -25,6 +25,7 @@ pub(crate) mod core_fixture;
 pub mod core_identity;
 pub mod core_launch;
 pub mod gens;
+pub mod goals;
 pub mod ident;
 pub mod kept;
 #[cfg(test)]

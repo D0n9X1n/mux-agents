@@ -1133,6 +1133,7 @@ fn paths_to(src: &str, file: &str) -> bool {
 /// Files compiled only into tests (W2, PM call 14): (file, its parent, its module name). None is declared with
 /// `#[path]`: the twelve that were beside their parent live in the parent's own folder.
 const TEST_ONLY: &[(&str, &str, &str)] = &[
+    ("src/agents/goals/tests.rs", "src/agents/goals.rs", "tests"),
     ("src/agents/scope/tests.rs", "src/agents/scope.rs", "tests"),
     (
         "src/agents/outcome_fixture.rs",
