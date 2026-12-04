@@ -4,6 +4,12 @@
 
 团队是 `up` 在某个文件夹中启动的领导者智能体，加上领导者及其成员启动的成员，以及维持它们的视图、侧边栏和记录。本页是日常指南：启动团队、添加成员、查看成员、停止成员、把成员带回来，以及在视图被关闭、复用器服务器被杀或重启之后如何恢复。每个命令都是 `<plugin>/scripts/mux-agent <verb> …`（Windows 上是 `<plugin>\scripts\mux-agent.cmd <verb> …`），输出一个 JSON 对象；`-Text` 改为输出多行文本。大多数动词由技能替你运行；本页说由你运行的动词，请在你自己的窗格中运行。侧边栏本身见 [侧边栏](Side-Bar-zh-CN)，所有动词见 [使用](Usage-zh-CN)。
 
+## 0.5.2 的限制
+
+**只用 tmux 或 rmux 就能运行团队吗？** 不能。`up` 和 `spawn` 在 herdr-core 终端中启动客户端，再用窗格连接该终端。`PATH` 上必须有 0.1.21 或更高版本的 `hc` 或 `herdr-core`。关闭视图不会停止成员：用 `focus <name>` 重新打开运行中成员的视图；要停止该成员及其所有后代，用 `stop <name>`。
+
+**领导者能给成员设定持续目标吗？** 没有 `mux-agent goal` 命令。领导者可以用 `send <name> -BodyFile task.md` 分派一次性任务，请成员用 `send leader -BodyFile result.md` 回复。要把任务说明留在团队共享笔记本里，用 `note -Title plan -BodyFile plan.md`。新邮件可能唤醒成员，但邮件和笔记都不会反复提醒成员，也不记录任务是否完成。要了解进展，用 `ping <name>`；侧边栏里的 `done` 活动状态表示客户端结束了一轮对话，不表示任务已经完成。
+
 ## 成员的一生一览
 
 ```mermaid
