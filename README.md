@@ -57,7 +57,7 @@ Terminal CLI only (Claude Code or Copilot CLI inside tmux or rmux); the desktop 
 
 Requires herdr-core 0.1.21 or later, with `hc` (or `herdr-core`) on `PATH`: every agent runs in an hc terminal, so it keeps running when its pane closes.
 
-Start the client inside tmux or rmux, then just ask: *"spawn a Copilot agent to review the diff, a Claude agent to write the parser tests, and open the side bar"*.
+Inside tmux or rmux, ask the leader to spawn a teammate named `worker`. Then ask: *“Send worker this goal: review the diff and tell me if you need help.”* This sends [team mail](https://github.com/D0n9X1n/mux-agents/wiki/Messaging-and-Notebook#send-a-goal-to-one-teammate), not a personal `/goal`.
 
 ```sh
 tmux                                   # or: rmux

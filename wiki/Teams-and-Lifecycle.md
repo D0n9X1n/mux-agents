@@ -4,11 +4,11 @@
 
 A team is a leader agent that `up` starts in a folder, the members the leader and they spawn, and the views, side bar and records that keep them. This page is the day-to-day guide: start a team, add members, look at them, stop them, bring them back, and recover after a closed view, a killed server or a reboot. Every command is `<plugin>/scripts/mux-agent <verb> …` (`<plugin>\scripts\mux-agent.cmd <verb> …` on Windows) and prints one JSON object; `-Text` prints lines instead. The skill runs most verbs for you; the ones this page calls yours you run from your own pane. The bar itself is in [Side Bar](Side-Bar), every verb in [Usage](Usage).
 
-## Current limits in 0.5.2
+## Runtime and goal delivery
 
 **Can I run a team with just tmux or rmux?** No. `up` and `spawn` start the client in a herdr-core terminal and attach a pane to it. Keep herdr-core 0.1.21 or later on `PATH` as `hc` or `herdr-core`. Closing the view does not stop the member: use `focus <name>` to reopen a running member’s view, or `stop <name>` to end the member and its descendants.
 
-**Can the leader give a member a standing goal?** There is no `mux-agent goal` command. The leader can send a one-time assignment with `send <name> -BodyFile task.md`; ask the member to reply with `send leader -BodyFile result.md`. Use `note -Title plan -BodyFile plan.md` if the instructions should stay in the shared notebook. New mail can wake a member, but neither a message nor a note sends repeat reminders or records whether the assignment was completed. Use `ping <name>` when you want a status update; the side bar’s `done` activity means the client finished a turn, not that it met the assignment.
+**Can the leader send a goal to a member?** Yes: [send the goal as team mail](Messaging-and-Notebook#send-a-goal-to-one-teammate). The recipient can reply if a person needs to step in. This does not set a standing `/goal` or track assignment completion; the sidebar’s `done` means the client finished a turn.
 
 ## A member's life at a glance
 

@@ -50,6 +50,22 @@ The target word is one of these (`team_mail::target`, `team_mail::pick`):
 
 The reply names `to`, `id`, `from`, `recipients` (`name` and `id` of each), `hop` and `re`, plus `toSessionId` when the one recipient is a Claude Code member.
 
+## Send a goal to one teammate
+
+In the leader’s session, ask: **“Send worker this goal: review the diff and tell me if you need help.”** Or put the goal in `goal.txt` and send it directly:
+
+```sh
+"<entry>" send worker -BodyFile goal.txt
+```
+
+A successful reply names `worker` and includes the message `id`: the goal is in that mailbox. It is not a native `/goal`, a read receipt, or a completion status. If the member needs a decision, it can put the question in `reply.txt` and reply to the leader with the original message ID:
+
+```sh
+"<entry>" send leader -BodyFile reply.txt -Re <message-id>
+```
+
+If the recipient name is refused, check `list` and choose the intended teammate. If `send` returns `check: mail` with an ID, retry the same file with `-Id <id>`. If no receipt came back, check with the teammate before sending again; the message may already be there.
+
 ## Who may message whom
 
 Messaging stays inside the team (`team_mail::route`). A send from a member of a team, or from a person in a session that has team members, takes the team path under the team lock:

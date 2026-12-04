@@ -50,6 +50,22 @@ flowchart LR
 
 回复包含 `to`、`id`、`from`、`recipients`（每个的 `name` 和 `id`）、`hop` 和 `re`，当唯一收件人是 Claude Code 成员时还有 `toSessionId`。
 
+## 向一名成员发送目标
+
+在领导者会话中说：**“把这个目标发给 worker：审查改动，需要帮助就告诉我。”** 也可以把目标写入 `goal.txt`，直接发送：
+
+```sh
+"<entry>" send worker -BodyFile goal.txt
+```
+
+发送成功时，回复会列出 `worker` 和消息 `id`，表示目标已经存入该成员的邮箱。这不会设置原生 `/goal`，也不表示成员已经阅读或完成任务。需要人来决定时，成员可以把问题写入 `reply.txt`，用原消息 ID 回复领导者：
+
+```sh
+"<entry>" send leader -BodyFile reply.txt -Re <message-id>
+```
+
+如果收件人名称被拒绝，请用 `list` 确认要找的成员。如果 `send` 返回 `check: mail` 和消息 ID，请用同一文件加 `-Id <id>` 重试。如果没有收到回执，先与成员确认再重发：消息可能已经投递。
+
 ## 谁可以给谁发消息
 
 消息留在团队之内（`team_mail::route`）。来自团队成员的发送，或来自有团队成员的会话中人员的发送，在团队锁下走团队路径：

@@ -1133,7 +1133,6 @@ fn paths_to(src: &str, file: &str) -> bool {
 /// Files compiled only into tests (W2, PM call 14): (file, its parent, its module name). None is declared with
 /// `#[path]`: the twelve that were beside their parent live in the parent's own folder.
 const TEST_ONLY: &[(&str, &str, &str)] = &[
-    ("src/agents/goals/tests.rs", "src/agents/goals.rs", "tests"),
     ("src/agents/scope/tests.rs", "src/agents/scope.rs", "tests"),
     (
         "src/agents/outcome_fixture.rs",
@@ -2488,13 +2487,13 @@ fn hook_line_ok(line: &str) -> bool {
 }
 
 #[test]
-fn plugin_version_is_0_5_2_and_matches_cargo() {
-    assert_eq!(json_file(".claude-plugin/plugin.json")["version"], "0.5.2");
-    assert_eq!(cargo_version(), "0.5.2");
+fn plugin_version_is_0_5_3_and_matches_cargo() {
+    assert_eq!(json_file(".claude-plugin/plugin.json")["version"], "0.5.3");
+    assert_eq!(cargo_version(), "0.5.3");
     let lock = repo_file("Cargo.lock").replace("\r\n", "\n");
     assert!(
-        lock.contains("name = \"mux-agent\"\nversion = \"0.5.2\"\n"),
-        "Cargo.lock does not hold mux-agent 0.5.2"
+        lock.contains("name = \"mux-agent\"\nversion = \"0.5.3\"\n"),
+        "Cargo.lock does not hold mux-agent 0.5.3"
     );
 }
 

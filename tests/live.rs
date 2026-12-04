@@ -5711,7 +5711,8 @@ hc {}:
         let (code, up) = live.run(&["up", "-Client", "claude"]);
         assert_eq!(code, 0, "{mux:?} {up}");
         std::fs::write(live.dir.join("brief.md"), "brief").unwrap();
-        std::fs::write(live.dir.join("note.md"), "without the views").unwrap();
+        let goal = "Review the diff and tell me if you need help.";
+        std::fs::write(live.dir.join("goal.txt"), goal).unwrap();
         let lead = s(&up["leader"]["id"]).to_string();
         let (code, child) = live.spawn_by(&lead, "w2");
         assert_eq!(code, 0, "{mux:?}: the leader spawns w2: {child}");
@@ -5730,10 +5731,10 @@ hc {}:
                 "{mux:?} {id}: no client field"
             );
         }
-        let (p1, p2, note) = (
+        let (p1, p2, goal_file) = (
             live.client_of(&lead),
             live.client_of(&w2),
-            live.path("note.md"),
+            live.path("goal.txt"),
         );
         let server = live.server.pid();
         // Checklist 12: `try_call` is a bounded child (support::bounded) with the server's own environment.
@@ -5742,14 +5743,31 @@ hc {}:
             eventually(LONG, || !support::alive(server)),
             "{mux:?}: the server is gone"
         );
-        let (code, sent) = live.server.command(p1, &["send", "w2", "-BodyFile", &note]);
+        let (code, sent) = live
+            .server
+            .command(p1, &["send", "w2", "-BodyFile", &goal_file]);
         assert_eq!(code, 0, "{mux:?} {sent}");
         let (code, read) = live.server.command(p2, &["read"]);
         assert_eq!(
             (code, bodies(&read)),
-            (0, vec!["without the views".to_string()]),
+            (0, vec![goal.to_string()]),
             "{mux:?} {read}"
         );
+        assert_eq!(sent["recipients"], json!([{"name":"w2", "id":w2}]));
+        let goal_id = s(&sent["id"]);
+        assert_eq!(strings(&read["ids"]), [goal_id]);
+        let question = "Blocked: which revision should I review?";
+        let reply_file = live.path("reply.txt");
+        std::fs::write(&reply_file, question).unwrap();
+        let (code, reply) = live.server.command(
+            p2,
+            &["send", "leader", "-BodyFile", &reply_file, "-Re", goal_id],
+        );
+        assert_eq!((code, &reply["re"]), (0, &sent["id"]), "{mux:?} {reply}");
+        let (code, inbox) = live.server.command(p1, &["read"]);
+        assert_eq!(code, 0, "{mux:?} {inbox}");
+        assert!(strings(&inbox["ids"]).contains(&s(&reply["id"])));
+        assert!(bodies(&inbox).iter().any(|body| body == question));
         let (code, report) = live
             .server
             .command(p2, &["report", "blocked", "-Kind", "question"]);

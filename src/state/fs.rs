@@ -440,15 +440,6 @@ pub fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 /// A task, brief or body file as strict UTF-8 without its BOM; a missing, unreadable, oversized or non-UTF-8
 /// file refuses 2 `usage`.
 pub fn read_text(path: &Path, max: u64) -> Res<String> {
-    read_text_with(path, max, false)
-}
-
-/// The same strict UTF-8 and BOM policy, but never read a terminal or wait for a FIFO writer.
-pub(crate) fn read_regular_text(path: &Path, max: u64) -> Res<String> {
-    read_text_with(path, max, true)
-}
-
-fn read_text_with(path: &Path, max: u64, regular_only: bool) -> Res<String> {
     let unreadable = || Refusal {
         code: 2,
         check: "usage",
@@ -461,19 +452,7 @@ fn read_text_with(path: &Path, max: u64, regular_only: bool) -> Res<String> {
     options.read(true);
     #[cfg(windows)]
     share(&mut options, SHARE_READ | SHARE_WRITE);
-    #[cfg(unix)]
-    if regular_only {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
     let file = options.open(path).map_err(|_| unreadable())?;
-    #[cfg(windows)]
-    if regular_only && !disk_handle(&file) {
-        return Err(unreadable());
-    }
-    if regular_only && !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(unreadable());
-    }
     let Some(bytes) = read_capped(file, max).map_err(|_| unreadable())? else {
         return refuse(
             2,
@@ -505,15 +484,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE as SHARE_DELETE, FILE_SHARE_READ as SHARE_READ,
     FILE_SHARE_WRITE as SHARE_WRITE,
 };
-
-#[cfg(windows)]
-fn disk_handle(file: &File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
-    // is_file alone does not distinguish pipes and character devices on Windows.
-    // SAFETY: the File owns the handle throughout this query.
-    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
-}
 
 #[cfg(windows)]
 fn share(options: &mut OpenOptions, mode: u32) {
@@ -965,19 +935,6 @@ mod tests {
                 .share_mode(share)
                 .open(path)
                 .unwrap()
-        }
-
-        #[test]
-        fn regular_text_requires_a_disk_handle() {
-            let dir = TempDir::new();
-            let disk = file(&dir, "condition", b"goal");
-            assert_eq!(read_regular_text(&disk, 4).unwrap(), "goal");
-            // NUL is a character device. Opening it needs no writer and cannot wait for input.
-            let nul = Path::new(r"\\.\NUL");
-            let handle = File::open(nul).unwrap();
-            assert!(!disk_handle(&handle));
-            let refusal = read_regular_text(nul, 4).unwrap_err();
-            assert_eq!((refusal.code, refusal.check), (2, "usage"));
         }
 
         #[test]

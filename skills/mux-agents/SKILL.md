@@ -80,6 +80,9 @@ Pass `-Role <role>` only when the user names a role. A role is one of the spawni
 
 ## Team messaging
 
+- When the user says “Send worker this goal: …”, send the goal as ordinary mail to that one named teammate. Write the goal text to a file and run `"<entry>" send worker -BodyFile <body-file>`. On success, report the recipient and message ID as **sent**, not accepted or completed. Do not run `/goal` in either session.
+- If a goal from the leader is blocked or needs a decision, reply with `"<entry>" send leader -BodyFile <reply-file> -Re <message-id>` and say what a person can do. If a send fails, show the error and any retry ID; if its outcome is unknown, check with the recipient before sending again.
+
 - Send only within your team: a name, `parent`, `leader`, `children` (your children) or `team` (everyone but you). A name outside your team is refused.
 - `team` and `children` are one message id to each recipient. Answer a message with `-Re <its id>`, to its sender only (a name, `parent` or `leader`); a reply that would be hop 4 is refused, and a broadcast cannot be answered with a broadcast.
 - At most 120 messages per hour; past that, `send` refuses with `retryAt`.
