@@ -105,6 +105,18 @@ pub static VERBS: &[VerbDef] = &[
         text: json::lines,
     },
     VerbDef {
+        name: "goal",
+        values: &[
+            "TextFile", "Id", "Offer", "Clear", "Reserve", "Begin", "Evidence",
+        ],
+        switches: &["Stdin", "Capability"],
+        min: 0,
+        max: 1,
+        usage: "usage: mux-agent goal <name> (-Stdin | -TextFile <path>) [-Id <offerId>] | goal -Offer <offerId> | goal -Clear <name|memberId> [-Text]",
+        handler: crate::agents::goals::offer::run,
+        text: json::lines,
+    },
+    VerbDef {
         name: "send",
         values: &["Body", "BodyFile", "Re", "Id"],
         switches: &[],
@@ -362,8 +374,13 @@ pub fn parse(args: &[String]) -> Res<(&'static VerbDef, Request)> {
         } else if let Some(name) = flag(def.switches, token) {
             if !request.switch(name) {
                 request.switches.push(name);
+            } else if def.name == "goal" {
+                return refuse(2, "usage", def.usage);
             }
         } else if flag(&["Text"], token).is_some() {
+            if def.name == "goal" && request.text {
+                return refuse(2, "usage", def.usage);
+            }
             request.text = true;
         } else if def.name == "up" && token == "--" {
             request.rest = tokens.by_ref().cloned().collect(); // `up` only: every later token is the client's, byte for byte
@@ -382,6 +399,7 @@ pub fn parse(args: &[String]) -> Res<(&'static VerbDef, Request)> {
     if request.positional.len() < min
         || request.positional.len() > def.max
         || !report_form(&request)
+        || (def.name == "goal" && !crate::agents::goals::offer::valid(&request))
     {
         return refuse(2, "usage", def.usage);
     }
@@ -809,6 +827,7 @@ mod tests {
             | "answer" => {
                 vec!["a"]
             }
+            "goal" => vec!["-Clear", "a"],
             _ => vec![],
         }
     }
@@ -823,6 +842,7 @@ mod tests {
                 "placement",
                 "list",
                 "focus",
+                "goal",
                 "send",
                 "read",
                 "note",
@@ -862,6 +882,7 @@ mod tests {
             ("placement", 0, 1),
             ("list", 0, 0),
             ("focus", 0, 1),
+            ("goal", 0, 1),
             ("send", 1, 1),
             ("read", 0, 1),
             ("note", 0, 0),
@@ -890,6 +911,13 @@ mod tests {
             let call = |n: usize| {
                 let mut tokens = vec![name];
                 tokens.extend(&pos[..n]);
+                if name == "goal" {
+                    if n == 0 {
+                        tokens.extend(valid(name));
+                    } else {
+                        tokens.push("-Stdin");
+                    }
+                }
                 tokens
             };
             if min > 0 {
@@ -927,6 +955,126 @@ mod tests {
             def,
             &args(&["-Text", "-Client", "claude", "--", "x"])
         ));
+    }
+
+    #[test]
+    fn goal_forms_keep_names_values_and_text_separate() {
+        let id = "0123456789abcdef";
+        let r = parsed(&["GoAl", "-iD", id, "alice-2", "-sTdIn", "-TEXT"]);
+        assert_eq!(r.positional, ["alice-2"]);
+        assert_eq!(r.value("Id"), Some(id));
+        assert!(r.switch("Stdin") && r.text);
+        let r = parsed(&["goal", "alice", "-textfile", "-Text", "-Id", id]);
+        assert_eq!(r.value("TextFile"), Some("-Text"));
+        assert!(!r.text);
+        for form in [
+            &["goal", "-oFfEr", id][..],
+            &["goal", "-Clear", "alice"],
+            &["goal", "-Clear", "0123456789ab"],
+            &["goal", "-sTdin", "-Capability"],
+            &["goal", "-Reserve", id, "-Stdin"],
+            &["goal", "-Stdin", "-bEgin", id],
+            &["goal", "-Evidence", id, "-Stdin"],
+        ] {
+            assert!(parsed(form).positional.is_empty(), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_goal_forms_refuse_before_opening_any_input() {
+        let id = "0123456789abcdef";
+        for tokens in [
+            &["goal"][..],
+            &["goal", "alice"],
+            &["goal", "-Stdin"],
+            &["goal", "alice", "-TextFile"],
+            &["goal", "alice", "-TextFile", ""],
+            &["goal", "alice", "-TextFile", "--"],
+            &["goal", "alice", "-TextFile", "x", "-Stdin"],
+            &["goal", "alice", "-TextFile", "x", "-textFILE", "y"],
+            &["goal", "alice", "-Stdin", "-stdin"],
+            &["goal", "alice", "-Stdin", "-Text", "-TEXT"],
+            &["goal", "alice", "-Stdin", "-Id", id, "-iD", id],
+            &["goal", "alice", "-Stdin", "--"],
+            &["goal", "alice", "-Stdin", "-Body", "inline"],
+            &["goal", "alice", "inline", "-Stdin"],
+            &["goal", "alice", "-Capability", "-Stdin"],
+            &["goal", "alice", "-Stdin", "-Offer", id],
+            &["goal", "alice", "-Stdin", "-Id"],
+            &["goal", "alice", "-Stdin", "-Id", "0123456789abcdeF"],
+            &["goal", "alice", "-Offer", id],
+            &["goal", "-Offer"],
+            &["goal", "-Offer", "0123456789ab"],
+            &["goal", "-Offer", id, "-Id", id],
+            &["goal", "-Offer", id, "-Stdin"],
+            &["goal", "-Clear", "0123456789AB"],
+            &["goal", "-Clear", id],
+            &["goal", "-Clear", "alice", "-Id", id],
+            &["goal", "-Clear", "bob", "alice"],
+            &["goal", "-Clear", "alice", "-Stdin"],
+            &["goal", "-Capability"],
+            &["goal", "-Capability", "-Stdin", "-capability"],
+            &["goal", "-Capability", "-Stdin", "-Begin", id],
+        ] {
+            assert_eq!(usage_of(tokens), (2, "usage"), "{tokens:?}");
+        }
+        for bad in [
+            "",
+            "Bad",
+            "a/b",
+            "%9",
+            "parent",
+            "root",
+            "all",
+            "leader",
+            "children",
+            "team",
+            "0123456789abc",
+        ] {
+            assert_eq!(usage_of(&["goal", bad, "-Stdin"]), (2, "usage"), "{bad}");
+            assert_eq!(usage_of(&["goal", "-Clear", bad]), (2, "usage"), "{bad}");
+        }
+        for op in ["-Reserve", "-Begin", "-Evidence"] {
+            for invalid in [
+                &["goal", op, id][..],
+                &["goal", op, "0123456789abcdef0", "-Stdin"],
+                &["goal", op, "0123456789abcdeG", "-Stdin"],
+                &["goal", op, id, "-Stdin", "alice"],
+                &["goal", op, id, "-Stdin", "-Id", id],
+                &["goal", op, id, "-Stdin", "-TextFile", "x"],
+            ] {
+                assert_eq!(usage_of(invalid), (2, "usage"), "{invalid:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn paired_goal_operations_are_usage_in_either_order_before_input() {
+        let id = "0123456789abcdef";
+        let ops: &[(&[&str], bool)] = &[
+            (&["-Offer", id], false),
+            (&["-Clear", "alice"], false),
+            (&["-Capability"], true),
+            (&["-Reserve", id], true),
+            (&["-Begin", id], true),
+            (&["-Evidence", id], true),
+        ];
+        for (i, &(left, pipe)) in ops.iter().enumerate() {
+            for &(right, also_pipe) in &ops[i + 1..] {
+                for (first, second) in [(left, right), (right, left)] {
+                    let mut tokens = vec!["goal"];
+                    tokens.extend_from_slice(first);
+                    tokens.extend_from_slice(second);
+                    if pipe || also_pipe {
+                        tokens.push("-Stdin");
+                    }
+                    // This is the parser alone, before dispatch can open either input.
+                    assert_eq!(usage_of(&tokens), (2, "usage"), "{tokens:?}");
+                    tokens.extend(["alice", "-TextFile", "condition"]);
+                    assert_eq!(usage_of(&tokens), (2, "usage"), "{tokens:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -978,6 +1126,7 @@ mod tests {
             "placement" => vec!["placement", "h"],
             "list" => vec!["list"],
             "focus" => vec!["focus", "worker"],
+            "goal" => vec!["goal", "-Clear", "worker"],
             "send" => vec!["send", "worker", "-Body", "hi"],
             "read" => vec!["read"],
             "note" => vec!["note", "-Title", "t", "-Body", "b"],

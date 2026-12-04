@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 mod complete;
 mod list;
+pub(crate) mod offer;
 use super::receipt::Owner;
 pub use complete::*;
 pub use list::*;
@@ -70,8 +71,10 @@ fn line(input: &str, limit: usize) -> Result<&str, Error> {
     Ok(value)
 }
 
+const GOAL_BYTES: usize = 2000;
+
 fn goal_line(input: &str) -> Result<&str, Error> {
-    line(input, 2000)
+    line(input, GOAL_BYTES)
 }
 fn summary_line(input: &str) -> Result<&str, Error> {
     line(input, 1000)
